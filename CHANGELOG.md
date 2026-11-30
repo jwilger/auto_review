@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.8.0] - 2026-11-30
+
+### Added
+
+- *(gateway)* share automatic review policy across forges (#288)
+
+### Other
+
+- *(deps)* consolidate Dependabot updates (#293)
+
 ## [1.7.0] - 2026-11-23
 
 ### Added
