@@ -145,6 +145,19 @@ enum DirectedIntent {
     ReReview,
 }
 
+/// Resolved intent of a parsed command, shared by admission and chat execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandIntent(Option<DirectedIntent>);
+
+impl CommandIntent {
+    /// Whether the command owns a forced re-review rather than an automatic follow-up.
+    #[inline]
+    #[must_use = "the intent determines which path may dispatch a review"]
+    pub fn is_re_review(self) -> bool {
+        self.0 == Some(DirectedIntent::ReReview)
+    }
+}
+
 /// The bot's currently-outstanding findings on a PR, reconstructed from its
 /// most recent review.
 struct OutstandingFindings {
@@ -330,46 +343,8 @@ impl ChatHandler<'_> {
         ctx: ChatContext<'_>,
         command: ChatCommand,
     ) -> Result<(), ChatError> {
-        match command {
-            ChatCommand::Help => {
-                self.post(ctx, HELP_TEXT).await?;
-            }
-            ChatCommand::Remember(text) => {
-                self.handle_remember(ctx, &text).await?;
-            }
-            ChatCommand::Forget(id) => {
-                self.handle_forget(ctx, id).await?;
-            }
-            ChatCommand::ReReview => {
-                self.handle_re_review(ctx).await?;
-            }
-            ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
-                self.handle_directed(ctx, &text).await?;
-            }
-            ChatCommand::Autofix => {
-                self.handle_suggest(ctx, SuggestionKind::Autofix).await?;
-            }
-            ChatCommand::DocstringRetired => {
-                self.post(ctx, DOCSTRING_RETIRED_NOTICE).await?;
-            }
-            ChatCommand::TestScaffolds => {
-                self.handle_test_scaffolds(ctx).await?;
-            }
-            ChatCommand::NotMentioned => {}
-        }
-        Ok(())
-    }
-
-    /// Route a directed natural-language comment (a quote-reply correction or a
-    /// freeform mention) by its intent. The user no longer has to phrase
-    /// approval a particular way: an LLM classifier decides whether they want
-    /// an approval, a fresh review, or are just asking a question.
-    async fn handle_directed(&self, ctx: ChatContext<'_>, text: &str) -> Result<(), ChatError> {
-        match self.classify_intent(text).await {
-            DirectedIntent::ReReview => self.handle_re_review(ctx).await,
-            DirectedIntent::ApprovalRequest => self.handle_override_approval(ctx, text).await,
-            DirectedIntent::Question => self.handle_freeform(ctx, text).await,
-        }
+        let intent = self.resolve_intent(&command).await;
+        self.handle_resolved(ctx, command, intent).await
     }
 
     /// `forget <id>`: remove the learning when it belongs to this PR's
@@ -662,6 +637,54 @@ impl ChatHandler<'_> {
             record.id, record.id
         );
         self.post(ctx, &reply).await
+    }
+
+    /// Run a command using the intent previously resolved for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a chat error if the selected action fails.
+    #[inline]
+    pub async fn handle_resolved(
+        &self,
+        ctx: ChatContext<'_>,
+        command: ChatCommand,
+        intent: CommandIntent,
+    ) -> Result<(), ChatError> {
+        match command {
+            ChatCommand::Help => {
+                self.post(ctx, HELP_TEXT).await?;
+            }
+            ChatCommand::Remember(text) => {
+                self.handle_remember(ctx, &text).await?;
+            }
+            ChatCommand::Forget(id) => {
+                self.handle_forget(ctx, id).await?;
+            }
+            ChatCommand::ReReview => {
+                self.handle_re_review(ctx).await?;
+            }
+            ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
+                match intent.0.unwrap_or(DirectedIntent::Question) {
+                    DirectedIntent::ReReview => self.handle_re_review(ctx).await?,
+                    DirectedIntent::ApprovalRequest => {
+                        self.handle_override_approval(ctx, &text).await?;
+                    }
+                    DirectedIntent::Question => self.handle_freeform(ctx, &text).await?,
+                }
+            }
+            ChatCommand::Autofix => {
+                self.handle_suggest(ctx, SuggestionKind::Autofix).await?;
+            }
+            ChatCommand::DocstringRetired => {
+                self.post(ctx, DOCSTRING_RETIRED_NOTICE).await?;
+            }
+            ChatCommand::TestScaffolds => {
+                self.handle_test_scaffolds(ctx).await?;
+            }
+            ChatCommand::NotMentioned => {}
+        }
+        Ok(())
     }
 
     /// Generic LLM-driven inline-suggestion command. `autofix` routes
@@ -1048,6 +1071,27 @@ impl ChatHandler<'_> {
             )
             .await?;
         Ok(())
+    }
+    /// Resolve a command's intent without performing any of its actions.
+    #[inline]
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "classify a borrowed command without cloning the text"
+    )]
+    pub async fn resolve_intent(&self, command: &ChatCommand) -> CommandIntent {
+        CommandIntent(match command {
+            ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
+                Some(self.classify_intent(text).await)
+            }
+            &ChatCommand::ReReview => Some(DirectedIntent::ReReview),
+            &ChatCommand::Autofix
+            | &ChatCommand::DocstringRetired
+            | &ChatCommand::Forget(_)
+            | &ChatCommand::Help
+            | &ChatCommand::NotMentioned
+            | &ChatCommand::Remember(_)
+            | &ChatCommand::TestScaffolds => None,
+        })
     }
 }
 

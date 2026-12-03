@@ -1,7 +1,7 @@
 use crate::dedup::CheckResult;
 use crate::forgejo_review;
 use crate::hmac::{verify, HmacError};
-use crate::poller::claim_chat_comment;
+use crate::poller::claim_chat_route;
 use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
@@ -18,6 +18,7 @@ use axum::response::{IntoResponse as _, Response};
 use core::future::Future;
 use serde::{de::IgnoredAny, Deserialize};
 use subtle::ConstantTimeEq as _;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Forgejo's HMAC signature header.
 const SIG_HEADER: &str = "x-forgejo-signature";
@@ -295,13 +296,13 @@ async fn handle_submitted_review(
     (StatusCode::ACCEPTED, "").into_response()
 }
 
-/// Claim the comment and, if eligible, schedule a follow-up off the HTTP path.
+/// Claim the delivery and reserve a follow-up slot before resolving chat intent.
 async fn admit_pr_comment(
     state: &AppState,
     forgejo: &ForgejoDeps,
     evt: &CommentEvent,
     automatic_follow_up: bool,
-) -> Result<(), CandidateRejection> {
+) -> Result<Option<OwnedSemaphorePermit>, CandidateRejection> {
     // Reserve queue capacity before recording any key so rejected comments can be retried.
     let follow_up_permit = if automatic_follow_up {
         Some(
@@ -323,17 +324,7 @@ async fn admit_pr_comment(
         evt.comment.id
     );
     CandidateRejection::check_duplicate(is_duplicate(state, Some(&comment_key))).await?;
-    if let Some(permit) = follow_up_permit {
-        forgejo_review::schedule_comment(
-            state,
-            forgejo.clone(),
-            evt.repository.owner.login.clone(),
-            evt.repository.name.clone(),
-            evt.issue.number,
-            permit,
-        );
-    }
-    Ok(())
+    Ok(follow_up_permit)
 }
 
 /// Claim a delivery or a stable comment identity, using the configured backing.
@@ -355,7 +346,7 @@ async fn is_duplicate(state: &AppState, identity: Option<&str>) -> bool {
     }
 }
 
-/// Schedules automatic follow-ups unless chat owns the explicit re-review.
+/// Schedules automatic follow-ups unless chat owns the re-review.
 async fn handle_issue_comment(
     state: &AppState,
     body: &[u8],
@@ -377,85 +368,121 @@ async fn handle_issue_comment(
     // Chat dispatches explicit re-reviews itself, including on CI-only repositories.
     let automatic_follow_up = command != Some(ChatCommand::ReReview);
     let admission = match (human_pr_creation, state.forgejo.as_ref()) {
-        // Use one claim for both paths. A replay can have a new delivery UUID,
-        // and a chat cursor claim must never suppress automatic admission.
         (true, Some(forgejo)) => admit_pr_comment(state, forgejo, &evt, automatic_follow_up).await,
-        _ => CandidateRejection::check_duplicate(is_duplicate(state, delivery_id)).await,
+        _ => CandidateRejection::check_duplicate(is_duplicate(state, delivery_id))
+            .await
+            .map(|()| None),
     };
-    if admission.is_err() {
-        return candidate_response(admission, true);
-    }
-    let Some(cmd) = command.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
-        return (StatusCode::ACCEPTED, "").into_response();
+    let reservation = match admission {
+        Ok(permit) => permit,
+        Err(error) => return candidate_response(Err(error), true),
     };
-    state.metrics.record_chat_command();
-
-    if let Some(cursors) = state.chat_comment_cursors.as_ref() {
-        let key = PrKey {
-            owner: evt.repository.owner.login.clone(),
-            repo: evt.repository.name.clone(),
-            pr_number: evt.issue.number,
-        };
-        if !claim_chat_comment(cursors, key, evt.comment.id).await {
-            // Either already dispatched (by the poller or an earlier
-            // delivery) or below the poll watermark. The latter can drop
-            // a top-level mention created mid-poll-cycle whose webhook
-            // arrives late; logged so operators can spot it.
-            tracing::debug!(
-                owner = %evt.repository.owner.login,
-                repo = %evt.repository.name,
-                pr = evt.issue.number,
-                comment_id = evt.comment.id,
-                "chat mention already claimed or below the poll watermark; skipping"
-            );
-            return (StatusCode::ACCEPTED, "").into_response();
+    let follow_up = reservation
+        .zip(state.forgejo.as_ref())
+        .map(|(permit, forgejo)| {
+            let app = state.clone();
+            let deps = forgejo.clone();
+            let owner = evt.repository.owner.login.clone();
+            let repo = evt.repository.name.clone();
+            let number = evt.issue.number;
+            move || forgejo_review::schedule_comment(&app, deps, owner, repo, number, permit)
+        });
+    match command.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) {
+        Some(parsed) => route_comment_chat(state, evt, parsed, follow_up).await,
+        None => {
+            if let Some(schedule) = follow_up {
+                schedule();
+            }
         }
     }
+    (StatusCode::ACCEPTED, "").into_response()
+}
 
-    // Hand off to the chat handler if it's wired up. Spawn the work so
-    // the webhook ack stays fast — chat replies typically involve at
-    // least one Forgejo round-trip and may include an LLM embed.
-    if let Some(chat) = state.chat.clone() {
-        let owner = evt.repository.owner.login.clone();
-        let repo = evt.repository.name.clone();
-        let issue_number = evt.issue.number;
-        let commenter_login = evt.sender.login.clone();
-        let bot_login = Arc::clone(&state.bot_login);
-        let cmd_for_log = format!("{cmd:?}");
-        let dispatcher = Arc::clone(&state.dispatcher);
-        tokio::spawn(async move {
-            let handler = ChatHandler {
-                host: chat.forgejo.as_ref(),
-                llm: &chat.llm,
-                learnings: chat.learnings.as_ref(),
-                dispatcher: Some(dispatcher),
-            };
-            let ctx = ChatContext {
-                owner: &owner,
-                repo: &repo,
-                issue_number,
-                commenter_login: &commenter_login,
-                bot_login: &bot_login,
-                reply_to_comment_id: None,
-            };
-            if let Err(error) = handler.handle(ctx, cmd).await {
-                tracing::error!(
-                    %owner, %repo, issue = issue_number, %error,
-                    command = %cmd_for_log,
-                    "chat handler failed"
-                );
-            }
-        });
-    } else {
+/// Classify once, including when the poller has already claimed chat execution.
+async fn route_comment_chat(
+    state: &AppState,
+    evt: CommentEvent,
+    command: ChatCommand,
+    follow_up: Option<impl FnOnce() + Send + 'static>,
+) {
+    state.metrics.record_chat_command();
+    let Some(chat) = state.chat.clone() else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         state.metrics.record_chat_unconfigured();
         tracing::warn!(
             repo = %evt.repository.full_name,
             issue = evt.issue.number,
-            command = ?cmd,
+            ?command,
             "chat command received but ChatDeps not configured; ignoring"
         );
+        return;
+    };
+    let owner = evt.repository.owner.login;
+    let repo = evt.repository.name;
+    let issue_number = evt.issue.number;
+    let (owns_chat, route) = if let Some(cursors) = state.chat_comment_cursors.as_ref() {
+        let key = PrKey {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            pr_number: issue_number,
+        };
+        claim_chat_route(cursors, key, evt.comment.id).await
+    } else {
+        (true, None)
+    };
+    if !owns_chat {
+        tracing::debug!(
+            %owner, %repo, pr = issue_number, comment_id = evt.comment.id,
+            "chat mention already claimed or below the poll watermark; skipping chat"
+        );
+        if route.is_none() || follow_up.is_none() {
+            if let Some(schedule) = follow_up {
+                schedule();
+            }
+            return;
+        }
     }
-    (StatusCode::ACCEPTED, "").into_response()
+
+    let commenter_login = evt.sender.login;
+    let bot_login = Arc::clone(&state.bot_login);
+    let cmd_for_log = format!("{command:?}");
+    let dispatcher = Arc::clone(&state.dispatcher);
+    tokio::spawn(async move {
+        let handler = ChatHandler {
+            host: chat.forgejo.as_ref(),
+            llm: &chat.llm,
+            learnings: chat.learnings.as_ref(),
+            dispatcher: Some(dispatcher),
+        };
+        let intent = if let Some(cell) = route {
+            *cell.get_or_init(|| handler.resolve_intent(&command)).await
+        } else {
+            handler.resolve_intent(&command).await
+        };
+        if let Some(schedule) = follow_up.filter(|_| !intent.is_re_review()) {
+            schedule();
+        }
+        if !owns_chat {
+            return;
+        }
+        let ctx = ChatContext {
+            owner: &owner,
+            repo: &repo,
+            issue_number,
+            commenter_login: &commenter_login,
+            bot_login: &bot_login,
+            reply_to_comment_id: None,
+        };
+        if let Err(error) = handler.handle_resolved(ctx, command, intent).await {
+            tracing::error!(
+                %owner, %repo, issue = issue_number, %error,
+                command = %cmd_for_log,
+                "chat handler failed"
+            );
+        }
+    });
 }
 
 /// Checks whether the sender is the configured bot account.

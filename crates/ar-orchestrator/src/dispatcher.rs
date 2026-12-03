@@ -1621,6 +1621,9 @@ fn error_class(err: &ReviewError) -> &'static str {
               assertion on the same vector"
 )]
 mod tests {
+    #[path = "native_eof.rs"]
+    mod native_eof;
+
     use super::*;
 
     use ar_llm::{
@@ -1787,6 +1790,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
+        /// Opt in to native publication, readback and resolution over HTTP.
+        native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
         /// Base SHA `get_pull_request` reports; `None` serves `"base"`.
         pr_base_sha: Option<String>,
@@ -1893,6 +1898,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             pr_number: u64,
             request: &ar_forge::CreateReviewRequest,
         ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host.create_review(owner, repo, pr_number, request).await;
+            }
             if let Some(gate) = self.hold_change_request.as_ref() {
                 let entered = &gate.0;
                 let release = &gate.1;
@@ -2085,11 +2093,16 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         async fn resolve_owned_review_thread(
             &self,
-            _owner: &str,
-            _repo: &str,
-            _pr_number: u64,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
             thread: &ar_forge::OwnedReviewThread,
         ) -> Result<(), ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host
+                    .resolve_owned_review_thread(owner, repo, pr_number, thread)
+                    .await;
+            }
             self.resolved_threads
                 .lock()
                 .unwrap()
@@ -2099,10 +2112,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         async fn unresolved_owned_review_threads(
             &self,
-            _owner: &str,
-            _repo: &str,
-            _pr_number: u64,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
         ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host
+                    .unresolved_owned_review_threads(owner, repo, pr_number)
+                    .await;
+            }
             if self.thread_inventory_unavailable {
                 return Err(ar_forge::HostError::new("thread inventory unavailable"));
             }

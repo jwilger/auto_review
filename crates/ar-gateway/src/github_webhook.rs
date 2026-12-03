@@ -252,7 +252,7 @@ async fn handle_pull_request(
     candidate_response(result, retry_on_full)
 }
 
-/// Schedules automatic follow-ups unless chat owns the explicit re-review.
+/// Schedules automatic follow-ups unless chat owns the re-review.
 async fn handle_comment(
     state: &AppState,
     github: &GitHubDeps,
@@ -266,7 +266,7 @@ async fn handle_comment(
     let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
     // Chat dispatches explicit re-reviews itself, bypassing the automatic watcher.
     let automatic_follow_up = evt.follow_up && parsed != Some(ChatCommand::ReReview);
-    let follow_up = match (human_creation, automatic_follow_up, evt.installation) {
+    let reservation = match (human_creation, automatic_follow_up, evt.installation) {
         (true, true, Some(installation)) => {
             // A failed reservation must leave the delivery ID available to a retry.
             let Some(permit) = github.review_candidates.reserve_comment() else {
@@ -282,17 +282,17 @@ async fn handle_comment(
     if is_duplicate(state, headers).await {
         return (StatusCode::OK, "duplicate").into_response();
     }
-    if let Some((installation, permit)) = follow_up {
-        schedule_comment(
-            state,
-            github.clone(),
-            evt.repository,
-            evt.pr_number,
-            installation,
-            permit,
-        );
-    }
+    let follow_up = reservation.map(|(installation, permit)| {
+        let app = state.clone();
+        let deps = github.clone();
+        let repository = evt.repository.clone();
+        let number = evt.pr_number;
+        move || schedule_comment(&app, deps, &repository, number, installation, permit)
+    });
     let Some(command) = parsed.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         return accepted();
     };
     state.metrics.record_chat_command();
@@ -307,6 +307,9 @@ async fn handle_comment(
     }
 
     let Some(chat) = github.chat.clone() else {
+        if let Some(schedule) = follow_up {
+            schedule();
+        }
         state.metrics.record_chat_unconfigured();
         tracing::warn!(
             repo = %evt.repository.full_name,
@@ -336,7 +339,11 @@ async fn handle_comment(
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
-        if let Err(error) = handler.handle(ctx, command).await {
+        let intent = handler.resolve_intent(&command).await;
+        if let Some(schedule) = follow_up.filter(|_| !intent.is_re_review()) {
+            schedule();
+        }
+        if let Err(error) = handler.handle_resolved(ctx, command, intent).await {
             tracing::error!(
                 %owner, %repo, pr = issue_number, %error,
                 "github chat handler failed"
@@ -374,6 +381,7 @@ mod tests {
     use crate::{build_router, AppState, GitHubDeps};
     use alloc::sync::Arc;
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
+    use ar_llm::testing::ScriptedProvider;
     use ar_orchestrator::dispatcher::ReviewPreparation;
     use ar_orchestrator::review_history::PrKey;
     use ar_orchestrator::{JobDispatcher, NoOpDispatcher, ReviewJob};
@@ -907,6 +915,12 @@ mod tests {
             "re-review" | "re-review-reply" => {
                 payload["comment"]["body"] = "@auto-review re-review".into();
             }
+            "classified" | "classified-reply" => {
+                payload["comment"]["body"] = "@auto-review take another look".into();
+            }
+            "question" => {
+                payload["comment"]["body"] = "@auto-review what changed?".into();
+            }
             _ => {}
         }
         let event = match kind {
@@ -921,7 +935,7 @@ mod tests {
                 }
                 "pull_request"
             }
-            "reply" | "mention-reply" | "re-review-reply" | "root" => {
+            "reply" | "mention-reply" | "re-review-reply" | "classified-reply" | "root" => {
                 payload["pull_request"] = serde_json::json!({"number": PR_NUMBER});
                 if kind != "root" {
                     payload["comment"]["in_reply_to_id"] = parent.into();
@@ -1663,17 +1677,35 @@ mod tests {
 
     #[tokio::test]
     async fn github_webhook_admits_followup_and_chat_from_one_delivery() {
-        assert_chat_comment_jobs("mention", "help reply").await;
+        assert_chat_comment_jobs("mention", &[], "auto_review chat commands").await;
+        assert_chat_comment_jobs(
+            "question",
+            &[r#"{"intent":"question"}"#, "The title changed."],
+            "The title changed.",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn signed_github_re_review_dispatches_exactly_one_job() {
         for kind in ["re-review", "re-review-reply"] {
-            assert_chat_comment_jobs(kind, "forced review acknowledgement").await;
+            assert_chat_comment_jobs(kind, &[], "Queued a forced review").await;
         }
     }
 
-    async fn assert_chat_comment_jobs(kind: &str, reply: &str) {
+    #[tokio::test]
+    async fn signed_github_classified_re_review_dispatches_exactly_one_job() {
+        for kind in ["classified", "classified-reply"] {
+            assert_chat_comment_jobs(
+                kind,
+                &[r#"{"intent":"re_review"}"#],
+                "Queued a forced review",
+            )
+            .await;
+        }
+    }
+
+    async fn assert_chat_comment_jobs(kind: &str, script: &[&str], reply: &str) {
         let github = MockServer::start().await;
         // No /repos/o/r/installation mock: the webhook's installation id
         // must be used directly.
@@ -1689,12 +1721,16 @@ mod tests {
             .mount(&github)
             .await;
         let dispatcher = RecordingDispatcher::new();
+        let provider = Arc::new(ScriptedProvider::new(script.to_vec()));
         let deps = github_deps(
             &github.uri(),
             Arc::<RecordingDispatcher>::clone(&dispatcher),
         )
         .with_chat(crate::GitHubChatDeps {
-            llm: Arc::new(ar_llm::Router::new()),
+            llm: Arc::new(ar_llm::Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )),
             learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
         });
         let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
@@ -1712,6 +1748,24 @@ mod tests {
         let jobs = dispatcher.jobs();
         assert_eq!(jobs.len(), 1, "{kind} should dispatch exactly one review");
         assert!(jobs.first().unwrap().force);
+        assert_eq!(provider.call_count(), script.len());
+        assert!(
+            github
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(
+                    |request| request.url.path() == "/repos/o/r/issues/42/comments"
+                        && request
+                            .body_json::<serde_json::Value>()
+                            .unwrap()
+                            .get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|body| body.contains(reply))
+                ),
+            "expected reply containing {reply:?}"
+        );
         assert!(metrics
             .render()
             .contains("auto_review_chat_commands_received_total 1\n"));
