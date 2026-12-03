@@ -13,10 +13,11 @@ use crate::override_marker::{
 };
 use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs};
 use crate::scope::PrScope;
-use crate::threads::{reconcile, ThreadStatus};
+use crate::threads::{reconcile, stamp_comparison, ThreadStatus};
 use crate::trusted_files::BaseRef;
+use crate::workspace::PreparedWorkspace;
 use alloc::sync::Arc;
-use ar_forge::{ChangedFile, PrReviewComment, ReviewEvent};
+use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, ReviewEvent};
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -826,6 +827,22 @@ pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, 
     review_pull_request_with_increment(args, None).await
 }
 
+/// Attach provenance only when the dispatcher supplied the local comparison.
+fn record_comparison(
+    args: &ReviewArgs<'_>,
+    workspace: Option<&PreparedWorkspace>,
+    request: &mut CreateReviewRequest,
+) {
+    if args.changed_files_override.is_none() || args.diff_override.is_none() {
+        return;
+    }
+    if let Some(base) = workspace.and_then(PreparedWorkspace::comparison_base) {
+        for comment in &mut request.comments {
+            stamp_comparison(comment, base);
+        }
+    }
+}
+
 /// Line-level blockers must point to an actual edit in the reviewed patch.
 fn retain_in_scope(output: &mut ReviewOutput, diff: &str) {
     let scope = PrScope::from_diff(diff);
@@ -849,8 +866,9 @@ async fn reconcile_findings(
     nonce: &str,
     output: &mut ReviewOutput,
     metadata_blocks: bool,
+    workspace: Option<&PreparedWorkspace>,
 ) -> ThreadStatus {
-    let mut status = reconcile(args, llm, diff, nonce).await;
+    let mut status = reconcile(args, llm, diff, nonce, workspace).await;
     output.findings.retain(|finding| {
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
@@ -877,6 +895,22 @@ async fn reconcile_findings(
 pub async fn review_pull_request_with_increment(
     args: ReviewArgs<'_>,
     increment: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
+    review_pull_request_with_workspace(args, increment, None).await
+}
+
+/// Review the full PR, allowing thread reconciliation to inspect pinned Git
+/// objects in the prepared workspace. The push delta remains walkthrough-only.
+///
+/// # Errors
+///
+/// Returns the same errors as [`review_pull_request`]. Missing Git evidence
+/// leaves the existing diff and reply assessment in place.
+#[inline]
+pub async fn review_pull_request_with_workspace(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+    workspace: Option<&PreparedWorkspace>,
 ) -> Result<ReviewOutcome, ReviewError> {
     tracing::debug!(
         repo = format!("{}/{}", args.owner, args.repo),
@@ -937,6 +971,7 @@ pub async fn review_pull_request_with_increment(
         &fence_nonce,
         &mut output,
         metadata_blocker.is_some(),
+        workspace,
     )
     .await;
     let mut req = map_review_with_evidence(
@@ -946,6 +981,7 @@ pub async fn review_pull_request_with_increment(
         &draft.uncertain,
         &thread_status,
     );
+    record_comparison(&args, workspace, &mut req);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
         append_pre_merge_checks(&mut req.body, &validation);

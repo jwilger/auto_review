@@ -7,7 +7,7 @@ use ar_index::{LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
-    pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_increment, BaseRef,
+    pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_workspace, BaseRef,
     LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError,
     VerifyMode, WorkspaceError,
 };
@@ -969,7 +969,7 @@ async fn run_review_input(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let review_result = review_pull_request_with_increment(
+    let review_result = review_pull_request_with_workspace(
         ReviewArgs {
             host: &publication,
             llm,
@@ -1000,6 +1000,7 @@ async fn run_review_input(
             pr_metadata_check: config.pr_metadata_check.clone(),
         },
         incremental_diff.as_deref(),
+        workspace.as_ref(),
     )
     .await;
 
@@ -1620,6 +1621,9 @@ fn error_class(err: &ReviewError) -> &'static str {
               assertion on the same vector"
 )]
 mod tests {
+    #[path = "native_eof.rs"]
+    mod native_eof;
+
     use super::*;
 
     use ar_llm::{
@@ -1786,6 +1790,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
+        /// Opt in to native publication, readback and resolution over HTTP.
+        native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
         /// Base SHA `get_pull_request` reports; `None` serves `"base"`.
         pr_base_sha: Option<String>,
@@ -1892,6 +1898,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             pr_number: u64,
             request: &ar_forge::CreateReviewRequest,
         ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host.create_review(owner, repo, pr_number, request).await;
+            }
             if let Some(gate) = self.hold_change_request.as_ref() {
                 let entered = &gate.0;
                 let release = &gate.1;
@@ -2084,11 +2093,16 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         async fn resolve_owned_review_thread(
             &self,
-            _owner: &str,
-            _repo: &str,
-            _pr_number: u64,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
             thread: &ar_forge::OwnedReviewThread,
         ) -> Result<(), ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host
+                    .resolve_owned_review_thread(owner, repo, pr_number, thread)
+                    .await;
+            }
             self.resolved_threads
                 .lock()
                 .unwrap()
@@ -2098,10 +2112,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         async fn unresolved_owned_review_threads(
             &self,
-            _owner: &str,
-            _repo: &str,
-            _pr_number: u64,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
         ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            if let Some(host) = self.native_reviews.as_ref() {
+                return host
+                    .unresolved_owned_review_threads(owner, repo, pr_number)
+                    .await;
+            }
             if self.thread_inventory_unavailable {
                 return Err(ar_forge::HostError::new("thread inventory unavailable"));
             }
@@ -2317,7 +2336,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pushes: &[&[(&str, &str)]],
         base_only: &[(&str, &str)],
     ) -> (PrRepo, Vec<String>) {
-        pr_repo_with_base_update(fork, pushes, base_only, false)
+        pr_repo_with_base_update(fork, pushes, base_only, false, None)
     }
 
     fn pr_repo_with_base_update(
@@ -2325,6 +2344,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pushes: &[&[(&str, &str)]],
         base_only: &[(&str, &str)],
         merge_base_into_topic: bool,
+        remove_at_head: Option<&str>,
     ) -> (PrRepo, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -2354,25 +2374,36 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             assert!(out.status.success(), "git {args:?}: {out:?}");
             String::from_utf8(out.stdout).unwrap()
         };
-        let commit = |files: &[(&str, &str)], message: &str| {
+        let commit = |files: &[(&str, &str)], message: &str, remove: Option<&str>| {
             for &(path, body) in files {
                 let full = dir.path().join(path);
                 fs::create_dir_all(full.parent().unwrap()).unwrap();
                 fs::write(full, body).unwrap();
+            }
+            if let Some(path) = remove {
+                fs::remove_file(dir.path().join(path)).unwrap();
             }
             git(&["add", "-A"]);
             git(&["commit", "-q", "--allow-empty", "-m", message]);
             git(&["rev-parse", "HEAD"]).trim().to_owned()
         };
         git(&["init", "-q"]);
-        commit(fork, "fork point");
+        commit(fork, "fork point", None);
         git(&["checkout", "-q", "-b", "topic"]);
         let push_shas: Vec<String> = pushes
             .iter()
-            .map(|files| commit(files, "pull request push"))
+            .enumerate()
+            .map(|(index, files)| {
+                let remove = if index == pushes.len().saturating_sub(1) {
+                    remove_at_head
+                } else {
+                    None
+                };
+                commit(files, "pull request push", remove)
+            })
             .collect();
         git(&["checkout", "-q", "main"]);
-        let base_sha = commit(base_only, "base moved on");
+        let base_sha = commit(base_only, "base moved on", None);
         let head_sha = if merge_base_into_topic {
             git(&["checkout", "-q", "topic"]);
             git(&["merge", "-q", "--no-edit", "main"]);
@@ -2478,6 +2509,239 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
         assert_eq!(reviews[0].3.comments[0].path, "src/capacity.rs");
+    }
+
+    #[tokio::test]
+    async fn posted_review_revert_handles_missing_final_newline() {
+        assert_posted_revert(
+            Some("const CAPACITY: u32 = 1;"),
+            "const CAPACITY: u32 = 0;\n",
+            Some("const CAPACITY: u32 = 1;"),
+            true,
+        )
+        .await;
+        assert_posted_revert(
+            Some("const CAPACITY: u32 = 1;\n"),
+            "const CAPACITY: u32 = 0;",
+            Some("const CAPACITY: u32 = 1;\n"),
+            true,
+        )
+        .await;
+        assert_posted_revert(
+            Some("const CAPACITY: u32 = 1;"),
+            "const CAPACITY: u32 = 0;\n",
+            Some("const CAPACITY: u32 = 1;\n"),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_revert_handles_removed_new_file() {
+        assert_posted_revert(None, "const CAPACITY: u32 = 0;", None, true).await;
+        assert_posted_revert(None, "const CAPACITY: u32 = 0;", Some(""), false).await;
+    }
+
+    async fn assert_posted_revert(
+        baseline: Option<&str>,
+        prior: &str,
+        head: Option<&str>,
+        resolves: bool,
+    ) {
+        let path = "src/capacity.rs";
+        let fork: Vec<_> = baseline.map(|body| (path, body)).into_iter().collect();
+        let mut last = vec![("src/other.rs", "const OTHER: u32 = 2;\n")];
+        last.extend(head.map(|body| (path, body)));
+        let (pr, pushes) = pr_repo_with_base_update(
+            &fork,
+            &[&[(path, prior)], &last],
+            &[],
+            false,
+            head.is_none().then_some(path),
+        );
+        let mut host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        host.set_pr_head_sha(&pushes[0]);
+        run_with(&host, Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Capacity is zero.","findings":[{"path":"src/capacity.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."}]}"#,
+        ])), None, &pushes[0]).await;
+        let posted = host.review_requests.lock().unwrap().pop().unwrap().3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
+        let finding = &posted.comments[0];
+        let anchor = ar_forge::ReviewThreadAnchor::new_side(
+            pushes[0].clone(),
+            finding.new_position.unwrap(),
+        );
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread-1".into(),
+            finding.path.clone(),
+            finding.body.clone(),
+            Vec::new(),
+        );
+        thread.historical_anchor = Some(anchor);
+        host.owned_threads.push(thread);
+
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"addressed":true,"evidence":"const CAPACITY: u32 = 0;","source":"restored"}"#,
+            r#"{"summary":"ok","findings":[]}"#,
+        ]));
+        run_incremental(
+            &host,
+            Arc::clone(&provider),
+            &pushes[0],
+            job_at(&pr.head_sha),
+        )
+        .await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0].3.event,
+            if resolves {
+                ar_forge::ReviewEvent::Approved
+            } else {
+                ar_forge::ReviewEvent::RequestChanges
+            },
+            "posted verdict for {baseline:?} -> {prior:?} -> {head:?}"
+        );
+        assert_eq!(
+            host.resolved_threads.lock().unwrap().len(),
+            usize::from(resolves)
+        );
+    }
+
+    #[tokio::test]
+    async fn posted_review_resolves_a_proven_reverted_hunk() {
+        assert_reverted_hunk_review(true, true, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_keeps_a_thread_without_confirmed_revert_evidence() {
+        assert_reverted_hunk_review(false, true, false, true).await;
+        assert_reverted_hunk_review(true, false, false, true).await;
+        assert_reverted_hunk_review(true, true, true, true).await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_use_revert_evidence_from_a_different_comparison() {
+        assert_reverted_hunk_review(true, true, false, false).await;
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test covers independent revert evidence and forge states"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the posted review and evidence assertions together"
+    )]
+    async fn assert_reverted_hunk_review(
+        anchored: bool,
+        reverted: bool,
+        reopened: bool,
+        same_comparison: bool,
+    ) {
+        let restored = "const CAPACITY: u32 = 1;";
+        let prior = "const CAPACITY: u32 = 0;";
+        let file = |capacity, other: u32| {
+            format!(
+                "{capacity}\n// separator 1\n// separator 2\n// separator 3\n// separator 4\n// separator 5\n// separator 6\n// separator 7\nconst OTHER: u32 = {other};\n"
+            )
+        };
+        let path = "src/lib.rs";
+        let (pr, pushes) = pr_repo_with_pushes(
+            &[(path, &file(restored, 1))],
+            &[
+                &[(path, &file(prior, 2))],
+                &[(path, &file(if reverted { restored } else { prior }, 2))],
+            ],
+            &[],
+        );
+        let git_base = Command::new("git")
+            .arg(format!(
+                "--git-dir={}/.git",
+                pr.url.strip_prefix("file://").unwrap()
+            ))
+            .args(["merge-base", &pr.base_sha, &pr.head_sha])
+            .output()
+            .unwrap();
+        assert!(git_base.status.success());
+        let comparison_base = String::from_utf8(git_base.stdout).unwrap();
+        let base = if same_comparison {
+            comparison_base.trim()
+        } else {
+            &pushes[0]
+        };
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread-1".into(),
+            path.into(),
+            format!("Capacity must be nonzero.\n\n<!-- auto_review:comparison-base:v1:{base} -->"),
+            Vec::new(),
+        );
+        if anchored {
+            let anchor = ar_forge::ReviewThreadAnchor::new_side(pushes[0].clone(), 1);
+            thread.anchor = Some(anchor.clone());
+            thread.historical_anchor = Some(anchor);
+        }
+        let host = RecordingReviewHost {
+            owned_threads: vec![thread],
+            thread_reopened_after_resolution: reopened,
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&pr.url)
+        .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"addressed":true,"evidence":"const CAPACITY: u32 = 1;","source":"restored"}"#,
+            r#"{"summary":"ok","findings":[]}"#,
+        ]));
+        run_incremental(
+            &host,
+            Arc::clone(&provider),
+            &pushes[0],
+            job_at(&pr.head_sha),
+        )
+        .await;
+
+        let confirmed_revert = anchored && reverted && same_comparison;
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0].3.event,
+            if confirmed_revert && !reopened {
+                ar_forge::ReviewEvent::Approved
+            } else {
+                ar_forge::ReviewEvent::RequestChanges
+            },
+            "posted verdict must reflect confirmed remediation of the existing thread"
+        );
+        let resolved = host.resolved_threads.lock().unwrap();
+        if confirmed_revert {
+            assert_eq!(*resolved, ["thread-1"]);
+        } else {
+            assert!(resolved.is_empty());
+        }
+        let seen = provider.seen.lock().unwrap();
+        let assessment = &seen[1].messages[0].content;
+        let (current_diff, evidence) = assessment
+            .split_once("label=\"current_full_pr_diff\"")
+            .unwrap()
+            .1
+            .split_once("<<<END_UNTRUSTED_DATA")
+            .unwrap();
+        assert!(current_diff.contains("+const OTHER: u32 = 2;"));
+        if reverted {
+            assert!(!current_diff.contains(&format!("+{restored}")));
+            assert!(!current_diff.contains(&format!("+{prior}")));
+        }
+        assert_eq!(
+            evidence.contains("label=\"restored_code\""),
+            confirmed_revert
+        );
+        if confirmed_revert {
+            assert!(evidence.contains(&format!("+{restored}")));
+        }
+        assert_eq!(reviews[0].3.comments.len(), 0);
     }
 
     #[tokio::test]
@@ -2794,6 +3058,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[&[("src/topic.rs", "pub fn topic() {}\n")]],
             &[("src/lib.rs", "const COUNT: u32 = 0;\n")],
             true,
+            None,
         );
         let host = RecordingReviewHost::default()
             .with_head_clone_url(&pr.url)
@@ -2851,8 +3116,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[tokio::test]
     async fn posted_review_still_blocks_a_pr_regression_using_unchanged_evidence() {
         let pr = pr_repo_with(
-            &[("src/lib.rs", "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(2) }\n")],
-            &[("src/lib.rs", "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(0) }\n")],
+            &[(
+                "src/lib.rs",
+                "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(2) }\n",
+            )],
+            &[(
+                "src/lib.rs",
+                "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(0) }\n",
+            )],
             &[("src/base.rs", "pub fn base_only() {}\n")],
         );
         let host = RecordingReviewHost::default()

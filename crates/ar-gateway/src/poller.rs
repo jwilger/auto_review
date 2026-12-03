@@ -66,6 +66,7 @@ use crate::metrics::Metrics;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use ar_chat::command::parse_chat_command;
+use ar_chat::handler::CommandIntent;
 use ar_chat::{ChatContext, ChatError, ChatHandler};
 use ar_forge::PrReviewComment;
 use ar_forgejo::Client as ForgejoClient;
@@ -76,7 +77,7 @@ use ar_orchestrator::JobDispatcher;
 use core::time::Duration;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::{interval, MissedTickBehavior};
 
 /// Default interval between polling runs. Operators can override
@@ -99,6 +100,22 @@ pub type SharedCommentCursors = Arc<Mutex<HashMap<PrKey, CommentCursor>>>;
 /// pair names both the side and the line.
 type ThreadAnchor<'comment> = (&'comment str, u64, u64);
 
+/// Chat ownership and follow-up routing for a Forgejo comment.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) enum ChatClaim {
+    /// This caller owns chat execution.
+    Owned(Arc<OnceCell<CommandIntent>>),
+    /// Another caller owns an as-yet unclassified comment.
+    Pending(Arc<OnceCell<CommandIntent>>),
+    /// Another caller already selected a forced review.
+    SelectedReReview,
+    /// No chat action is recorded for this older comment.
+    Skipped,
+}
+
 /// Per-PR chat dedup state shared by the webhook path and the poller.
 ///
 /// `watermark` is a high-water mark: every comment id at or below it has
@@ -118,6 +135,11 @@ pub struct CommentCursor {
     watermark: u64,
     /// IDs above the watermark that have already been claimed.
     claimed: BTreeSet<u64>,
+    /// In-flight classifications, shared even after the watermark advances.
+    pending_routes: BTreeMap<u64, Arc<OnceCell<CommandIntent>>>,
+    /// IDs selected for re-review, retained until this cursor is pruned or
+    /// the gateway restarts. Completed ordinary routes need no record.
+    selected_re_reviews: BTreeSet<u64>,
 }
 
 impl CommentCursor {
@@ -137,6 +159,8 @@ impl CommentCursor {
         Self {
             watermark,
             claimed: BTreeSet::new(),
+            pending_routes: BTreeMap::new(),
+            selected_re_reviews: BTreeSet::new(),
         }
     }
 
@@ -339,6 +363,10 @@ impl ChatPoller {
     }
 
     /// Merge both comment sources, advance the cursor, and dispatch new mentions for one PR.
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "keep cursor advancement and claimed routes together"
+    )]
     async fn poll_pr(&self, key: &PrKey) -> Result<(), PollerError> {
         let issue_comments = self
             .forgejo
@@ -384,7 +412,7 @@ impl ChatPoller {
         // Claim every new mention in ascending id order. Claims are kept
         // per id, so one made by the webhook for a newer top-level comment
         // does not hide an older inline reply listed here.
-        let mut to_dispatch: Vec<(&PrReviewComment, bool)> = Vec::new();
+        let mut to_dispatch = Vec::new();
         for (&id, &(comment, is_inline)) in candidates.range(watermark.saturating_add(1)..) {
             // Case-insensitive to match the webhook handler's
             // is_bot_self. Forgejo logins are case-insensitively
@@ -395,10 +423,12 @@ impl ChatPoller {
             if comment.user.login.eq_ignore_ascii_case(&self.bot_login) {
                 continue; // never reply to ourselves
             }
-            if self.mentions_bot(&comment.body)
-                && claim_chat_comment(&self.cursors, key.clone(), id).await
+            if !self.mentions_bot(&comment.body) {
+                continue;
+            }
+            if let ChatClaim::Owned(route) = claim_chat_route(&self.cursors, key.clone(), id).await
             {
-                to_dispatch.push((comment, is_inline));
+                to_dispatch.push((comment, is_inline, route));
             }
         }
         // Everything listed this cycle is now handled, so move the
@@ -414,7 +444,7 @@ impl ChatPoller {
 
         // Thread roots are only needed for inline replies being answered;
         // build the anchor index once, over the deduplicated comments.
-        let roots = if to_dispatch.iter().any(|&(_, is_inline)| is_inline) {
+        let roots = if to_dispatch.iter().any(|entry| entry.1) {
             thread_roots(
                 candidates
                     .values()
@@ -425,7 +455,7 @@ impl ChatPoller {
             HashMap::new()
         };
 
-        for (comment, is_inline) in to_dispatch {
+        for (comment, is_inline, route) in to_dispatch {
             let reply_to = is_inline.then(|| thread_root_id(&roots, comment));
             let id = comment.id;
             let command = parse_chat_command(&comment.body, &self.bot_name);
@@ -443,7 +473,9 @@ impl ChatPoller {
                 bot_login: &self.bot_name,
                 reply_to_comment_id: reply_to,
             };
-            match handler.handle(ctx, command).await {
+            let intent = *route.get_or_init(|| handler.resolve_intent(&command)).await;
+            finish_chat_route(&self.cursors, key, id, &route, intent).await;
+            match handler.handle_resolved(ctx, command, intent).await {
                 Ok(()) => {
                     if let Some(metrics) = self.metrics.as_ref() {
                         metrics.record_poll_mention_dispatched();
@@ -556,12 +588,77 @@ pub async fn claim_chat_comment(
     comment_id: u64,
 ) -> bool {
     let mut guard = cursors.lock().await;
-    match guard.entry(key) {
-        Entry::Vacant(slot) => {
-            slot.insert(CommentCursor::at(comment_id));
-            true
+    claim_comment(&mut guard, key, comment_id).1
+}
+
+/// Claim chat execution and share the route with a concurrent or late webhook.
+/// A skipped comment with no recorded route may still trigger an automatic follow-up.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) async fn claim_chat_route(
+    cursors: &SharedCommentCursors,
+    key: PrKey,
+    comment_id: u64,
+) -> ChatClaim {
+    let mut guard = cursors.lock().await;
+    let (cursor, claimed) = claim_comment(&mut guard, key, comment_id);
+    if claimed {
+        let route = Arc::new(OnceCell::new());
+        cursor.pending_routes.insert(comment_id, Arc::clone(&route));
+        ChatClaim::Owned(route)
+    } else if let Some(route) = cursor.pending_routes.get(&comment_id) {
+        ChatClaim::Pending(Arc::clone(route))
+    } else if cursor.selected_re_reviews.contains(&comment_id) {
+        ChatClaim::SelectedReReview
+    } else {
+        ChatClaim::Skipped
+    }
+}
+
+/// Release an in-flight route, retaining only the selection of a re-review.
+/// An old classification must not modify a replacement cursor after a reset.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) async fn finish_chat_route(
+    cursors: &SharedCommentCursors,
+    key: &PrKey,
+    comment_id: u64,
+    route: &Arc<OnceCell<CommandIntent>>,
+    intent: CommandIntent,
+) {
+    let mut guard = cursors.lock().await;
+    let Some(cursor) = guard.get_mut(key) else {
+        return;
+    };
+    if cursor
+        .pending_routes
+        .get(&comment_id)
+        .is_some_and(|pending| Arc::ptr_eq(pending, route))
+    {
+        cursor.pending_routes.remove(&comment_id);
+        if intent.is_re_review() {
+            cursor.selected_re_reviews.insert(comment_id);
         }
-        Entry::Occupied(mut slot) => slot.get_mut().claim(comment_id),
+    }
+}
+
+/// Claim an ID under the cursor lock, seeding the watermark on first sight.
+fn claim_comment(
+    cursors: &mut HashMap<PrKey, CommentCursor>,
+    key: PrKey,
+    comment_id: u64,
+) -> (&mut CommentCursor, bool) {
+    match cursors.entry(key) {
+        Entry::Vacant(slot) => (slot.insert(CommentCursor::at(comment_id)), true),
+        Entry::Occupied(slot) => {
+            let cursor = slot.into_mut();
+            let claimed = cursor.claim(comment_id);
+            (cursor, claimed)
+        }
     }
 }
 

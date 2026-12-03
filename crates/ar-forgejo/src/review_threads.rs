@@ -294,6 +294,7 @@ fn collect_owned_roots(
                 replies,
             );
             owned.additional_findings = blockers;
+            owned.historical_anchor.clone_from(&anchor);
             owned.anchor = anchor;
             result.push(Thread { owned, root });
         }

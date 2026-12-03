@@ -52,8 +52,8 @@ pub use crate::{
     ignored::{build_glob_set, filter_changed_files, filter_diff_paths},
     mapping::output_to_review_request,
     pipeline::{
-        review_pull_request, review_pull_request_with_increment, ReviewArgs, ReviewOutcome,
-        VerifyMode,
+        review_pull_request, review_pull_request_with_increment,
+        review_pull_request_with_workspace, ReviewArgs, ReviewOutcome, VerifyMode,
     },
     rag_context::format_repo_context,
     review_core::{run_review_core, ReviewCoreArgs, ReviewDraft},

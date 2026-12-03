@@ -7,8 +7,8 @@
 
 use crate::error::ReviewError;
 use ar_forge::ChangedFile;
-use core::iter;
 use core::time::Duration;
+use core::{iter, ops::Range};
 use std::{collections::HashMap, env, ffi::OsStr, io, path::Path, process::Stdio};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt as _;
@@ -131,6 +131,42 @@ pub struct LocalDiff {
     pub truncated: bool,
 }
 
+/// Conclusive outcomes of looking up a regular-file path in a pinned tree.
+enum FileEntry {
+    /// The exact path does not exist in the tree.
+    Absent,
+    /// An ordinary file, not a tree, symlink, or submodule.
+    Regular {
+        /// Git's regular-file mode (including the executable bit).
+        mode: String,
+        /// Blob object ID.
+        oid: String,
+    },
+}
+
+/// Exact line bytes represented in a textual Git diff.
+#[derive(PartialEq, Eq)]
+struct EditLine<'diff> {
+    /// Whether the line ends in a newline in the blob.
+    terminated: bool,
+    /// Line contents without the terminating newline.
+    text: &'diff str,
+}
+
+/// One contiguous edit from a zero-context diff.
+struct EditHunk<'diff> {
+    /// Exact added lines.
+    added: Vec<EditLine<'diff>>,
+    /// Verbatim edit for the assessment prompt, without diff metadata.
+    body: &'diff str,
+    /// Range in the changed blob.
+    new: Range<u32>,
+    /// Range in the original blob, with insertions expressed between lines.
+    old: Range<u32>,
+    /// Exact removed lines.
+    removed: Vec<EditLine<'diff>>,
+}
+
 /// A cloned repository on local disk, alive for as long as the value lives.
 #[derive(Debug)]
 #[expect(
@@ -139,6 +175,8 @@ pub struct LocalDiff {
               renaming it breaks that crate"
 )]
 pub struct PreparedWorkspace {
+    /// Pinned base tip supplied when this workspace was prepared.
+    base_sha: Option<String>,
     /// Temporary directory holding the clone; deleted on drop.
     dir: TempDir,
     /// Commit checked out in the workspace.
@@ -151,6 +189,12 @@ pub struct PreparedWorkspace {
 }
 
 impl PreparedWorkspace {
+    /// The exact comparison base for a successful local PR diff.
+    #[must_use = "the comparison base is used for review provenance"]
+    pub(crate) fn comparison_base(&self) -> Option<&str> {
+        self.merge_base.as_deref().ok()
+    }
+
     /// `git diff <from> <head>` with attributes read from `attributes_tree`,
     /// read up to `max_bytes` and cut at the last whole line.
     async fn diff_to_head(
@@ -184,6 +228,47 @@ impl PreparedWorkspace {
         })
     }
 
+    /// Look up exactly one path. Only a successful, empty listing proves absence;
+    /// failures, incomplete listings, and unsupported entries are inconclusive.
+    async fn file_entry(&self, commit: &str, path: &str) -> Option<FileEntry> {
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let (raw, truncated) = git_stdout_bounded_in(
+            self.path(),
+            8192,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                commit,
+                "--",
+                path,
+            ],
+        )
+        .await
+        .ok()?;
+        if truncated {
+            return None;
+        }
+        if raw.is_empty() {
+            return Some(FileEntry::Absent);
+        }
+        let (entry, name) = str::from_utf8(&raw)
+            .ok()?
+            .strip_suffix('\0')?
+            .split_once('\t')?;
+        if name != path {
+            return None;
+        }
+        let (mode, oid) = entry.split_once(" blob ")?;
+        (matches!(mode, "100644" | "100755") && is_valid_git_sha(oid)).then(|| FileEntry::Regular {
+            mode: mode.to_owned(),
+            oid: oid.to_owned(),
+        })
+    }
+
     /// Unified diff of the commits pushed since an earlier review: from the
     /// merge base of the previously reviewed commit and the head, to the
     /// head. The same comparison as the host's `previous...head` compare
@@ -211,6 +296,71 @@ impl PreparedWorkspace {
             .map_err(|reason| WorkspaceError::NoIncrementalBase(reason.clone()))?;
         self.diff_to_head(incremental_base, merge_base, LOCAL_DIFF_MAX_BYTES)
             .await
+    }
+
+    /// Require the same unique merge base for both comparisons: a base
+    /// merge into the PR is not evidence that the author reverted a hunk.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "the deleted-file case only needs the regular entry kind"
+    )]
+    async fn inverse_edit(
+        &self,
+        base: &str,
+        previous: &str,
+        path: &str,
+        line: u32,
+    ) -> Option<String> {
+        let baseline = self.merge_base.as_deref().ok()?;
+        for (left, right, expected) in [
+            (previous, self.head_sha.as_str(), previous),
+            (base, previous, baseline),
+            (base, self.head_sha.as_str(), baseline),
+        ] {
+            let common = git_stdout_in(self.path(), &["merge-base", "--all", left, right])
+                .await
+                .ok()?;
+            if str::from_utf8(&common).ok()?.trim_end() != expected {
+                return None;
+            }
+        }
+        let (baseline_entry, prior_entry, head_entry) = tokio::join!(
+            self.file_entry(baseline, path),
+            self.file_entry(previous, path),
+            self.file_entry(&self.head_sha, path),
+        );
+        let (original_diff, delta_diff) = match (baseline_entry?, prior_entry?, head_entry?) {
+            (
+                FileEntry::Regular { mode, oid: from },
+                FileEntry::Regular {
+                    mode: prior_mode,
+                    oid: prior,
+                },
+                FileEntry::Regular {
+                    mode: head_mode,
+                    oid: head,
+                },
+            ) if mode == prior_mode && mode == head_mode => tokio::join!(
+                self.revert_diff(baseline, &from, &prior, None),
+                self.revert_diff(baseline, &prior, &head, None),
+            ),
+            (FileEntry::Absent, FileEntry::Regular { .. }, FileEntry::Absent) => {
+                tokio::join!(
+                    self.revert_diff(baseline, baseline, previous, Some(path)),
+                    self.revert_diff(baseline, previous, &self.head_sha, Some(path)),
+                )
+            }
+            _ => return None,
+        };
+        let original_patch = original_diff?;
+        let delta_patch = delta_diff?;
+        let original_edit = edit_hunks(&original_patch).find(|edit| edit.new.contains(&line))?;
+        let inverse = edit_hunks(&delta_patch).find(|edit| {
+            edit.old == original_edit.new
+                && edit.removed == original_edit.added
+                && edit.added == original_edit.removed
+        })?;
+        (inverse.body.len() <= 8000).then(|| inverse.body.to_owned())
     }
 
     /// The merge base of the pull request's base and head commits, when
@@ -336,6 +486,68 @@ impl PreparedWorkspace {
             .as_deref()
             .map_err(|reason| WorkspaceError::NoMergeBase(reason.clone()))
     }
+
+    /// Compare pinned objects without head attributes, external drivers or textconv.
+    async fn revert_diff(
+        &self,
+        baseline: &str,
+        from: &str,
+        to: &str,
+        path: Option<&str>,
+    ) -> Option<String> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
+            "--unified=0",
+            "--inter-hunk-context=0",
+            from,
+            to,
+            "--",
+        ];
+        args.extend(path);
+        let (raw, truncated) = git_stdout_bounded_in(
+            self.path(),
+            128 * 1024,
+            &with_attributes_from(baseline, &args),
+        )
+        .await
+        .ok()?;
+        if truncated || raw.contains(&0) {
+            return None;
+        }
+        String::from_utf8(raw).ok()
+    }
+
+    /// Prove that a push exactly inverted the edit at a historical new-side
+    /// anchor. Use pinned blobs, not the worktree or a walkthrough diff.
+    pub(crate) async fn reverted_hunk(
+        &self,
+        head: &str,
+        base: &str,
+        previous: &str,
+        path: &str,
+        line: u32,
+    ) -> Option<String> {
+        if head != self.head_sha
+            || self.base_sha.as_deref() != Some(base)
+            || previous == head
+            || !is_valid_git_sha(previous)
+        {
+            return None;
+        }
+        time::timeout(
+            Duration::from_secs(2),
+            self.inverse_edit(base, previous, path, line),
+        )
+        .await
+        .ok()?
+    }
 }
 
 /// Build the authenticated clone URL for a given Forgejo `(base, owner, repo)`.
@@ -370,6 +582,57 @@ pub fn build_clone_url(
     url.set_password(Some(token))
         .map_err(|()| WorkspaceError::CredentialEncoding)?;
     Ok(url.to_string())
+}
+
+/// Read only complete textual hunks. Git's EOF marker applies to the
+/// preceding line on that side of the diff, not to the opposite side.
+fn edit_hunks(diff: &str) -> impl Iterator<Item = EditHunk<'_>> {
+    diff.strip_suffix('\n')
+        .into_iter()
+        .flat_map(|patch| patch.split("\n@@ ").skip(1))
+        .filter_map(|hunk| {
+            let (header, body) = hunk.split_once('\n')?;
+            let mut fields = header.split_ascii_whitespace();
+            let old = edit_range(fields.next()?.strip_prefix('-')?)?;
+            let new = edit_range(fields.next()?.strip_prefix('+')?)?;
+            let mut removed = Vec::new();
+            let mut added = Vec::new();
+            // Split on LF, not `lines()`: a CR is part of the blob payload.
+            let mut lines = body.split('\n').peekable();
+            while let Some(diff_line) = lines.next() {
+                let (side, text) = if let Some(text) = diff_line.strip_prefix('-') {
+                    (&mut removed, text)
+                } else {
+                    (&mut added, diff_line.strip_prefix('+')?)
+                };
+                if side
+                    .last()
+                    .is_some_and(|last: &EditLine<'_>| !last.terminated)
+                {
+                    return None;
+                }
+                let terminated = lines.next_if_eq(&"\\ No newline at end of file").is_none();
+                side.push(EditLine { terminated, text });
+            }
+            (usize::try_from(old.end.checked_sub(old.start)?).ok()? == removed.len()
+                && usize::try_from(new.end.checked_sub(new.start)?).ok()? == added.len())
+            .then_some(EditHunk {
+                added,
+                body,
+                new,
+                old,
+                removed,
+            })
+        })
+}
+
+/// Parse unified diff coordinates without conflating zero-length ranges with
+/// line positions: Git names the line before an insertion for an empty range.
+fn edit_range(field: &str) -> Option<Range<u32>> {
+    let (start_field, count_field) = field.split_once(',').unwrap_or((field, "1"));
+    let start: u32 = start_field.parse().ok()?;
+    let count: u32 = count_field.parse().ok()?;
+    Some(start..start.checked_add(count)?)
 }
 
 /// Clone the repo at `head_sha` into a fresh tempdir and return its path.
@@ -528,6 +791,7 @@ async fn prepare_workspace_with_fetch_budget(
     Ok(PreparedWorkspace {
         dir,
         head_sha: head_sha.to_owned(),
+        base_sha: base_sha.map(str::to_owned),
         incremental_base,
         merge_base,
     })
@@ -565,6 +829,11 @@ async fn locate_merge_base(
     base_sha: &str,
     deepen_steps: &[u32],
 ) -> Result<String, MergeBaseUnavailable> {
+    // The PR-base fetch may already have brought in the previous review's
+    // history. A depth-one fetch would cut off those verified parent links.
+    if let Some(merge_base) = merge_base_of(path, head_sha, base_sha).await {
+        return Ok(merge_base);
+    }
     git_in(path, &["fetch", "--depth=1", "origin", base_sha])
         .await
         .map_err(|err| MergeBaseUnavailable::Fetch(err.to_string()))?;
