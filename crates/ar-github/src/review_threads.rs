@@ -1,7 +1,7 @@
 //! Strict GitHub thread inventory, separate from best-effort REST review context.
 
 use crate::{host_error, Client, Error, MAX_LIST_PAGES, STATUS_REQUEST_TIMEOUT};
-use ar_forge::{HostError, OwnedReviewThread};
+use ar_forge::{HostError, OwnedReviewThread, ReviewThreadAnchor};
 use core::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,8 +13,9 @@ const THREAD_QUERIES: &str = "
     query ReviewThreads($owner: String!, $repo: String!, $number: Int!, $after: String) {
         repository(owner: $owner, name: $repo) {
             pullRequest(number: $number) {
+                baseRefOid headRefOid
                 reviewThreads(first: 100, after: $after) {
-                    nodes { id isResolved path comments(first: 1) { ...CommentPage } }
+                    nodes { id isResolved isOutdated path line diffSide comments(first: 1) { ...CommentPage } }
                     pageInfo { hasNextPage endCursor }
                     totalCount
                 }
@@ -178,7 +179,7 @@ struct RepositoryData {
 #[serde(rename_all = "camelCase")]
 struct RepositoryPullRequest {
     /// PR scoped to that repository.
-    pull_request: ReviewThreads,
+    pull_request: PullRequestThreadInventory,
 }
 
 /// GraphQL result of the thread resolution mutation.
@@ -198,9 +199,16 @@ struct ResolvePayload {
 
 /// Thread row including the first page of comments.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReviewThread {
     /// Initial page, requested with a single root comment.
     comments: Connection<Comment>,
+    /// Side in the current diff.
+    diff_side: Option<String>,
+    /// Whether the anchor is outdated.
+    is_outdated: Option<bool>,
+    /// Current line, absent when GitHub cannot locate it.
+    line: Option<u32>,
     /// Repository path referenced by this thread.
     path: String,
     /// Thread identity and resolution state.
@@ -208,10 +216,34 @@ struct ReviewThread {
     state: ThreadState,
 }
 
+impl ReviewThread {
+    /// Never use an outdated or original line to suppress a current finding.
+    fn anchor(&self, head: Option<&str>, base: Option<&str>) -> Option<ReviewThreadAnchor> {
+        let head_sha = head.filter(|sha| !sha.is_empty())?;
+        let line = self.line.filter(|line| *line > 0)?;
+        if self.is_outdated != Some(false) {
+            return None;
+        }
+        match self.diff_side.as_deref()? {
+            "RIGHT" => Some(ReviewThreadAnchor::new_side(head_sha.to_owned(), line)),
+            "LEFT" => Some(ReviewThreadAnchor::old_side(
+                head_sha.to_owned(),
+                base.filter(|sha| !sha.is_empty())?.to_owned(),
+                line,
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// PR fields returned by the thread inventory query.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewThreads {
+struct PullRequestThreadInventory {
+    /// Current base revision.
+    base_ref_oid: Option<String>,
+    /// Current head revision.
+    head_ref_oid: Option<String>,
     /// Connection scoped to the requested PR.
     review_threads: Connection<ReviewThread>,
 }
@@ -332,6 +364,7 @@ impl<'client> ThreadClient<'client> {
     async fn owned_blocker(
         &self,
         thread: ReviewThread,
+        anchor: Option<ReviewThreadAnchor>,
         bot_id: u64,
         token: &str,
     ) -> Result<Option<OwnedReviewThread>, HostError> {
@@ -392,12 +425,9 @@ impl<'client> ThreadClient<'client> {
             next = pagination.advance(&page)?;
             comments = page.nodes.into_iter();
         }
-        Ok(Some(OwnedReviewThread::new(
-            thread.state.id,
-            thread.path,
-            root.body,
-            replies,
-        )))
+        let mut owned = OwnedReviewThread::new(thread.state.id, thread.path, root.body, replies);
+        owned.anchor = anchor;
+        Ok(Some(owned))
     }
 
     /// Read a complete inventory of unresolved blockers owned by the App.
@@ -423,7 +453,11 @@ impl<'client> ThreadClient<'client> {
                     token,
                 )
                 .await?;
-            let page = data.repository.pull_request.review_threads;
+            let PullRequestThreadInventory {
+                base_ref_oid,
+                head_ref_oid,
+                review_threads: page,
+            } = data.repository.pull_request;
             after = pagination.advance(&page)?;
             for thread in page.nodes {
                 if thread.state.id.is_empty() || !ids.insert(thread.state.id.clone()) {
@@ -432,7 +466,8 @@ impl<'client> ThreadClient<'client> {
                 if thread.state.is_resolved {
                     continue;
                 }
-                if let Some(blocker) = self.owned_blocker(thread, bot_id, token).await? {
+                let anchor = thread.anchor(head_ref_oid.as_deref(), base_ref_oid.as_deref());
+                if let Some(blocker) = self.owned_blocker(thread, anchor, bot_id, token).await? {
                     blockers.push(blocker);
                 }
             }

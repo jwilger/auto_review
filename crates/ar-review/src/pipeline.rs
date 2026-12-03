@@ -854,7 +854,7 @@ async fn reconcile_findings(
     output.findings.retain(|finding| {
         finding.line_start == 0
             || finding.severity != ReviewSeverity::Error
-            || !status.already_posted(&finding.path, &finding_to_comment(finding).body)
+            || !status.already_posted(args, &finding_to_comment(finding))
     });
     let has_new_blocker = output
         .findings
@@ -1130,6 +1130,7 @@ mod tests {
     #[derive(Default)]
     struct FakeReviewHost {
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
     }
 
     #[async_trait]
@@ -1249,13 +1250,32 @@ mod tests {
             Ok(())
         }
 
+        async fn resolve_owned_review_thread(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+            thread: &ar_forge::OwnedReviewThread,
+        ) -> Result<(), ar_forge::HostError> {
+            let mut threads = self.threads.lock().map_err(|error| {
+                ar_forge::HostError::new(format!("poisoned test inventory: {error}"))
+            })?;
+            threads.retain(|candidate| candidate.id != thread.id);
+            Ok(())
+        }
+
         async fn unresolved_owned_review_threads(
             &self,
             _owner: &str,
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
-            Ok(Vec::new())
+            self.threads
+                .lock()
+                .map(|threads| threads.clone())
+                .map_err(|error| {
+                    ar_forge::HostError::new(format!("poisoned test inventory: {error}"))
+                })
         }
 
         async fn update_pull_request(
@@ -1415,6 +1435,120 @@ mod tests {
         let posted = host.posted_reviews.lock().unwrap();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].commit_id, "abc123");
+    }
+
+    #[expect(
+        clippy::absolute_paths,
+        clippy::expect_used,
+        reason = "local test fixture and labelled assertions"
+    )]
+    async fn post_follow_up(
+        anchor: Option<ar_forge::ReviewThreadAnchor>,
+        addressed: bool,
+    ) -> CreateReviewRequest {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
+        let concern = "\u{1f534} **Error:** (blocking) **Handle failure** \u{2014} Handle the returned error.";
+        let reply = "The first call now propagates the error to its caller.";
+        let body = if addressed {
+            concern.to_owned()
+        } else {
+            format!("{concern}\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.")
+        };
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread".to_owned(),
+            "src/lib.rs".to_owned(),
+            body,
+            vec![reply.to_owned()],
+        );
+        thread.anchor = anchor;
+        let host = FakeReviewHost {
+            threads: Mutex::new(vec![thread]),
+            ..FakeReviewHost::default()
+        };
+        let assessment = if addressed {
+            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
+        } else {
+            r#"{"addressed":false,"source":"reply","evidence":""}"#
+        };
+        let llm = router_with(Arc::new(CannedProvider::new(vec![
+            assessment,
+            r#"{"summary":"check both calls","findings":[{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}]}"#,
+        ]))).with(ModelTier::Cheap, Arc::new(CannedProvider::new(vec![
+            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
+        ])));
+        review_pull_request(ReviewArgs {
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "head",
+            base_ref: &test_base_ref(),
+            pr_title: "fix: propagate errors",
+            pr_body: "Propagate errors from both calls.",
+            ignored_paths: &GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: None,
+            diff_override: Some(diff),
+            previous_review_sha: None,
+            verify_mode: VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: crate::config::PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("post follow-up review");
+        if addressed {
+            assert_eq!(
+                host.threads.into_inner().expect("test inventory"),
+                Vec::<ar_forge::OwnedReviewThread>::new()
+            );
+        }
+        host.posted_reviews
+            .into_inner()
+            .expect("posted reviews")
+            .pop()
+            .expect("follow-up review")
+    }
+
+    #[tokio::test]
+    async fn resolved_thread_does_not_hide_same_text_at_another_location() {
+        for anchor in [
+            Some(ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 1)),
+            Some(ar_forge::ReviewThreadAnchor::old_side(
+                "head".to_owned(),
+                "base".to_owned(),
+                2,
+            )),
+            Some(ar_forge::ReviewThreadAnchor::new_side(
+                "stale".to_owned(),
+                2,
+            )),
+            None,
+        ] {
+            let posted = post_follow_up(anchor, true).await;
+            assert_eq!(posted.event, ReviewEvent::RequestChanges);
+            assert_eq!(posted.comments.len(), 1);
+            assert_eq!(
+                posted
+                    .comments
+                    .first()
+                    .and_then(|comment| comment.new_position),
+                Some(2)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertainty_footer_does_not_duplicate_same_thread() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let posted = post_follow_up(Some(anchor), false).await;
+        assert_eq!(posted.event, ReviewEvent::RequestChanges);
+        assert_eq!(posted.comments.len(), 0);
     }
 
     #[test]

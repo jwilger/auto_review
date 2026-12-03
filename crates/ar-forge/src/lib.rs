@@ -71,12 +71,62 @@ impl HostCapabilities {
     }
 }
 
+/// A line in the diff version that the forge associated with a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReviewThreadPosition {
+    /// One-based line on the head side.
+    New(u32),
+    /// One-based line on the base side, qualified by the comparison base.
+    #[non_exhaustive]
+    Old {
+        /// Base revision of the comparison.
+        base_sha: String,
+        /// One-based line number.
+        line: u32,
+    },
+}
+
+/// A thread anchor with enough revision evidence to compare to a new finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReviewThreadAnchor {
+    /// Head revision of the comparison.
+    pub head_sha: String,
+    /// Side and line within that comparison.
+    pub position: ReviewThreadPosition,
+}
+
+impl ReviewThreadAnchor {
+    /// Construct an anchor on the head side of a diff.
+    #[inline]
+    #[must_use = "constructing an anchor has no side effect"]
+    pub fn new_side(head_sha: String, line: u32) -> Self {
+        Self {
+            head_sha,
+            position: ReviewThreadPosition::New(line),
+        }
+    }
+
+    /// Construct an anchor on the base side of a diff.
+    #[inline]
+    #[must_use = "constructing an anchor has no side effect"]
+    pub fn old_side(head_sha: String, base_sha: String, line: u32) -> Self {
+        Self {
+            head_sha,
+            position: ReviewThreadPosition::Old { base_sha, line },
+        }
+    }
+}
+
 /// An unresolved blocking thread whose root belongs to the authenticated bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OwnedReviewThread {
     /// Additional independent blockers in the same native conversation.
     pub additional_findings: Vec<String>,
+    /// Verified diff anchor, when the forge provides enough evidence.
+    pub anchor: Option<ReviewThreadAnchor>,
     /// Original blocker text.
     pub finding: String,
     /// Host-specific resolution identifier.
@@ -100,6 +150,7 @@ impl OwnedReviewThread {
     pub fn new(id: String, path: String, finding: String, replies: Vec<String>) -> Self {
         Self {
             additional_findings: Vec::new(),
+            anchor: None,
             finding,
             id,
             path,

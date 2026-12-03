@@ -6,7 +6,7 @@
 )]
 
 use crate::metrics::Metrics;
-use crate::webhook::{is_safe_repo_path_segment, ReviewEdits};
+use crate::webhook::{is_safe_repo_path_segment, CandidateRejection, ReviewEdits};
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
@@ -14,6 +14,7 @@ use ar_github::{CheckProgress, InstallationRef, ReviewWaitEnd, WebhookRepository
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{CheckRequirement, GitHubAutomaticReview};
 use ar_review::load_repo_config_from_base;
+use core::future::{ready, Future};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde::Deserialize;
@@ -80,6 +81,30 @@ impl Candidates {
     pub(crate) async fn is_empty(&self) -> bool {
         self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
     }
+
+    /// Fill or drain the candidate queue independently of the watcher tasks.
+    pub(crate) async fn set_candidate_queue_full(&self, full: bool) {
+        let mut active = self.active.lock().await;
+        if full {
+            assert!(active.is_empty());
+            active.extend((0..MAX_CANDIDATES).map(|index| {
+                (
+                    Revision {
+                        number: 0,
+                        owner: "saturation-fixture".to_owned(),
+                        repo: index.to_string(),
+                        sha: "deadbeef".to_owned(),
+                    },
+                    Pending {
+                        force: Arc::default(),
+                        retry: None,
+                    },
+                )
+            }));
+        } else {
+            active.clear();
+        }
+    }
 }
 
 /// PR head in a webhook delivery.
@@ -113,6 +138,13 @@ pub(crate) struct PullRequestEvent {
     repository: WebhookRepository,
     /// Actor responsible for the edit (not needed for existing lifecycle events).
     sender: Option<WebhookUser>,
+}
+
+impl PullRequestEvent {
+    /// Edits defer delivery dedup until the candidate can be admitted.
+    pub(crate) fn is_edit(&self) -> bool {
+        self.action == "edited"
+    }
 }
 
 /// Identity of one candidate review.
@@ -316,7 +348,12 @@ fn readiness_from_pr(revision: &Revision, policy: &Policy, pr: PullRequestSummar
 }
 
 /// Start one background watch for an eligible PR revision.
-pub(crate) async fn schedule(state: &AppState, github: GitHubDeps, evt: PullRequestEvent) {
+pub(crate) async fn schedule(
+    state: &AppState,
+    github: GitHubDeps,
+    evt: PullRequestEvent,
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
     let (force, retry) = match evt.action.as_str() {
         "opened" | "synchronize" => (false, false),
         "ready_for_review" | "reopened" => (false, true),
@@ -328,7 +365,7 @@ pub(crate) async fn schedule(state: &AppState, github: GitHubDeps, evt: PullRequ
         {
             (true, true)
         }
-        _ => return,
+        _ => return CandidateRejection::check_duplicate(duplicate).await,
     };
     let revision = Revision {
         owner: evt.repository.owner.login,
@@ -336,19 +373,16 @@ pub(crate) async fn schedule(state: &AppState, github: GitHubDeps, evt: PullRequ
         number: evt.number,
         sha: evt.pull_request.head.sha,
     };
-    if !enqueue(
+    enqueue(
         Arc::clone(&state.metrics),
         github,
         revision,
         evt.installation.id,
-        force,
-        retry,
+        (force, retry),
         Instant::now(),
+        duplicate,
     )
     .await
-    {
-        tracing::warn!("GitHub review readiness queue is full");
-    }
 }
 
 /// Resolve the current PR head off the HTTP path; comments do not name a review revision.
@@ -394,11 +428,12 @@ pub(crate) fn schedule_comment(
                         github.clone(),
                         revision.clone(),
                         installation.id,
-                        true,
-                        true,
+                        (true, true),
                         started,
+                        ready(false),
                     )
                     .await
+                    .is_ok()
                     {
                         break;
                     }
@@ -439,18 +474,24 @@ async fn enqueue(
     github: GitHubDeps,
     revision: Revision,
     installation: u64,
-    force: bool,
-    retry: bool,
+    intent: (bool, bool),
     first_attempt: Instant,
-) -> bool {
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
+    let (force, retry) = intent;
     if !is_safe_repo_path_segment(&revision.owner)
         || !is_safe_repo_path_segment(&revision.repo)
         || !valid_sha(&revision.sha)
     {
-        return true;
+        return CandidateRejection::check_duplicate(duplicate).await;
     }
     let pending_force = {
         let mut active = github.review_candidates.active.lock().await;
+        if active.len() >= MAX_CANDIDATES && !active.contains_key(&revision) {
+            return Err(CandidateRejection::Full);
+        }
+        // Keep the slot (or coalescing target) available until the delivery is claimed.
+        CandidateRejection::check_duplicate(duplicate).await?;
         if let Some(pending) = active.get_mut(&revision) {
             if force {
                 pending.force.store(true, Ordering::Relaxed);
@@ -458,10 +499,7 @@ async fn enqueue(
             if retry {
                 pending.retry = Some(installation);
             }
-            return true;
-        }
-        if active.len() >= MAX_CANDIDATES {
-            return false;
+            return Ok(());
         }
         let pending_force = Arc::new(AtomicBool::new(force));
         let _prior = active.insert(
@@ -501,7 +539,7 @@ async fn enqueue(
             }
         }
     });
-    true
+    Ok(())
 }
 
 /// Reject non-hex values before interpolating a SHA into an API path.

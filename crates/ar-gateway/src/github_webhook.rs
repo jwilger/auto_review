@@ -2,6 +2,7 @@
 
 use crate::dedup::CheckResult;
 use crate::github_review::{schedule, schedule_comment, PullRequestEvent};
+use crate::webhook::candidate_response;
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
@@ -103,15 +104,17 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .unwrap_or("");
     state.metrics.record_event(event);
 
-    if !matches!(event, "issue_comment" | "pull_request_review_comment")
-        && is_duplicate(&state, &headers).await
+    if !matches!(
+        event,
+        "pull_request" | "issue_comment" | "pull_request_review_comment"
+    ) && is_duplicate(&state, &headers).await
     {
         return (StatusCode::OK, "duplicate").into_response();
     }
 
     match event {
         "ping" => (StatusCode::OK, "pong").into_response(),
-        "pull_request" => handle_pull_request(&state, github, &body).await,
+        "pull_request" => handle_pull_request(&state, github, &body, &headers).await,
         "issue_comment" => {
             let evt: IssueCommentEvent = match serde_json::from_slice(&body) {
                 Ok(evt) => evt,
@@ -204,21 +207,41 @@ fn pr_payload_fits_limit(body: &[u8]) -> bool {
 }
 
 /// Parse the signed PR delivery and schedule its readiness watch.
-async fn handle_pull_request(state: &AppState, github: GitHubDeps, body: &[u8]) -> Response {
+async fn handle_pull_request(
+    state: &AppState,
+    github: GitHubDeps,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Response {
+    let duplicate = || is_duplicate(state, headers);
     if !pr_payload_fits_limit(body) {
-        return reject(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "pull request payload too large",
-        );
+        return if duplicate().await {
+            (StatusCode::OK, "duplicate").into_response()
+        } else {
+            reject(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "pull request payload too large",
+            )
+        };
     }
     // The signed delivery is bounded above. The DTO has a fixed shape and
     // ignores additional GitHub fields without allocating a JSON value tree.
-    let evt: PullRequestEvent = match serde_json::from_slice(body) {
+    let parsed = serde_json::from_slice::<PullRequestEvent>(body);
+    let retry_on_full = parsed
+        .as_ref()
+        .is_ok_and(super::github_review::PullRequestEvent::is_edit);
+    if !retry_on_full && duplicate().await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    let evt = match parsed {
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
-    schedule(state, github, evt).await;
-    accepted()
+    let result = schedule(state, github, evt, async {
+        retry_on_full && duplicate().await
+    })
+    .await;
+    candidate_response(result, retry_on_full)
 }
 
 /// Routes new human comments to automatic admission or the existing mention handler.
@@ -965,6 +988,40 @@ mod tests {
         }
         wait_for_watch_exit(&deps).await;
         assert_eq!(dispatcher.jobs().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn github_pr_edit_can_be_redelivered_after_candidate_saturation() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        let post = || {
+            app.clone()
+                .oneshot(followup_request(&deps.webhook_secret, "body", "retry-full"))
+        };
+        deps.review_candidates.set_candidate_queue_full(true).await;
+        assert_eq!(
+            post().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        deps.review_candidates.set_candidate_queue_full(false).await;
+        assert_eq!(post().await.unwrap().status(), StatusCode::ACCEPTED);
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(post().await.unwrap().status(), StatusCode::OK);
+        wait_for_watch_exit(&deps).await;
+        let jobs = dispatcher.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs.first().unwrap().force);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
     reason = "Wiremock JSON fixtures use small JSON numbers and known object keys"
 )]
 mod tests {
-    use ar_forge::{OwnedReviewThread, ReviewHost as _};
+    use ar_forge::{OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
     use ar_forgejo::Client;
     use core::slice;
     use serde_json::{json, Value};
@@ -87,8 +87,14 @@ mod tests {
         let (server, client) = setup("18.0.0", json!({"id":42, "login":"actual-bot"})).await;
         // An instance may clamp the requested page size below 50.
         for (page, rows) in [
-            ("1", json!([{"id":1, "comments_count":4}])),
-            ("2", json!([{"id":2, "comments_count":2}])),
+            (
+                "1",
+                json!([{"id":1, "comments_count":5, "commit_id":"head"}]),
+            ),
+            (
+                "2",
+                json!([{"id":2, "comments_count":2, "commit_id":"head"}]),
+            ),
             ("3", json!([])),
         ] {
             reviews(
@@ -100,6 +106,12 @@ mod tests {
         }
         let mut reply = comment(1, 6, 51, 8, "2026-11-20T02:00:01+02:00");
         reply["body"] = json!("Human reply to bot root");
+        let mut anchored = root();
+        anchored["commit_id"] = json!("head");
+        let mut blamed = comment(1, 13, 42, 12, "2026-11-20T00:00:00Z");
+        blamed["commit_id"] = json!("earlier-commit");
+        let mut old_side = comment(2, 20, 42, -8, "2026-11-20T00:00:00Z");
+        old_side["commit_id"] = json!("head");
         let mut resolved = comment(2, 21, 42, 14, "2026-11-20T00:00:00Z");
         resolved["resolver"] = json!({"id":51});
         review_comments(
@@ -107,31 +119,29 @@ mod tests {
             1,
             json!([
                 reply,
-                root(),
+                anchored,
+                blamed,
                 comment(1, 11, 51, -8, "2026-11-20T00:00:00Z"),
                 comment(1, 12, 42, -8, "2026-11-20T00:00:00Z")
             ]),
         )
         .await;
-        review_comments(
-            &server,
-            2,
-            json!([comment(2, 20, 42, -8, "2026-11-20T00:00:00Z"), resolved]),
-        )
-        .await;
+        review_comments(&server, 2, json!([old_side, resolved])).await;
         forbid_writes(&server).await;
 
         let threads = client
             .unresolved_owned_review_threads("acme", "demo", 7)
             .await
             .expect("strict inventory using the PAT user ID");
-        assert_eq!(threads.len(), 2);
-        assert!(threads
-            .iter()
-            .any(|thread| thread.id == "10" && thread.replies == ["Human reply to bot root"]));
-        assert!(threads
-            .iter()
-            .any(|thread| thread.id == "20" && thread.replies.is_empty()));
+        assert_eq!(threads.len(), 3);
+        assert!(threads.iter().any(|thread| thread.id == "10"
+            && thread.replies == ["Human reply to bot root"]
+            && thread.anchor == Some(ReviewThreadAnchor::new_side("head".to_owned(), 8))));
+        for id in ["13", "20"] {
+            assert!(threads.iter().any(|thread| thread.id == id
+                && thread.replies.is_empty()
+                && thread.anchor.is_none()));
+        }
     }
 
     #[tokio::test]

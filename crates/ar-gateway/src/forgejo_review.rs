@@ -5,7 +5,7 @@
     reason = "rustfmt uses shorthand for crate scope"
 )]
 
-use crate::webhook::is_safe_repo_path_segment;
+use crate::webhook::{is_safe_repo_path_segment, CandidateRejection};
 use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
@@ -14,6 +14,7 @@ use ar_orchestrator::ReviewJob;
 use ar_review::config::{AutomaticReview, CheckRequirement, ForgejoTrigger};
 use ar_review::load_repo_config_from_base;
 use ar_review::trusted_files::{ConfigProvenance, REPO_CONFIG_FILE_NAMES};
+use core::future::{ready, Future};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, time::Duration};
 use std::collections::{HashMap, HashSet};
@@ -91,6 +92,30 @@ impl Candidates {
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
         self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
+    }
+
+    /// Fill or drain the candidate queue independently of the watcher tasks.
+    pub(crate) async fn set_candidate_queue_full(&self, full: bool) {
+        let mut active = self.active.lock().await;
+        if full {
+            assert!(active.is_empty());
+            active.extend((0..MAX_CANDIDATES).map(|index| {
+                (
+                    Revision {
+                        number: 0,
+                        owner: "saturation-fixture".to_owned(),
+                        repo: index.to_string(),
+                        sha: "deadbeef".to_owned(),
+                    },
+                    Pending {
+                        force: Arc::default(),
+                        retry: false,
+                    },
+                )
+            }));
+        } else {
+            active.clear();
+        }
     }
 }
 
@@ -286,16 +311,15 @@ pub(crate) async fn schedule(
     deps: ForgejoDeps,
     evt: PullRequestEvent,
     trigger: Trigger,
-) {
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
     let revision = Revision {
         number: evt.number,
         owner: evt.repository.owner.login,
         repo: evt.repository.name,
         sha: evt.pull_request.head.sha,
     };
-    if !enqueue(state, deps, revision, trigger, Instant::now()).await {
-        tracing::warn!("Forgejo automatic review queue is full");
-    }
+    enqueue(state, deps, revision, trigger, Instant::now(), duplicate).await
 }
 
 /// Resolve the current PR head off the HTTP path; old comment payloads lack it.
@@ -339,8 +363,10 @@ pub(crate) fn schedule_comment(
                         revision.clone(),
                         Trigger::FollowUp,
                         started,
+                        ready(false),
                     )
                     .await
+                    .is_ok()
                     {
                         break;
                     }
@@ -382,26 +408,29 @@ async fn enqueue(
     revision: Revision,
     trigger: Trigger,
     first_attempt: Instant,
-) -> bool {
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
     if !is_safe_repo_path_segment(&revision.owner)
         || !is_safe_repo_path_segment(&revision.repo)
         || revision.sha.is_empty()
         || !revision.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return true;
+        return CandidateRejection::check_duplicate(duplicate).await;
     }
     let force = matches!(trigger, Trigger::FollowUp);
     let pending_force = {
         let mut active = deps.review_candidates.active.lock().await;
+        if active.len() >= MAX_CANDIDATES && !active.contains_key(&revision) {
+            return Err(CandidateRejection::Full);
+        }
+        // Keep the slot (or coalescing target) available until the delivery is claimed.
+        CandidateRejection::check_duplicate(duplicate).await?;
         if let Some(pending) = active.get_mut(&revision) {
             if force {
                 pending.force.store(true, Ordering::Relaxed);
             }
             pending.retry |= !matches!(trigger, Trigger::Push);
-            return true;
-        }
-        if active.len() >= MAX_CANDIDATES {
-            return false;
+            return Ok(());
         }
         let pending_force = Arc::new(AtomicBool::new(force));
         let _prior = active.insert(
@@ -430,7 +459,7 @@ async fn enqueue(
             started = Instant::now();
         }
     });
-    true
+    Ok(())
 }
 
 /// Check the live revision without relying on delivery metadata.

@@ -1,6 +1,6 @@
 //! Bot-owned blocking review threads through both GitHub review hosts.
 
-use ar_forge::{OwnedReviewThread, ReviewHost};
+use ar_forge::{OwnedReviewThread, ReviewHost, ReviewThreadAnchor};
 use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
@@ -80,8 +80,22 @@ fn thread(id: &str, resolved: bool, comments: &Value) -> Value {
     json!({"id": id, "isResolved": resolved, "path": "src/lib.rs", "comments": comments})
 }
 
+fn at_current_line(mut thread: Value, side: &str) -> Value {
+    const LINE: u32 = 8;
+    if let Some(row) = thread.as_object_mut() {
+        row.extend([
+            ("diffSide".to_owned(), json!(side)),
+            ("isOutdated".to_owned(), json!(false)),
+            ("line".to_owned(), json!(LINE)),
+        ]);
+    }
+    thread
+}
+
 fn threads(nodes: Vec<Value>, count: usize, next: Option<&str>) -> Value {
-    json!({"data": {"repository": {"pullRequest": {"reviewThreads": connection(nodes, count, next)}}}})
+    json!({"data": {"repository": {"pullRequest": {
+        "headRefOid": "head", "baseRefOid": "base", "reviewThreads": connection(nodes, count, next)
+    }}}})
 }
 
 #[expect(
@@ -209,10 +223,12 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
                 Some("reply"),
             ),
         );
+        let side = if per_repository { "LEFT" } else { "RIGHT" };
+        let anchored_root = at_current_line(owned_root, side);
         inventory(
             &server,
             Some("later"),
-            threads(vec![owned_root], 5, None),
+            threads(vec![anchored_root], 5, None),
             2,
         )
         .await;
@@ -222,12 +238,17 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
             json!({"data": {"resolveReviewThread": {"thread": {"id": "owned", "isResolved": true}}}}), 1).await;
 
         let owned = host.unresolved_owned_review_threads("o", "r", 5).await?;
-        let expected = OwnedReviewThread::new(
+        let mut expected = OwnedReviewThread::new(
             "owned".into(),
             "src/lib.rs".into(),
             BLOCKER.into(),
             vec!["Fixed the condition".into()],
         );
+        expected.anchor = Some(if per_repository {
+            ReviewThreadAnchor::old_side("head".to_owned(), "base".to_owned(), 8)
+        } else {
+            ReviewThreadAnchor::new_side("head".to_owned(), 8)
+        });
         assert_eq!(owned, from_ref(&expected));
         host.resolve_owned_review_thread("o", "r", 5, &expected)
             .await?;

@@ -1,7 +1,8 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
+use crate::mapping::UNCERTAINTY_FOOTER;
 use crate::pipeline::ReviewArgs;
-use ar_forge::OwnedReviewThread;
+use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
 use ar_llm::{CompleteRequest, Message, ModelTier, Router};
 use ar_prompts::fence_untrusted;
 use core::fmt::Write as _;
@@ -23,11 +24,30 @@ pub(super) struct ThreadStatus {
 }
 
 impl ThreadStatus {
-    /// Reuse the existing conversation for an exactly repeated concern.
-    pub(super) fn already_posted(&self, path: &str, body: &str) -> bool {
-        self.inventoried
-            .iter()
-            .any(|thread| thread.path == path && thread.findings().any(|finding| finding == body))
+    /// Reuse a conversation only for the same concern at a verified anchor.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow the base SHA without cloning it"
+    )]
+    pub(super) fn already_posted(&self, args: &ReviewArgs<'_>, comment: &ReviewComment) -> bool {
+        self.inventoried.iter().any(|thread| {
+            thread.path == comment.path
+                && thread.anchor.as_ref().is_some_and(|anchor| {
+                    anchor.head_sha == args.head_sha
+                        && match &anchor.position {
+                            &ReviewThreadPosition::New(line) => comment.new_position == Some(line),
+                            ReviewThreadPosition::Old { base_sha, line, .. } => {
+                                base_sha == &args.base_ref.sha
+                                    && comment.old_position == Some(*line)
+                            }
+                            _ => false,
+                        }
+                })
+                && thread.findings().any(|posted| {
+                    posted == comment.body
+                        || posted.strip_suffix(UNCERTAINTY_FOOTER) == Some(comment.body.as_str())
+                })
+        })
     }
 
     /// Add the thread-specific reasons after the verdict.

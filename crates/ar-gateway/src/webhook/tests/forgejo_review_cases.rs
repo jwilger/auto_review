@@ -318,6 +318,23 @@ async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once(
 }
 
 #[tokio::test]
+async fn forgejo_pr_edit_can_be_redelivered_after_candidate_saturation() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let candidates = &fixture.state.forgejo.as_ref().unwrap().review_candidates;
+    let post = || fixture.post_event("edited", false, "retry-full");
+    candidates.set_candidate_queue_full(true).await;
+    assert_eq!(post().await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    candidates.set_candidate_queue_full(false).await;
+    assert_eq!(post().await.status(), StatusCode::ACCEPTED);
+    fixture.idle().await;
+    assert_eq!(post().await.status(), StatusCode::OK);
+    fixture.idle().await;
+    let jobs = fixture.recorder.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs.first().unwrap().force);
+}
+
+#[tokio::test]
 async fn forgejo_comment_can_be_redelivered_after_lookup_saturation() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let full = fixture

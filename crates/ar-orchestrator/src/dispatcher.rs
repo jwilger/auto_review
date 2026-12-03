@@ -1,3 +1,4 @@
+use crate::publication::PublicationHost;
 use crate::review_history::{InMemoryReviewHistory, PrKey, ReviewHistory};
 use alloc::sync::{Arc, Weak};
 use ar_forge::ReviewHost;
@@ -108,11 +109,8 @@ pub trait ReviewObserver: Send + Sync {
               ReviewJob by struct literal; #[non_exhaustive] would break those dependents"
 )]
 pub struct ReviewJob {
-    /// Base commit of the pull request, when the intake already has it
-    /// (webhook payload, CI review request). `None` makes the dispatcher
-    /// use the base SHA of the pull request it fetches. The review diff is
-    /// taken from the merge base, so a base that moved on since does not
-    /// change it.
+    /// Base commit observed at intake, when known. The worker always uses
+    /// the live base; a changed base forces a full rather than incremental review.
     pub base_sha: Option<String>,
     /// When true, bypasses the per-PR review-history dedup check and
     /// forces a fresh review even if this SHA was already reviewed.
@@ -120,8 +118,10 @@ pub struct ReviewJob {
     pub force: bool,
     pub head_sha: String,
     pub owner: String,
+    /// Intake description; the review uses the live PR description.
     pub pr_body: String,
     pub pr_number: u64,
+    /// Intake title; the review uses the live PR title.
     pub pr_title: String,
     pub repo: String,
 }
@@ -638,8 +638,8 @@ struct WorkspacePrepOutput {
 
 /// Run one review job to completion.
 ///
-/// 1. Post a "pending" commit status.
-/// 2. Fetch the pull request once to learn its base branch ([`BaseRef`]).
+/// 1. Fetch the current PR snapshot and reject closed or superseded jobs.
+/// 2. Post a "pending" commit status.
 /// 3. Load `.auto_review.yaml` from the base branch (never the head
 ///    checkout), clone the repo at the head SHA and prepare review context.
 /// 4. Call [`review_pull_request_with_increment`].
@@ -721,21 +721,18 @@ pub async fn run_review_job(
         }
     }
 
-    post_review_status(
-        forgejo,
-        &job,
-        CommitStatusState::Pending,
-        "auto_review running".into(),
-    )
-    .await;
-
-    // Fetch the PR once: its base branch is where repository config is
-    // read from, so a PR cannot change how it is reviewed.
-    let base_ref = match forgejo
+    // Queued preparation can run before the per-PR lock. Admit the current
+    // snapshot here, under the lock for spawned jobs, not the queued metadata.
+    let snapshot = match forgejo
         .get_pull_request(&job.owner, &job.repo, job.pr_number)
         .await
     {
-        Ok(pr) => BaseRef::from(&pr.base),
+        Ok(pr) if pr.state.eq_ignore_ascii_case("open") && pr.head.sha == job.head_sha => pr,
+        Ok(_) => {
+            tracing::info!(pr = job.pr_number, sha = %job.head_sha, "skipping closed or superseded pull request");
+            observe(ReviewObservation::Skipped { reason: "stale_pr" });
+            return;
+        }
         Err(err) => {
             tracing::error!(
                 repo = format!("{}/{}", job.owner, job.repo),
@@ -761,9 +758,25 @@ pub async fn run_review_job(
         }
     };
 
-    // Triage: if every changed file is trivial (lockfile bumps, vendored,
-    // generated), skip the LLM call entirely and post a success status.
-    // Fetch once for the trivial-file skip check.
+    let base_ref = BaseRef::from(&snapshot.base);
+    if job
+        .base_sha
+        .as_ref()
+        .is_some_and(|sha| sha != &base_ref.sha)
+    {
+        // A retarget or base advance can expose changes outside the last push.
+        incremental_from = None;
+    }
+    let publication = PublicationHost::new(forgejo, &snapshot);
+    post_review_status(
+        forgejo,
+        &job,
+        CommitStatusState::Pending,
+        "auto_review running".into(),
+    )
+    .await;
+
+    // Skip trivial changes only if no existing threads need reconciliation.
     let changed_files = match fetch_changed_files_for_triage(forgejo, &job).await {
         Ok(files) => Some(files),
         Err(err) => {
@@ -771,25 +784,22 @@ pub async fn run_review_job(
             None
         }
     };
-    if let Some(files) = changed_files.as_ref() {
-        if pr_is_skippable(files) {
-            tracing::info!(
-                repo = format!("{}/{}", job.owner, job.repo),
-                pr = job.pr_number,
-                "skipping review: all changed files are trivial"
-            );
-            post_review_status(
-                forgejo,
-                &job,
-                CommitStatusState::Success,
-                "auto_review: skipped (lockfile/vendored/generated only)".into(),
-            )
-            .await;
-            observe(ReviewObservation::Skipped {
-                reason: "trivial_files",
-            });
-            return;
-        }
+    if changed_files.as_deref().is_some_and(pr_is_skippable)
+        && forgejo
+            .unresolved_owned_review_threads(&job.owner, &job.repo, job.pr_number)
+            .await
+            .is_ok_and(|threads| threads.is_empty())
+    {
+        finish_skipped_review(
+            &publication,
+            &job,
+            &observe,
+            started_at,
+            "trivial_files",
+            "auto_review: skipped (lockfile/vendored/generated only)",
+        )
+        .await;
+        return;
     }
 
     let prep = match prepare_workspace_context(
@@ -812,16 +822,15 @@ pub async fn run_review_job(
                 base = %base_ref.name,
                 "skipping review: disabled by base-branch .auto_review.yaml"
             );
-            post_review_status(
-                forgejo,
+            finish_skipped_review(
+                &publication,
                 &job,
-                CommitStatusState::Success,
-                "auto_review: disabled by repo config".into(),
+                &observe,
+                started_at,
+                "disabled_by_config",
+                "auto_review: disabled by repo config",
             )
             .await;
-            observe(ReviewObservation::Skipped {
-                reason: "disabled_by_config",
-            });
             return;
         }
         WorkspacePrep::Ready(output) => *output,
@@ -877,17 +886,17 @@ pub async fn run_review_job(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let result = review_pull_request_with_increment(
+    let review_result = review_pull_request_with_increment(
         ReviewArgs {
-            host: forgejo,
+            host: &publication,
             llm,
             owner: &job.owner,
             repo: &job.repo,
             pr_number: job.pr_number,
             head_sha: &job.head_sha,
             base_ref: &base_ref,
-            pr_title: &job.pr_title,
-            pr_body: &job.pr_body,
+            pr_title: &snapshot.title,
+            pr_body: &snapshot.body,
             ignored_paths: &ignored_paths,
             min_severity: severity_floor_from_env(),
             guidelines: &config.guidelines,
@@ -911,6 +920,13 @@ pub async fn run_review_job(
     )
     .await;
 
+    // Reconciliation and marker cleanup can swallow host errors. Never
+    // record success when one of their write guards detected a changed PR.
+    let result = if publication.was_superseded() {
+        Err(ar_forge::HostError::new("pull request changed during review").into())
+    } else {
+        review_result
+    };
     let final_status = match result.as_ref() {
         Ok(outcome) => {
             tracing::info!(
@@ -1039,8 +1055,7 @@ async fn prepare_workspace_context(
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
-    let base_sha = job.base_sha.as_deref().unwrap_or(&base_ref.sha);
-    let workspace = match clone_head_workspace(host, job, base_sha, incremental_from).await {
+    let workspace = match clone_head_workspace(host, job, &base_ref.sha, incremental_from).await {
         Ok(workspace) => workspace,
         Err(err) => {
             tracing::warn!(
@@ -1355,6 +1370,38 @@ async fn post_review_status(
     }
 }
 
+/// A skip still publishes a status, so it must use the current snapshot.
+async fn finish_skipped_review(
+    publication: &PublicationHost<'_>,
+    job: &ReviewJob,
+    observe: &impl Fn(ReviewObservation),
+    started_at: Instant,
+    reason: &'static str,
+    skip_description: &str,
+) {
+    let (state, description) = match publication
+        .check(&job.owner, &job.repo, job.pr_number)
+        .await
+    {
+        Ok(()) => {
+            observe(ReviewObservation::Skipped { reason });
+            (CommitStatusState::Success, skip_description.into())
+        }
+        Err(err) => {
+            observe(ReviewObservation::Started);
+            observe(ReviewObservation::Failed {
+                duration: started_at.elapsed(),
+                error_class: "forgejo",
+            });
+            (
+                CommitStatusState::Error,
+                truncate_status_description(&format!("auto_review failed: {err}")),
+            )
+        }
+    };
+    post_review_status(publication, job, state, description).await;
+}
+
 /// Changed-file list used for the trivial-files skip check.
 async fn fetch_changed_files_for_triage(
     host: &dyn ReviewHost,
@@ -1643,10 +1690,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// `(ref, path)`. Missing keys are `Ok(None)` (404).
         base_files: HashMap<(String, String), String>,
         changed_file_requests: Mutex<Vec<(String, String, u64)>>,
+        changed_filename: Option<&'static str>,
         clone_url_requests: Mutex<Vec<(String, String)>>,
         /// When set, `get_compare_diff` fails with this error.
         compare_error: Option<String>,
         compare_requests: Mutex<Vec<(String, String, String, String)>>,
+        edit_during_diff: Option<fn(&mut ar_forge::PullRequestSummary)>,
         /// When set, `get_file_content` fails with this non-404 error.
         file_error: Option<String>,
         file_requests: Mutex<Vec<(String, String)>>,
@@ -1663,7 +1712,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// When set, `get_pull_request` fails with this error.
         pr_fetch_error: Option<String>,
         pr_fetches: Mutex<usize>,
-        pr_head_sha: Option<String>,
+        pr_head_sha: Mutex<Option<String>>,
+        pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
         resolved_threads: Mutex<Vec<String>>,
         review_published: Notify,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
@@ -1673,6 +1723,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     impl RecordingReviewHost {
+        fn set_pr_head_sha(&self, sha: &str) {
+            *self.pr_head_sha.lock().unwrap() = Some(sha.to_owned());
+        }
+
         fn with_base_file(mut self, ref_name: &str, path: &str, body: &str) -> Self {
             self.base_files
                 .insert((ref_name.to_owned(), path.to_owned()), body.to_owned());
@@ -1696,6 +1750,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         fn with_pr_diff_error(mut self, message: &str) -> Self {
             self.pr_diff_error = Some(message.to_owned());
+            self
+        }
+
+        fn with_pr_head_sha(self, sha: &str) -> Self {
+            self.set_pr_head_sha(sha);
             self
         }
     }
@@ -1824,6 +1883,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if let Some(message) = self.pr_diff_error.as_ref() {
                 return Err(ar_forge::HostError::new(message.clone()));
             }
+            if let Some(edit) = self.edit_during_diff {
+                let mut pr = self.get_pull_request(owner, repo, pr_number).await?;
+                edit(&mut pr);
+                *self.pr_snapshot_override.lock().unwrap() = Some(pr);
+            }
             Ok("diff --git a/src/lib.rs b/src/lib.rs\n+context\n".to_owned())
         }
 
@@ -1839,6 +1903,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if let Some(message) = self.pr_fetch_error.as_ref() {
                 return Err(ar_forge::HostError::new(message.clone()));
             }
+            if let Some(pr) = self.pr_snapshot_override.lock().unwrap().as_ref() {
+                if pr.number == pr_number {
+                    return Ok(pr.clone());
+                }
+            }
             Ok(ar_forge::PullRequestSummary {
                 number: pr_number,
                 title: "title".to_owned(),
@@ -1849,6 +1918,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                     ref_name: "feature".to_owned(),
                     sha: self
                         .pr_head_sha
+                        .lock()
+                        .unwrap()
                         .clone()
                         .unwrap_or_else(|| "head".to_owned()),
                 },
@@ -1874,7 +1945,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 pr_number,
             ));
             Ok(vec![ar_forge::ChangedFile {
-                filename: "src/lib.rs".to_owned(),
+                filename: self.changed_filename.unwrap_or("src/lib.rs").to_owned(),
                 status: "modified".to_owned(),
                 additions: 1,
                 deletions: 0,
@@ -2245,6 +2316,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         previous_sha: &str,
         job: ReviewJob,
     ) {
+        host.set_pr_head_sha(&job.head_sha);
         let history = InMemoryReviewHistory::new();
         history
             .record(
@@ -2336,6 +2408,107 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    async fn edit_during_diff_does_not_publish_or_record_a_stale_verdict() {
+        let edits: [fn(&mut ar_forge::PullRequestSummary); 7] = [
+            |pr| pr.base.ref_name = "release".into(),
+            |pr| pr.base.sha = "new-base".into(),
+            |pr| pr.head.sha = "new-head".into(),
+            |pr| pr.title = "new title".into(),
+            |pr| pr.body = "new body".into(),
+            |pr| pr.state = "closed".into(),
+            |pr| pr.draft = true,
+        ];
+        for edit in edits {
+            let host = Arc::new(RecordingReviewHost {
+                edit_during_diff: Some(edit),
+                ..RecordingReviewHost::default()
+            });
+            let history = Arc::new(InMemoryReviewHistory::new());
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(router_with(Arc::new(CannedProvider::new(vec![])))),
+            )
+            .with_history(Arc::<InMemoryReviewHistory>::clone(&history));
+            let job = job_at("head");
+            dispatcher.dispatch(job.clone()).await;
+
+            assert!(
+                host.review_requests.lock().unwrap().is_empty(),
+                "must not publish after the reviewed snapshot changes"
+            );
+            assert!(host
+                .status_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|status| status.3.state != CommitStatusState::Success));
+            assert_eq!(
+                history
+                    .last_reviewed(&PrKey {
+                        owner: job.owner,
+                        repo: job.repo,
+                        pr_number: job.pr_number
+                    })
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trivial_follow_up_reconciles_threads_even_when_inventory_is_unavailable() {
+        for unavailable in [false, true] {
+            let pr = pr_repo_with(&[("Cargo.lock", "old\n")], &[("Cargo.lock", "new\n")], &[]);
+            let host = Arc::new(
+                RecordingReviewHost {
+                    changed_filename: Some("Cargo.lock"),
+                    thread_inventory_unavailable: unavailable,
+                    owned_threads: vec![ar_forge::OwnedReviewThread::new(
+                        "thread-1".into(),
+                        "src/lib.rs".into(),
+                        "Capacity must be nonzero.".into(),
+                        vec!["Zero selects the dynamic allocator.".into()],
+                    )],
+                    pr_head_sha: Mutex::new(Some(pr.head_sha.clone())),
+                    ..RecordingReviewHost::default()
+                }
+                .with_head_clone_url(&pr.url)
+                .with_pr_base_sha(&pr.base_sha),
+            );
+            let provider = Arc::new(CannedProvider::new(vec![
+                r#"{"addressed":true,"evidence":"Zero selects the dynamic allocator","source":"reply"}"#,
+                r#"{"summary":"Lockfile update","findings":[]}"#,
+            ]));
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(router_with(provider)),
+            );
+            dispatcher
+                .dispatch(ReviewJob {
+                    force: true,
+                    ..job_at(&pr.head_sha)
+                })
+                .await;
+
+            let reviews = host.review_requests.lock().unwrap();
+            assert_eq!(
+                reviews.len(),
+                1,
+                "trivial files must not skip verdict publication"
+            );
+            let resolved = host.resolved_threads.lock().unwrap();
+            if unavailable {
+                assert!(resolved.is_empty());
+                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
+            } else {
+                assert_eq!(*resolved, ["thread-1"]);
+                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn posted_review_resolves_addressed_bot_thread() {
         let pr = pr_repo_with(
             &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
@@ -2349,7 +2522,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 "Capacity must be nonzero.".into(),
                 Vec::new(),
             )],
-            pr_head_sha: Some(pr.head_sha.clone()),
+            pr_head_sha: Mutex::new(Some(pr.head_sha.clone())),
             ..RecordingReviewHost::default()
         }
         .with_head_clone_url(&pr.url)
@@ -2382,15 +2555,20 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[("src/lib.rs", "const CAPACITY: u32 = 0;\n")],
             &[],
         );
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread-1".into(),
+            "src/lib.rs".into(),
+            "\u{1f534} **Error:** (blocking) **Capacity** \u{2014} Capacity must be nonzero."
+                .into(),
+            vec!["Zero selects the dynamic allocator, not a zero-length buffer.".into()],
+        );
+        thread.anchor = Some(ar_forge::ReviewThreadAnchor::new_side(
+            pr.head_sha.clone(),
+            1,
+        ));
         let host = RecordingReviewHost {
-            owned_threads: vec![ar_forge::OwnedReviewThread::new(
-                "thread-1".into(),
-                "src/lib.rs".into(),
-                "\u{1f534} **Error:** (blocking) **Capacity** \u{2014} Capacity must be nonzero."
-                    .into(),
-                vec!["Zero selects the dynamic allocator, not a zero-length buffer.".into()],
-            )],
-            pr_head_sha: Some(pr.head_sha.clone()),
+            owned_threads: vec![thread],
+            pr_head_sha: Mutex::new(Some(pr.head_sha.clone())),
             thread_reopened_after_resolution: reopened,
             ..RecordingReviewHost::default()
         }
@@ -2704,6 +2882,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             let host = RecordingReviewHost::default()
                 .with_head_clone_url(&pr.url)
                 .with_pr_base_sha(&pr.base_sha)
+                .with_pr_head_sha(&pr.head_sha)
                 .with_pr_diff_error(refusal)
                 .with_compare_error(refusal);
             let provider = Arc::new(CannedProvider::new(vec![
@@ -3052,15 +3231,16 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn full_review_diffs_against_the_jobs_base_sha_when_it_has_one() {
+    async fn full_review_diffs_against_the_live_base_sha() {
         let pr = pr_repo_with(
             &[("src/lib.rs", "pub fn old() {}\n")],
             &[("src/lib.rs", "pub fn old() {}\npub fn local_added() {}\n")],
             &[],
         );
-        // The fetched pull request reports no usable base SHA, so only the
-        // job's own base SHA can produce the local diff.
-        let host = RecordingReviewHost::default().with_head_clone_url(&pr.url);
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
         let llm = router_with(Arc::new(CannedProvider::new(vec![])));
 
         run_review_job(
@@ -3073,7 +3253,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             ReviewJob {
-                base_sha: Some(pr.base_sha.clone()),
+                base_sha: Some("stale-base".into()),
                 ..job_at(&pr.head_sha)
             },
         )
@@ -3081,7 +3261,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         assert!(
             host.pr_diff_requests.lock().unwrap().is_empty(),
-            "the job's base SHA should drive the local diff"
+            "the live base SHA should drive the local diff"
         );
     }
 
@@ -3158,7 +3338,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             (".auto_review.yaml", HOSTILE_HEAD_CONFIG),
             ("src/lib.rs", "pub fn context() {}\n"),
         ]);
-        let host = RecordingReviewHost::default().with_head_clone_url(&head.url);
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&head.url)
+            .with_pr_head_sha(&head.sha);
         let provider = Arc::new(CannedProvider::new(vec![]));
         let llm = router_with(Arc::clone(&provider));
 
@@ -3180,7 +3362,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             1,
             "a PR-supplied enabled: false must not disable its own review"
         );
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 1);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 2);
         let statuses = host.status_requests.lock().unwrap();
         let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
         assert!(
@@ -3207,6 +3389,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         observer: Option<&RecordingObserver>,
         head_sha: &str,
     ) {
+        host.set_pr_head_sha(head_sha);
         let llm = router_with(provider);
         run_review_job(
             host,
@@ -3382,7 +3565,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn run_review_job_fetches_pull_request_once_and_reads_config_at_its_base_name() {
+    async fn run_review_job_checks_the_snapshot_twice_and_reads_config_at_its_base_name() {
         let host = RecordingReviewHost::default();
 
         run_with(
@@ -3393,7 +3576,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
 
-        assert_eq!(*host.pr_fetches.lock().unwrap(), 1);
+        assert_eq!(*host.pr_fetches.lock().unwrap(), 2);
         assert_eq!(
             host.file_requests.lock().unwrap().as_slice(),
             &[
@@ -3876,7 +4059,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     #[tokio::test]
     async fn inline_dispatcher_completes_review_before_returning() {
-        let host = Arc::new(RecordingReviewHost::default());
+        let host = Arc::new(RecordingReviewHost::default().with_pr_head_sha("not-a-sha"));
         let provider = Arc::new(CannedProvider::new(vec![
             r#"{"summary":"looks fine","findings":[]}"#,
         ]));
@@ -3986,6 +4169,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercise admission and publication ordering for three concurrent jobs"
+    )]
     async fn spawned_follow_up_publishes_after_the_first_review_without_blocking_another_pr() {
         use ar_forge::ReviewEvent;
         use tokio::sync::oneshot;
@@ -4000,15 +4187,21 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let host = Arc::new(
             RecordingReviewHost {
                 hold_change_request: Some(Default::default()),
-                pr_head_sha: Some(pr.head_sha.clone()),
+                pr_head_sha: Mutex::new(Some(pr.head_sha.clone())),
                 ..RecordingReviewHost::default()
             }
             .with_head_clone_url(&pr.url)
-            .with_pr_base_sha(&pr.base_sha),
+            .with_pr_base_sha(&pr.base_sha)
+            .with_base_file(
+                "release",
+                ".auto_review.yaml",
+                "guidelines: RETARGETED-BASE\n",
+            ),
         );
-        let llm = Arc::new(router_with(Arc::new(CannedProvider::new(vec![
+        let provider = Arc::new(CannedProvider::new(vec![
             r#"{"summary":"Capacity is zero.","findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","title":"Capacity","message":"Capacity must be nonzero."}]}"#,
-        ]))));
+        ]));
+        let llm = Arc::new(router_with(Arc::clone(&provider)));
         let review_host = Arc::clone(&host);
         let dispatcher =
             SpawningDispatcher::new_with_host(review_host, llm, "", "").with_concurrency_limit(2);
@@ -4025,7 +4218,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let (prepared, preparation_done) = oneshot::channel();
         let follow_up = ReviewJob {
             force: true,
-            pr_title: "corrected title".into(),
+            base_sha: Some(pr.head_sha.clone()),
             ..job.clone()
         };
         dispatcher
@@ -4066,6 +4259,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             "the forced same-head follow-up published before the held review"
         );
 
+        let mut live = host
+            .get_pull_request("alice", "widgets", number)
+            .await
+            .unwrap();
+        live.base.ref_name = "release".into();
+        live.title = "fix: LIVE-TITLE".into();
+        live.body = "LIVE-BODY".into();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
         release.notify_one();
         timeout(deadline, async {
             while host.review_requests.lock().unwrap().len() < 3 {
@@ -4077,6 +4278,23 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[1].3.event, ReviewEvent::RequestChanges);
         assert_eq!(reviews[2].3.event, ReviewEvent::Approved);
+        let seen = provider.seen.lock().unwrap();
+        let prompt = &seen.last().unwrap().messages;
+        assert!(prompt
+            .iter()
+            .any(|msg| msg.content.contains("RETARGETED-BASE")));
+        assert!(
+            prompt
+                .iter()
+                .any(|msg| msg.content.contains("+const CAPACITY: u32 = 0;")),
+            "the queued follow-up must review the live base SHA, not the stale queued SHA"
+        );
+        assert!(
+            prompt
+                .iter()
+                .any(|msg| msg.content.contains("LIVE-TITLE") && msg.content.contains("LIVE-BODY")),
+            "the queued follow-up must review live metadata"
+        );
     }
 
     #[tokio::test]

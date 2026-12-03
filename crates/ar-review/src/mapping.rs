@@ -29,6 +29,13 @@ const FINDING_MESSAGE_MAX_BYTES: usize = 4_096;
 /// trusted to stay short.
 const FINDING_TITLE_MAX_BYTES: usize = 120;
 
+/// Presentation suffix, not part of the concern's identity.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
+
 /// Map a validated [`ReviewOutput`] to a Forgejo [`CreateReviewRequest`].
 ///
 /// Conventions:
@@ -81,7 +88,9 @@ pub(super) fn map_review_with_evidence(
     let mut suggestions = Vec::new();
     let mut comments = Vec::new();
     for finding in &out.findings {
-        let key = (finding.severity, finding.message.as_str());
+        let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
+            .then_some((finding.path.as_str(), finding.side, finding.line_start));
+        let key = (finding.severity, finding.message.as_str(), anchor);
         if seen_findings.contains(&key) {
             continue;
         }
@@ -93,7 +102,7 @@ pub(super) fn map_review_with_evidence(
         } else {
             let mut comment = finding_to_comment(finding);
             if uncertain.contains(finding) {
-                comment.body.push_str("\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.");
+                comment.body.push_str(UNCERTAINTY_FOOTER);
             }
             comments.push(comment);
         }

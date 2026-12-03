@@ -14,6 +14,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
+use core::future::Future;
 use serde::{de::IgnoredAny, Deserialize};
 use subtle::ConstantTimeEq as _;
 
@@ -33,6 +34,29 @@ const FALLBACK_EVENT_TYPE_HEADER: &str = "x-gitea-event-type";
 const DELIVERY_HEADER: &str = "x-forgejo-delivery";
 /// Legacy Gitea-compatible delivery identifier header.
 const FALLBACK_DELIVERY_HEADER: &str = "x-gitea-delivery";
+
+/// Why a signed PR candidate could not be scheduled.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+#[derive(Clone, Copy)]
+pub(crate) enum CandidateRejection {
+    /// The delivery was already recorded.
+    Duplicate,
+    /// The watch queue cannot fit this revision.
+    Full,
+}
+
+impl CandidateRejection {
+    /// Claim a delivery before queueing its watch.
+    pub(crate) async fn check_duplicate(duplicate: impl Future<Output = bool>) -> Result<(), Self> {
+        if duplicate.await {
+            return Err(Self::Duplicate);
+        }
+        Ok(())
+    }
+}
 
 /// The only edit fields that can materially change review context.
 #[expect(
@@ -209,12 +233,14 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
     if matches!(event, "issue_comment" | "pull_request_comment") {
         return handle_issue_comment(&state, &body, delivery_id).await;
     }
+    if event == "pull_request" {
+        return handle_pull_request(&state, &body, delivery_id).await;
+    }
     if is_duplicate(&state, delivery_id).await {
         return (StatusCode::OK, "duplicate").into_response();
     }
 
     match event {
-        "pull_request" => handle_pull_request(&state, &body).await,
         "ping" => (StatusCode::OK, "pong").into_response(),
         other => {
             tracing::debug!(event = other, "ignoring webhook event");
@@ -562,23 +588,65 @@ pub(crate) fn is_safe_repo_path_segment(segment: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+/// Lifecycle deliveries retain their existing acknowledgement on saturation.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) fn candidate_response(
+    result: Result<(), CandidateRejection>,
+    retry_on_full: bool,
+) -> Response {
+    match result {
+        Ok(()) => (StatusCode::ACCEPTED, "").into_response(),
+        Err(CandidateRejection::Duplicate) => (StatusCode::OK, "duplicate").into_response(),
+        Err(CandidateRejection::Full) => {
+            tracing::warn!("PR review candidate queue is full");
+            if retry_on_full {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PR review candidate queue is full",
+                );
+            }
+            (StatusCode::ACCEPTED, "").into_response()
+        }
+    }
+}
+
 /// Acknowledge a signed PR delivery and schedule admission for lifecycle events.
-async fn handle_pull_request(state: &AppState, body: &[u8]) -> Response {
-    let evt: PullRequestEvent = match serde_json::from_slice(body) {
+async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<&str>) -> Response {
+    let parsed: Result<PullRequestEvent, _> = serde_json::from_slice(body);
+    let admission = parsed.as_ref().ok().and_then(|evt| {
+        Some((
+            state.forgejo.as_ref()?,
+            admission_trigger(evt.action, body, &state.bot_login)?,
+        ))
+    });
+    let retry_on_full = matches!(admission, Some((_, forgejo_review::Trigger::FollowUp)));
+    let duplicate = || is_duplicate(state, delivery_id);
+    if !retry_on_full && duplicate().await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    let evt = match parsed {
         Ok(event) => event,
         Err(error) => {
             state.metrics.record_payload_failure();
             return reject(StatusCode::BAD_REQUEST, &format!("payload decode: {error}"));
         }
     };
-    if let (Some(forgejo), Some(trigger)) = (
-        state.forgejo.clone(),
-        admission_trigger(evt.action, body, &state.bot_login),
-    ) {
-        forgejo_review::schedule(state, forgejo, evt, trigger).await;
-        return (StatusCode::ACCEPTED, "").into_response();
+    if let Some((forgejo, trigger)) = admission {
+        let result = forgejo_review::schedule(state, forgejo.clone(), evt, trigger, async {
+            retry_on_full && duplicate().await
+        })
+        .await;
+        return candidate_response(result, retry_on_full);
     }
-    if !is_actionable(&evt, &state.bot_login) {
+    accept_without_review(&evt, &state.bot_login)
+}
+
+/// Preserve acknowledgement and diagnostics when no automatic watch applies.
+fn accept_without_review(evt: &PullRequestEvent, bot_login: &str) -> Response {
+    if !is_actionable(evt, bot_login) {
         tracing::debug!(action = ?evt.action, "ignoring non-review-triggering action");
         return (StatusCode::ACCEPTED, "").into_response();
     }

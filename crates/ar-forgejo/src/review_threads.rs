@@ -2,7 +2,7 @@
 
 use super::{decode_json_response, host_error, Client, PAGINATION_MAX_PAGES, PAGINATION_PAGE_SIZE};
 use alloc::collections::BTreeMap;
-use ar_forge::{HostError, OwnedReviewThread, ReviewHost as _};
+use ar_forge::{HostError, OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
 use core::time::Duration;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -17,6 +17,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 struct ReviewRow {
     /// Number of inline code comments reported by Forgejo, including zero.
     comments_count: usize,
+    /// Head revision on which the review was posted.
+    commit_id: Option<String>,
     /// Review identifier in the pull request.
     id: u64,
 }
@@ -45,6 +47,8 @@ enum Resolver {
 struct CommentRow {
     /// Original Markdown.
     body: String,
+    /// Commit to which Forgejo attributed this comment's stored line.
+    commit_id: Option<String>,
     /// Creation time normalized before root selection.
     #[serde(deserialize_with = "read_timestamp")]
     created_at: i64,
@@ -82,6 +86,14 @@ impl CommentRow {
                 "Forgejo did not establish the review root's resolution state",
             )),
         }
+    }
+
+    /// A persisted new-side line is usable only if it was not blamed to another commit.
+    fn owned_anchor(&self, review_head: Option<&str>) -> Option<ReviewThreadAnchor> {
+        let head = review_head.filter(|sha| !sha.is_empty())?;
+        let line = u32::try_from(self.position).ok().filter(|line| *line > 0)?;
+        (self.original_position == 0 && self.commit_id.as_deref() == Some(head))
+            .then(|| ReviewThreadAnchor::new_side(head.to_owned(), line))
     }
 
     /// Verify the returned comment still denotes the exact preflight root.
@@ -214,14 +226,14 @@ async fn unresolved(client: &Client, pull: &str, actor: i64) -> Result<Vec<Threa
                 "incomplete Forgejo per-review comment snapshot",
             ));
         }
-        collect_owned_roots(review.id, comments, actor, &mut seen, &mut result)?;
+        collect_owned_roots(&review, comments, actor, &mut seen, &mut result)?;
     }
     Ok(result)
 }
 
 /// Rebuild Forgejo's signed-line conversations and retain only open bot roots.
 fn collect_owned_roots(
-    review: u64,
+    review: &ReviewRow,
     comments: Vec<CommentRow>,
     actor: i64,
     seen: &mut HashSet<u64>,
@@ -229,7 +241,7 @@ fn collect_owned_roots(
 ) -> Result<(), HostError> {
     let mut groups = BTreeMap::<_, Vec<CommentRow>>::new();
     for comment in comments {
-        if comment.pull_request_review_id != review
+        if comment.pull_request_review_id != review.id
             || comment.id == 0
             || comment.user.id == 0
             || comment.path.is_empty()
@@ -255,6 +267,8 @@ fn collect_owned_roots(
         if root.is_owned_blocker(actor) && !root.is_resolved()? {
             // Forgejo uses the same native thread for independent inline
             // findings posted at this anchor. Resolving its root clears them all.
+            let review_head = review.commit_id.as_deref();
+            let mut anchor = root.owned_anchor(review_head);
             let mut blockers = Vec::new();
             let mut replies = Vec::new();
             for comment in ordered {
@@ -264,6 +278,8 @@ fn collect_owned_roots(
                     ));
                 }
                 if comment.is_owned_blocker(actor) {
+                    // The portable anchor must be valid for every grouped blocker.
+                    anchor = anchor.filter(|_| comment.commit_id.as_deref() == review_head);
                     if comment.body != root.body && !blockers.contains(&comment.body) {
                         blockers.push(comment.body);
                     }
@@ -278,6 +294,7 @@ fn collect_owned_roots(
                 replies,
             );
             owned.additional_findings = blockers;
+            owned.anchor = anchor;
             result.push(Thread { owned, root });
         }
     }
