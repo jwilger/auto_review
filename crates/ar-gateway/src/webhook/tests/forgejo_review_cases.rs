@@ -430,7 +430,33 @@ async fn assert_forgejo_chat_comment_jobs(
     payload["comment"]["body"] = body.into();
     let cursors = SharedCommentCursors::default();
     if poller_first {
-        poll_comment(&fixture, &chat, &cursors, &payload["comment"]).await;
+        let comment = &payload["comment"];
+        poll_comment(&fixture, &chat, &cursors, comment).await;
+        let key = PrKey {
+            owner: "o".into(),
+            repo: "r".into(),
+            pr_number: PR,
+        };
+        let id = comment["id"].as_u64().unwrap();
+        let handler = ChatHandler {
+            host: chat.forgejo.as_ref(),
+            llm: &chat.llm,
+            learnings: chat.learnings.as_ref(),
+            dispatcher: None,
+        };
+        let ordinary = handler.resolve_intent(&ChatCommand::Help).await;
+        // Delay the signed webhook past the old 1,024-route retention limit.
+        for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
+            let claim = claim_chat_route(&cursors, key.clone(), newer_id).await;
+            assert!(
+                matches!(claim, ChatClaim::Owned(_)),
+                "expected to claim {newer_id}"
+            );
+            let ChatClaim::Owned(route) = claim else {
+                return;
+            };
+            finish_chat_route(&cursors, &key, newer_id, &route, ordinary).await;
+        }
     }
     fixture.app = build_router(
         fixture

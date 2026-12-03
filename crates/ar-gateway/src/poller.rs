@@ -100,6 +100,22 @@ pub type SharedCommentCursors = Arc<Mutex<HashMap<PrKey, CommentCursor>>>;
 /// pair names both the side and the line.
 type ThreadAnchor<'comment> = (&'comment str, u64, u64);
 
+/// Chat ownership and follow-up routing for a Forgejo comment.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) enum ChatClaim {
+    /// This caller owns chat execution.
+    Owned(Arc<OnceCell<CommandIntent>>),
+    /// Another caller owns an as-yet unclassified comment.
+    Pending(Arc<OnceCell<CommandIntent>>),
+    /// Another caller already selected a forced review.
+    SelectedReReview,
+    /// No chat action is recorded for this older comment.
+    Skipped,
+}
+
 /// Per-PR chat dedup state shared by the webhook path and the poller.
 ///
 /// `watermark` is a high-water mark: every comment id at or below it has
@@ -119,9 +135,11 @@ pub struct CommentCursor {
     watermark: u64,
     /// IDs above the watermark that have already been claimed.
     claimed: BTreeSet<u64>,
-    /// Recent routes survive watermark advancement so a late webhook can
-    /// distinguish an ordinary poller-owned mention from a forced re-review.
-    routes: BTreeMap<u64, Arc<OnceCell<CommandIntent>>>,
+    /// In-flight classifications, shared even after the watermark advances.
+    pending_routes: BTreeMap<u64, Arc<OnceCell<CommandIntent>>>,
+    /// IDs selected for re-review, retained until this cursor is pruned or
+    /// the gateway restarts. Completed ordinary routes need no record.
+    selected_re_reviews: BTreeSet<u64>,
 }
 
 impl CommentCursor {
@@ -141,7 +159,8 @@ impl CommentCursor {
         Self {
             watermark,
             claimed: BTreeSet::new(),
-            routes: BTreeMap::new(),
+            pending_routes: BTreeMap::new(),
+            selected_re_reviews: BTreeSet::new(),
         }
     }
 
@@ -407,7 +426,8 @@ impl ChatPoller {
             if !self.mentions_bot(&comment.body) {
                 continue;
             }
-            if let (true, Some(route)) = claim_chat_route(&self.cursors, key.clone(), id).await {
+            if let ChatClaim::Owned(route) = claim_chat_route(&self.cursors, key.clone(), id).await
+            {
                 to_dispatch.push((comment, is_inline, route));
             }
         }
@@ -454,6 +474,7 @@ impl ChatPoller {
                 reply_to_comment_id: reply_to,
             };
             let intent = *route.get_or_init(|| handler.resolve_intent(&command)).await;
+            finish_chat_route(&self.cursors, key, id, &route, intent).await;
             match handler.handle_resolved(ctx, command, intent).await {
                 Ok(()) => {
                     if let Some(metrics) = self.metrics.as_ref() {
@@ -580,18 +601,48 @@ pub(crate) async fn claim_chat_route(
     cursors: &SharedCommentCursors,
     key: PrKey,
     comment_id: u64,
-) -> (bool, Option<Arc<OnceCell<CommandIntent>>>) {
+) -> ChatClaim {
     let mut guard = cursors.lock().await;
     let (cursor, claimed) = claim_comment(&mut guard, key, comment_id);
     if claimed {
         let route = Arc::new(OnceCell::new());
-        cursor.routes.insert(comment_id, Arc::clone(&route));
-        if cursor.routes.len() > MAX_CLAIMED_ABOVE_WATERMARK {
-            cursor.routes.pop_first();
-        }
-        (true, Some(route))
+        cursor.pending_routes.insert(comment_id, Arc::clone(&route));
+        ChatClaim::Owned(route)
+    } else if let Some(route) = cursor.pending_routes.get(&comment_id) {
+        ChatClaim::Pending(Arc::clone(route))
+    } else if cursor.selected_re_reviews.contains(&comment_id) {
+        ChatClaim::SelectedReReview
     } else {
-        (false, cursor.routes.get(&comment_id).cloned())
+        ChatClaim::Skipped
+    }
+}
+
+/// Release an in-flight route, retaining only the selection of a re-review.
+/// An old classification must not modify a replacement cursor after a reset.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) async fn finish_chat_route(
+    cursors: &SharedCommentCursors,
+    key: &PrKey,
+    comment_id: u64,
+    route: &Arc<OnceCell<CommandIntent>>,
+    intent: CommandIntent,
+) {
+    let mut guard = cursors.lock().await;
+    let Some(cursor) = guard.get_mut(key) else {
+        return;
+    };
+    if cursor
+        .pending_routes
+        .get(&comment_id)
+        .is_some_and(|pending| Arc::ptr_eq(pending, route))
+    {
+        cursor.pending_routes.remove(&comment_id);
+        if intent.is_re_review() {
+            cursor.selected_re_reviews.insert(comment_id);
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::dedup::CheckResult;
 use crate::forgejo_review;
 use crate::hmac::{verify, HmacError};
-use crate::poller::claim_chat_route;
+use crate::poller::{claim_chat_route, finish_chat_route, ChatClaim};
 use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
@@ -419,31 +419,39 @@ async fn route_comment_chat(
         );
         return;
     };
-    let owner = evt.repository.owner.login;
-    let repo = evt.repository.name;
-    let issue_number = evt.issue.number;
-    let (owns_chat, route) = if let Some(cursors) = state.chat_comment_cursors.as_ref() {
-        let key = PrKey {
-            owner: owner.clone(),
-            repo: repo.clone(),
-            pr_number: issue_number,
-        };
-        claim_chat_route(cursors, key, evt.comment.id).await
-    } else {
-        (true, None)
+    let key = PrKey {
+        owner: evt.repository.owner.login,
+        repo: evt.repository.name,
+        pr_number: evt.issue.number,
     };
-    if !owns_chat {
+    let comment_id = evt.comment.id;
+    let cursors = state.chat_comment_cursors.clone();
+    let claim = if let Some(shared) = cursors.as_ref() {
+        Some(claim_chat_route(shared, key.clone(), comment_id).await)
+    } else {
+        None
+    };
+    if matches!(
+        claim,
+        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped)
+    ) {
         tracing::debug!(
-            %owner, %repo, pr = issue_number, comment_id = evt.comment.id,
+            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
             "chat mention already claimed or below the poll watermark; skipping chat"
         );
-        if route.is_none() || follow_up.is_none() {
+    }
+    let (owns_chat, route) = match claim {
+        None => (true, None),
+        Some(ChatClaim::Owned(route)) => (true, Some(route)),
+        Some(ChatClaim::Pending(route)) if follow_up.is_some() => (false, Some(route)),
+        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview) => return,
+        Some(ChatClaim::Skipped) => {
             if let Some(schedule) = follow_up {
                 schedule();
             }
             return;
         }
-    }
+    };
 
     let commenter_login = evt.sender.login;
     let bot_login = Arc::clone(&state.bot_login);
@@ -457,7 +465,11 @@ async fn route_comment_chat(
             dispatcher: Some(dispatcher),
         };
         let intent = if let Some(cell) = route {
-            *cell.get_or_init(|| handler.resolve_intent(&command)).await
+            let intent = *cell.get_or_init(|| handler.resolve_intent(&command)).await;
+            if let Some(shared) = cursors.as_ref() {
+                finish_chat_route(shared, &key, comment_id, &cell, intent).await;
+            }
+            intent
         } else {
             handler.resolve_intent(&command).await
         };
@@ -468,16 +480,16 @@ async fn route_comment_chat(
             return;
         }
         let ctx = ChatContext {
-            owner: &owner,
-            repo: &repo,
-            issue_number,
+            owner: &key.owner,
+            repo: &key.repo,
+            issue_number: key.pr_number,
             commenter_login: &commenter_login,
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
         if let Err(error) = handler.handle_resolved(ctx, command, intent).await {
             tracing::error!(
-                %owner, %repo, issue = issue_number, %error,
+                owner = %key.owner, repo = %key.repo, issue = key.pr_number, %error,
                 command = %cmd_for_log,
                 "chat handler failed"
             );
