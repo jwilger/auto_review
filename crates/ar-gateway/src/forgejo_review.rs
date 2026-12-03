@@ -77,8 +77,8 @@ pub(crate) enum Trigger {
     FollowUp,
     /// Opening or pushing to a PR.
     Push,
-    /// Hand back the completion receipt for an admitted durable wakeup.
-    Submission(oneshot::Sender<oneshot::Receiver<()>>),
+    /// Hand back the admission outcome for a durable wakeup.
+    Submission(oneshot::Sender<WatchOutcome>),
     /// Reopening or marking a PR ready.
     Transition,
 }
@@ -313,6 +313,14 @@ impl Policy {
     }
 }
 
+/// Result of the admission watch, distinct from review execution.
+pub(crate) enum WatchOutcome {
+    /// A review was admitted; durable wakeups also carry its completion receipt.
+    Admitted(Option<oneshot::Receiver<()>>),
+    /// The watch expired or no longer applies; no review will run.
+    Terminal,
+}
+
 /// Outcome of reconciling a watch with the forge.
 enum Readiness {
     /// The candidate or policy no longer applies.
@@ -509,10 +517,11 @@ async fn run_submission(state: &AppState, deps: &ForgejoDeps, key: &PrKey) -> bo
     {
         return false;
     }
-    let Ok(completion) = receipt.await else {
-        return false;
-    };
-    completion.await.is_ok()
+    match receipt.await {
+        Ok(WatchOutcome::Terminal) => true,
+        Ok(WatchOutcome::Admitted(Some(completion))) => completion.await.is_ok(),
+        Ok(WatchOutcome::Admitted(None)) | Err(_) => false,
+    }
 }
 
 /// Retry transport failures, throttling and server errors, not missing PRs.
@@ -586,7 +595,7 @@ async fn enqueue(
     tokio::spawn(async move {
         let mut started = first_attempt;
         loop {
-            let (dispatched, receipt) = watch(
+            let outcome = watch(
                 &watch_state,
                 &deps.host,
                 &revision,
@@ -596,10 +605,11 @@ async fn enqueue(
             )
             .await;
             let mut active = deps.review_candidates.active.lock().await;
+            let dispatched = matches!(outcome, WatchOutcome::Admitted(_));
             // Leave execution to the dispatcher and the durable drain; the
             // watcher still releases or retries its slot at admission.
-            if let (Some(admitted), Some(completion_receipt)) = (submission.take(), receipt) {
-                let _closed = admitted.send(completion_receipt);
+            if let Some(admitted) = submission.take() {
+                let _closed = admitted.send(outcome);
             }
             let retry = active
                 .get_mut(&revision)
@@ -835,13 +845,13 @@ async fn watch(
     pending_force: &Arc<AtomicBool>,
     started: Instant,
     track_completion: bool,
-) -> (bool, Option<oneshot::Receiver<()>>) {
+) -> WatchOutcome {
     let Some(deadline) = started.checked_add(WATCH_WINDOW) else {
-        return (false, None);
+        return WatchOutcome::Terminal;
     };
     let Some(policy) = wait_for_policy(host, &state.forgejo_triggers, revision, deadline).await
     else {
-        return (false, None);
+        return WatchOutcome::Terminal;
     };
     let mut delay = Duration::ZERO;
     let pending_id = if policy.config.required_checks.is_empty() {
@@ -879,7 +889,7 @@ async fn watch(
         match outcome {
             Readiness::Ready(_) => {
                 state.metrics.record_job_dispatched();
-                return (true, receipt);
+                return WatchOutcome::Admitted(receipt);
             }
             Readiness::Obsolete => break ReviewWaitEnd::Canceled,
             Readiness::Waiting => delay = backoff(delay),
@@ -888,7 +898,7 @@ async fn watch(
     if let Some(id) = pending_id {
         update_wait_status(host, revision, Some((id, reason))).await;
     }
-    (false, None)
+    WatchOutcome::Terminal
 }
 
 /// Publish an advisory status without blocking the watch on a failed write.

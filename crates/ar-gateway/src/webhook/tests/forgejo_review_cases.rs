@@ -120,6 +120,15 @@ impl Fixture {
         self.server.received_requests().await.unwrap()
     }
 
+    async fn status_writes(&self) -> Vec<Value> {
+        self.requests()
+            .await
+            .iter()
+            .filter(|request| request.method.as_str() == "POST" && request.url.path() == STATUSES)
+            .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+            .collect()
+    }
+
     async fn use_submission_db(&mut self, path: &Path) {
         let store = Submissions::open(Some(path)).await.unwrap();
         self.state.forgejo.as_mut().unwrap().submissions =
@@ -128,17 +137,14 @@ impl Fixture {
     }
 
     async fn waiting_status(&self) {
-        let pending = Arc::new(AtomicBool::new(false));
-        let posted = Arc::clone(&pending);
+        let latest = Arc::new(Mutex::new(None::<Value>));
+        let posted = Arc::clone(&latest);
         Mock::given(method("GET"))
             .and(path(STATUSES))
             .and(query_param("page", "1"))
             .respond_with(move |_: &MockRequest| {
-                let rows = if posted.load(Ordering::SeqCst) {
-                    json!([{"id":WAIT,"context":"auto_review","status":"pending"}])
-                } else {
-                    json!([])
-                };
+                let row = posted.lock().unwrap();
+                let rows: Vec<_> = row.iter().collect();
                 ResponseTemplate::new(200).set_body_json(rows)
             })
             .mount(&self.server)
@@ -147,11 +153,17 @@ impl Fixture {
             .and(path(STATUSES))
             .respond_with(move |request: &MockRequest| {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                if body["state"] == "pending" {
-                    pending.store(true, Ordering::SeqCst);
-                }
+                *latest.lock().unwrap() = Some(json!({
+                    "id": WAIT, "context": "auto_review", "status": body["state"],
+                    "description": body["description"], "creator": {"login": "bot"},
+                }));
                 ResponseTemplate::new(201).set_body_json(json!({"id":WAIT}))
             })
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":"bot"})))
             .mount(&self.server)
             .await;
     }
@@ -1053,6 +1065,72 @@ fn forgejo_submission_recovers_review_interrupted_after_admission() {
         restarted.idle().await;
         assert_eq!(restarted.recorder.jobs().len(), 1);
     });
+}
+
+#[tokio::test]
+async fn forgejo_submission_recovery_leaves_expired_watch_status_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
+    fixture
+        .use_submission_db(&dir.path().join("dedup.sqlite"))
+        .await;
+    fixture.waiting_status().await;
+    fixture.jobs_api(Arc::default()).await;
+    let total = Arc::new(AtomicU64::new(ONE));
+    let observed_total = Arc::clone(&total);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+        .respond_with(move |_: &MockRequest| {
+            let count = observed_total.load(Ordering::SeqCst);
+            let rows: Vec<_> = (1..=count)
+                .map(|id| json!({"id": id, "state": "COMMENT", "user": {"login": "u"}}))
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", count.to_string())
+                .set_body_json(rows)
+        })
+        .mount(&fixture.server)
+        .await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    let post =
+        |delivery| fixture.post_payload("pull_request_review_comment", payload.clone(), delivery);
+    assert_eq!(post("baseline").await.status(), StatusCode::OK);
+    total.fetch_add(ONE, Ordering::SeqCst);
+    assert_eq!(post("submit").await.status(), StatusCode::ACCEPTED);
+    eventually(|| async {
+        fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.url.path() == JOBS)
+    })
+    .await;
+
+    pause();
+    advance(Duration::from_hours(2)).await;
+    resume();
+    fixture.idle().await;
+    let statuses = fixture.status_writes().await;
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["state"], "pending");
+    assert_eq!(statuses[1]["state"], "error");
+    let description = statuses[1]["description"].as_str().unwrap();
+    assert!(description.contains("timed out") && description.contains("re-review"));
+
+    assert_eq!(recover_submissions(&fixture.state, 0).await, 0);
+    let deps = fixture.state.forgejo.as_ref().unwrap();
+    eventually(|| async {
+        deps.review_candidates.is_empty().await
+            || fixture.status_writes().await.len() > statuses.len()
+    })
+    .await;
+    assert_eq!(
+        fixture.status_writes().await,
+        statuses,
+        "recovery must not replace the timeout status"
+    );
+    assert!(fixture.recorder.jobs().is_empty());
 }
 
 #[tokio::test]
