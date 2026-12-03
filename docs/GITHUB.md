@@ -97,9 +97,12 @@ In the App settings, **Advanced → Recent Deliveries** should show the initial
 ## 4. Verify automatic review
 
 Open a non-draft PR. By default, the App queues a review without waiting for
-CI. It also reacts to new commits, reopened PRs, and PRs marked ready for
-review. No review-specific workflow or repository secret is needed, including
-for fork PRs.
+CI. It also reacts to new commits, reopened PRs, PRs marked ready for review,
+title or description edits, top-level PR comments, and inline replies. Edits
+and comments can trigger review at an unchanged SHA, subject to the same
+admission policy. Bot comments do not trigger another review. Comments addressed
+to the bot continue through the chat command path. No review-specific workflow
+or repository secret is needed, including for fork PRs.
 
 To review drafts or wait for particular CI jobs, add either option to
 `.auto_review.yaml` on the PR's **base branch**:

@@ -6,15 +6,16 @@
 //! it after fetching the diff and prior discussion; the bench and local
 //! review surfaces can call it directly.
 
-use crate::agentic_verify::verify_findings_agentic;
+use crate::agentic_verify::verify_agentic_with_evidence;
 use crate::error::ReviewError;
 use crate::heal::{generate_with_self_heal, HealConfig};
 use crate::pipeline::{apply_severity_floor, drop_findings_outside_changed_paths, VerifyMode};
-use crate::verify::verify_findings;
+use crate::verify::verify_with_evidence;
 use alloc::sync::Arc;
 use ar_llm::{ModelTier, Router as LlmRouter};
 use ar_prompts::{
-    render_review_prompt, system_prompt, ReviewOutput, ReviewPromptInputs, ReviewSeverity,
+    render_review_prompt_with_increment, system_prompt, ReviewFinding, ReviewOutput,
+    ReviewPromptInputs, ReviewSeverity,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -78,6 +79,8 @@ pub struct ReviewDraft {
     pub post_verify_count: usize,
     /// Findings after the first severity floor, before the verifier.
     pub pre_verify_count: usize,
+    /// Kept blockers the verifier could not corroborate.
+    pub uncertain: Vec<ReviewFinding>,
     /// One entry per LLM call the core made.
     pub usage: Vec<ReviewUsageEntry>,
     /// `pre_verify_count - post_verify_count`, saturating.
@@ -97,6 +100,19 @@ pub struct ReviewDraft {
               local review surfaces; renaming it changes that public path"
 )]
 pub async fn run_review_core(args: ReviewCoreArgs<'_>) -> Result<ReviewDraft, ReviewError> {
+    run_review_core_with_increment(args, None).await
+}
+
+/// Run the review with an optional push diff for the walkthrough only.
+///
+/// # Errors
+///
+/// Returns the same errors as [`run_review_core`].
+#[inline]
+pub async fn run_review_core_with_increment(
+    args: ReviewCoreArgs<'_>,
+    increment: Option<&str>,
+) -> Result<ReviewDraft, ReviewError> {
     let usage: UsageLog = Arc::new(Mutex::new(Vec::new()));
     let llm = {
         let usage_capture = Arc::clone(&usage);
@@ -116,19 +132,22 @@ pub async fn run_review_core(args: ReviewCoreArgs<'_>) -> Result<ReviewDraft, Re
     };
     let diff = args.diff;
 
-    let prompt = render_review_prompt(&ReviewPromptInputs {
-        repo_full_name: args.repo_full_name,
-        pr_number: args.pr_number,
-        pr_title: args.pr_title,
-        pr_body: args.pr_body,
-        diff,
-        changed_files: args.changed_files,
-        guidelines: args.guidelines,
-        repo_context: args.repo_context,
-        previous_review_sha: args.previous_review_sha,
-        prior_discussion: args.prior_discussion,
-        fence_nonce: args.fence_nonce,
-    });
+    let prompt = render_review_prompt_with_increment(
+        &ReviewPromptInputs {
+            repo_full_name: args.repo_full_name,
+            pr_number: args.pr_number,
+            pr_title: args.pr_title,
+            pr_body: args.pr_body,
+            diff,
+            changed_files: args.changed_files,
+            guidelines: args.guidelines,
+            repo_context: args.repo_context,
+            previous_review_sha: args.previous_review_sha,
+            prior_discussion: args.prior_discussion,
+            fence_nonce: args.fence_nonce,
+        },
+        increment,
+    );
 
     // Track the post-floor / pre-verifier count so we can report how many
     // findings the verifier dropped.
@@ -136,12 +155,13 @@ pub async fn run_review_core(args: ReviewCoreArgs<'_>) -> Result<ReviewDraft, Re
         generate_with_self_heal(&llm, system_prompt(), &prompt, HealConfig::default()).await?;
     apply_severity_floor(&mut output, args.min_severity);
     let pre_verify_count = output.findings.len();
-    output = match (args.verify_mode, args.workspace_path) {
+    let verification = match (args.verify_mode, args.workspace_path) {
         (VerifyMode::Agentic, Some(workspace)) => {
-            verify_findings_agentic(&llm, output, workspace, diff).await?
+            verify_agentic_with_evidence(&llm, output, workspace, diff).await
         }
-        _ => verify_findings(&llm, output, diff).await?,
+        _ => verify_with_evidence(&llm, output, diff).await,
     };
+    output = verification.output;
     // Snapshot the post-verifier count BEFORE the severity-floor /
     // path-guard passes. `verifier_dropped` reports specifically
     // what the verifier removed, not what later filters did, or the
@@ -161,6 +181,7 @@ pub async fn run_review_core(args: ReviewCoreArgs<'_>) -> Result<ReviewDraft, Re
     let usage_entries = usage.lock().map_or_default(|entries| entries.clone());
     Ok(ReviewDraft {
         output,
+        uncertain: verification.uncertain,
         pre_verify_count,
         post_verify_count,
         verifier_dropped: pre_verify_count.saturating_sub(post_verify_count),

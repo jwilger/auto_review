@@ -1,5 +1,5 @@
 use ar_forgejo::ReviewEvent;
-use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::output_to_review_request;
 
 #[test]
@@ -35,7 +35,7 @@ fn clean_review_output_posts_approval() {
     clippy::tests_outside_test_module,
     reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
 )]
-fn duplicate_severity_and_message_across_locations_posts_one_inline_comment() {
+fn identical_blocker_text_at_distinct_lines_posts_both_comments() {
     let duplicate_message = "same actionable feedback";
     let output = ReviewOutput {
         summary: "duplicate findings".into(),
@@ -45,17 +45,19 @@ fn duplicate_severity_and_message_across_locations_posts_one_inline_comment() {
             ReviewFinding {
                 path: "src/first.rs".into(),
                 line_start: 12,
+                side: FindingSide::New,
                 line_end: None,
-                severity: ReviewSeverity::Warning,
+                severity: ReviewSeverity::Error,
                 message: duplicate_message.into(),
                 title: String::new(),
                 category: ar_prompts::FindingCategory::Correctness,
             },
             ReviewFinding {
-                path: "src/second.rs".into(),
+                path: "src/first.rs".into(),
                 line_start: 34,
+                side: FindingSide::New,
                 line_end: None,
-                severity: ReviewSeverity::Warning,
+                severity: ReviewSeverity::Error,
                 message: duplicate_message.into(),
                 title: String::new(),
                 category: ar_prompts::FindingCategory::Correctness,
@@ -65,7 +67,9 @@ fn duplicate_severity_and_message_across_locations_posts_one_inline_comment() {
 
     let request = output_to_review_request(&output, "deadbeef");
 
-    assert_eq!(request.comments.len(), 1);
-    assert_eq!(request.comments[0].path, "src/first.rs");
-    assert!(request.comments[0].body.contains(duplicate_message));
+    assert_eq!(request.event, ReviewEvent::RequestChanges);
+    assert_eq!(request.comments.len(), 2);
+    assert_eq!(request.comments[0].new_position, Some(12));
+    assert_eq!(request.comments[1].new_position, Some(34));
+    assert_eq!(request.comments[0].body, request.comments[1].body);
 }

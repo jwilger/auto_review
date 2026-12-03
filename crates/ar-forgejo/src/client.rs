@@ -1,5 +1,7 @@
 #[path = "ci.rs"]
 pub(crate) mod ci;
+#[path = "review_threads.rs"]
+mod review_threads;
 
 use crate::capabilities::capabilities_for_version;
 use crate::types::{
@@ -50,6 +52,8 @@ const PAGINATION_PAGE_SIZE: usize = 50;
 /// to the bot user.
 #[derive(Debug, Clone)]
 pub struct Client {
+    /// Authenticated token account, independent of the mention login.
+    authenticated_user: Arc<OnceCell<AuthenticatedUser>>,
     /// Normalised server base URL, always ending in `/`.
     base: Url,
     /// The bot's own login, resolved once (or seeded) and shared by
@@ -88,6 +92,15 @@ pub enum Error {
     UrlBuild(#[from] url::ParseError),
 }
 
+/// Token account returned by `GET /user`.
+#[derive(Debug, Deserialize)]
+struct AuthenticatedUser {
+    /// Numeric identity required for review thread ownership.
+    id: Option<u64>,
+    /// Login used when the caller needs a mention name.
+    login: Option<String>,
+}
+
 /// Forgejo's wire shape for the list-webhooks endpoint. Internal
 /// to [`Client::list_webhooks`]; flattened to [`WebhookSummary`]
 /// before returning so callers don't need to reach through nested
@@ -121,6 +134,13 @@ struct WebhookListItem {
     reason = "CI polling and wait-status operations live with their wire types in ci.rs"
 )]
 impl Client {
+    /// Fetch the token account, retrying request failures on the next call.
+    async fn authenticated_user(&self) -> Result<&AuthenticatedUser, Error> {
+        self.authenticated_user
+            .get_or_try_init(|| async { probe(json_get(&self.http, self.url("user")?)).await })
+            .await
+    }
+
     /// Probe the server version once, retrying on transport, HTTP, or timeout errors.
     async fn cached_server_version(&self) -> Result<&str, Error> {
         let version = self
@@ -258,13 +278,14 @@ impl Client {
     /// non-success status, or the response does not decode.
     #[inline]
     pub async fn get_authenticated_user_login(&self) -> Result<String, Error> {
-        #[derive(serde::Deserialize)]
-        struct UserResponse {
-            login: String,
-        }
-        let url = self.url("user")?;
-        let resp: UserResponse = json_get(&self.http, url).await?;
-        Ok(resp.login)
+        self.authenticated_user()
+            .await?
+            .login
+            .clone()
+            .ok_or_else(|| Error::Api {
+                status: 200,
+                body: "authenticated Forgejo user has no login".to_owned(),
+            })
     }
 
     /// Fetch the unified diff between two commit SHAs (or branches).
@@ -686,6 +707,7 @@ impl Client {
             base,
             token: token.to_owned(),
             capabilities: Arc::new(OnceCell::new()),
+            authenticated_user: Arc::new(OnceCell::new()),
             bot_login: Arc::new(OnceCell::new()),
             pat_login: Arc::new(OnceCell::new()),
             server_version: Arc::new(OnceCell::new()),
@@ -1058,6 +1080,27 @@ impl ar_forge::ReviewHost for Client {
         self.post_issue_comment(owner, repo, issue_number, body)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        thread: &ar_forge::OwnedReviewThread,
+    ) -> Result<(), ar_forge::HostError> {
+        review_threads::resolve(self, owner, repo, pr_number, thread).await
+    }
+
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        review_threads::inventory(self, owner, repo, pr_number).await
     }
 
     #[inline]

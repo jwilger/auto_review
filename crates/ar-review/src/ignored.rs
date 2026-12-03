@@ -5,6 +5,7 @@
 //! by skipping them (with a log warning) so a single bad entry doesn't
 //! break the whole filter.
 
+use alloc::borrow::Cow;
 use ar_forge::ChangedFile;
 use core::iter;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -66,7 +67,7 @@ pub fn filter_diff_paths(diff: &str, ignored: &GlobSet) -> String {
     let mut omitted: usize = 0;
     for section in sections {
         match extract_diff_path(section) {
-            Some(path) if ignored.is_match(path) => omitted = omitted.saturating_add(1),
+            Some(path) if ignored.is_match(path.as_ref()) => omitted = omitted.saturating_add(1),
             _ => out.push_str(section),
         }
     }
@@ -90,13 +91,15 @@ pub fn diff_changed_paths(diff: &str) -> Vec<String> {
     split_diff_sections(diff)
         .into_iter()
         .filter_map(extract_diff_path)
-        .map(String::from)
+        .map(Cow::into_owned)
         .collect()
 }
 
 /// Split `diff` into per-file sections, each starting at a `diff --git `
 /// marker at the start of a line. Returns no sections when no marker exists.
-fn split_diff_sections(diff: &str) -> Vec<&str> {
+#[inline]
+#[must_use = "the resulting file sections are not used unless returned"]
+pub fn split_diff_sections(diff: &str) -> Vec<&str> {
     /// Header that opens each file section of a unified git diff.
     const MARKER: &str = "diff --git ";
     let starts: Vec<usize> = diff
@@ -117,26 +120,138 @@ fn split_diff_sections(diff: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Extract the new-side path from a `diff --git a/<path> b/<path>` header.
-///
-/// Handles git's quoted form too — when `core.quotepath=true` (default)
-/// and a path contains spaces or special characters, git emits
-/// `diff --git "a/old name" "b/new name"`. Without quoted handling
-/// the unquoted ` b/` anchor wouldn't match (the b/ is preceded by `"`,
-/// not space) and the section's path-based filter would silently
-/// fall through.
-fn extract_diff_path(section: &str) -> Option<&str> {
-    let line = section.lines().next()?;
-    let rest = line.strip_prefix("diff --git ")?;
-    // Try the quoted form first: `... "b/<path>"`.
-    if let Some((_, after)) = rest.split_once("\"b/") {
-        if let Some((path, _)) = after.split_once('"') {
-            return Some(path);
+/// Extract the postimage path, or the preimage path for a deleted file.
+#[inline]
+#[must_use = "the path is not used unless returned"]
+pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
+    let mut lines = section.lines();
+    let header = lines.next()?.strip_prefix("diff --git ")?;
+    let mut old = None;
+    for line in lines.take_while(|line| !line.starts_with("@@ ")) {
+        if let Some(path) = line.strip_prefix("rename to ") {
+            return decode_path(path, "");
+        }
+        if let Some(path) = line.strip_prefix("--- ") {
+            old = decode_path(path.trim_end_matches('\t'), "a/");
+        }
+        if let Some(path) = line.strip_prefix("+++ ") {
+            return if path == "/dev/null" {
+                old
+            } else {
+                decode_path(path.trim_end_matches('\t'), "b/")
+            };
         }
     }
-    // Unquoted: `... b/<path>` after a space.
-    let (_, b_path) = rest.split_once(" b/")?;
-    Some(b_path.trim_end())
+    // Pure mode changes lack ---/+++ markers. Prefer identical paths for
+    // unquoted headers: a path can itself contain the apparent ` b/` separator.
+    if let Some(path) = header
+        .split_at_checked(header.len().div_euclid(2))
+        .and_then(|(preimage, postimage)| {
+            let path = preimage.strip_prefix("a/")?;
+            (postimage.strip_prefix(" b/") == Some(path)).then_some(path)
+        })
+    {
+        return Some(Cow::Borrowed(path));
+    }
+    let token = header
+        .rsplit_once(" \"b/")
+        .or_else(|| header.rsplit_once(" b/"))?
+        .1;
+    if header.ends_with('"') {
+        decode_quoted(token.strip_suffix('"')?).map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(token))
+    }
+}
+
+/// Whether paired Git extended headers prove a rename or mode change.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn has_file_delta(section: &str) -> bool {
+    let mut old_path = None;
+    let mut new_path = None;
+    let mut old_mode = None;
+    let mut new_mode = None;
+    for line in section.lines().skip(1) {
+        if line.starts_with("@@ ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("Binary files ")
+            || line == "GIT binary patch"
+        {
+            break;
+        }
+        if let Some(token) = line.strip_prefix("rename from ") {
+            old_path = decode_path(token, "").filter(|path| !path.is_empty());
+        } else if let Some(token) = line.strip_prefix("rename to ") {
+            new_path = decode_path(token, "").filter(|path| !path.is_empty());
+        } else if let Some(mode) = line.strip_prefix("old mode ") {
+            old_mode = Some(mode).filter(|value| valid_git_mode(value));
+        } else if let Some(mode) = line.strip_prefix("new mode ") {
+            new_mode = Some(mode).filter(|value| valid_git_mode(value));
+        } else {
+            // Other extended headers do not establish a rename or mode change.
+        }
+    }
+    old_path.zip(new_path).is_some_and(|(old, new)| old != new)
+        || old_mode.zip(new_mode).is_some_and(|(old, new)| old != new)
+}
+
+/// Recognize Git's regular file permissions, symlink and gitlink modes.
+fn valid_git_mode(mode: &str) -> bool {
+    matches!(mode, "120000" | "160000")
+        || mode.strip_prefix("100").is_some_and(|bits| {
+            bits.len() == 3 && bits.bytes().all(|byte| octal_digit(byte).is_some())
+        })
+}
+
+/// Remove the diff prefix and decode quoting if Git used it.
+fn decode_path<'path>(token: &'path str, prefix: &str) -> Option<Cow<'path, str>> {
+    if let Some(quoted) = token.strip_prefix('"') {
+        let value = quoted.strip_suffix('"')?.strip_prefix(prefix)?;
+        decode_quoted(value).map(Cow::Owned)
+    } else {
+        token.strip_prefix(prefix).map(Cow::Borrowed)
+    }
+}
+
+/// Decode Git's C-style path escapes, including octal-encoded UTF-8 bytes.
+fn decode_quoted(value: &str) -> Option<String> {
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        let unescaped = if byte == b'\\' {
+            match bytes.next()? {
+                first @ b'0'..=b'3' => {
+                    let second = octal_digit(bytes.next()?)?;
+                    let third = octal_digit(bytes.next()?)?;
+                    first.wrapping_sub(b'0').wrapping_shl(6) | second.wrapping_shl(3) | third
+                }
+                escape @ (b'"' | b'\\') => escape,
+                b'a' => 7,
+                b'b' => 8,
+                b'f' => 12,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'v' => 11,
+                _ => return None,
+            }
+        } else {
+            byte
+        };
+        decoded.push(unescaped);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Convert one validated octal byte digit.
+fn octal_digit(byte: u8) -> Option<u8> {
+    (b'0'..=b'7')
+        .contains(&byte)
+        .then(|| byte.wrapping_sub(b'0'))
 }
 
 #[cfg(test)]
@@ -219,7 +334,7 @@ diff --git a/vendor/x.go b/vendor/x.go
     #[test]
     fn extract_diff_path_handles_typical_header() {
         assert_eq!(
-            extract_diff_path("diff --git a/src/main.rs b/src/main.rs\n@@ -1 +1 @@\n"),
+            extract_diff_path("diff --git a/src/main.rs b/src/main.rs\n@@ -1 +1 @@\n").as_deref(),
             Some("src/main.rs")
         );
     }
@@ -227,7 +342,8 @@ diff --git a/vendor/x.go b/vendor/x.go
     #[test]
     fn extract_diff_path_handles_path_with_directories() {
         assert_eq!(
-            extract_diff_path("diff --git a/deep/nested/path.go b/deep/nested/path.go\n"),
+            extract_diff_path("diff --git a/deep/nested/path.go b/deep/nested/path.go\n")
+                .as_deref(),
             Some("deep/nested/path.go")
         );
     }
@@ -245,12 +361,19 @@ diff --git a/vendor/x.go b/vendor/x.go
         // support, the section's path-based filter would silently
         // fall through and ignored_paths globs wouldn't match.
         let section = "diff --git \"a/My File.txt\" \"b/My File.txt\"\n";
-        assert_eq!(extract_diff_path(section), Some("My File.txt"));
+        assert_eq!(extract_diff_path(section).as_deref(), Some("My File.txt"));
+    }
+
+    #[test]
+    fn extract_diff_path_handles_mode_change_with_separator_in_path() {
+        let section =
+            "diff --git a/tool b/run.sh b/tool b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(extract_diff_path(section).as_deref(), Some("tool b/run.sh"));
     }
 
     #[test]
     fn extract_diff_path_handles_quoted_rename() {
         let section = "diff --git \"a/old name.rs\" \"b/new name.rs\"\n";
-        assert_eq!(extract_diff_path(section), Some("new name.rs"));
+        assert_eq!(extract_diff_path(section).as_deref(), Some("new name.rs"));
     }
 }

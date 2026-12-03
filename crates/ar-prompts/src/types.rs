@@ -79,6 +79,18 @@ impl FindingCategory {
     }
 }
 
+/// Side of the PR diff on which a finding is anchored.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FindingSide {
+    /// Coordinates in the PR head file (the default for existing findings).
+    #[default]
+    New,
+    /// Coordinates in the old file, for deletions.
+    Old,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[expect(
@@ -93,7 +105,11 @@ impl FindingCategory {
 )]
 pub struct ReviewFinding {
     pub path: String,
+    /// One-based edit line, or zero for a proved rename or mode change on the new side.
     pub line_start: u32,
+    /// File coordinates are relative to this side.
+    #[serde(default)]
+    pub side: FindingSide,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_end: Option<u32>,
     pub severity: ReviewSeverity,

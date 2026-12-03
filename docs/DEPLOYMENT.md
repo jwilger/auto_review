@@ -299,10 +299,19 @@ automatic_review:
   forgejo_trigger: webhook
 ```
 
-Open, synchronize, and reopen events start admission. Forgejo represents draft
-removal as a title edit; the gateway verifies that the live PR is open, current,
-and no longer a draft. No CI API is queried unless you add `required_checks`.
-Set `allow_drafts: true` to review drafts as well.
+Open, synchronize, reopen, title and description edits, and new PR comments
+start admission. Forgejo delivers immediate inline replies through its PR
+comment event, the same event used for top-level PR comments. Subscribe to
+`pull_request_comment` and `pull_request_review` as well as `pull_request`
+and `issue_comment`. For existing hooks, enable the PR comment and PR review
+events in Forgejo's webhook settings. A human review submission can publish
+pending replies, so it triggers a recheck of the bot's existing threads; it
+is not itself treated as a reply. Comments addressed to the bot continue
+through the chat command path.
+
+The gateway checks the live PR and the same admission policy for follow-ups,
+even when the head SHA has not changed. No CI API is queried unless you add
+`required_checks`. Set `allow_drafts: true` to review drafts as well.
 
 On **Forgejo v16 or later**, you can also configure named Actions jobs:
 

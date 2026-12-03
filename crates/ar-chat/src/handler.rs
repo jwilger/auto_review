@@ -476,6 +476,25 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
+        let Some(threads) = self
+            .host
+            .unresolved_owned_review_threads(ctx.owner, ctx.repo, ctx.issue_number)
+            .await
+            .ok()
+        else {
+            self.post(
+                ctx,
+                "I can't approve until I can verify the state of my blocking threads.",
+            )
+            .await?;
+            return Ok(());
+        };
+        if !threads.is_empty() {
+            self.post(ctx, "I can't approve while my blocking threads are open. Reply in the thread with technical evidence or push a fix.")
+                .await?;
+            return Ok(());
+        }
+
         let outstanding = self.outstanding_findings(&ctx).await;
 
         // Nothing to override — just approve (and remember the note).

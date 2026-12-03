@@ -1,8 +1,10 @@
 //! Map validated review output to a repository-host review request.
 
 use crate::diff::char_boundary_prefix;
+use crate::threads::ThreadStatus;
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
-use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
+use core::fmt::Write as _;
 
 /// Cap on the rendered review body posted to Forgejo. Forgejo
 /// accepts large review bodies but a multi-MB markdown blob from
@@ -27,78 +29,163 @@ const FINDING_MESSAGE_MAX_BYTES: usize = 4_096;
 /// trusted to stay short.
 const FINDING_TITLE_MAX_BYTES: usize = 120;
 
+/// Presentation suffix, not part of the concern's identity.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
+
 /// Map a validated [`ReviewOutput`] to a Forgejo [`CreateReviewRequest`].
 ///
 /// Conventions:
-/// - The review body is `summary` plus optional walkthrough/Mermaid
-///   sections, each on its own paragraph. Keeps the top-level review
-///   readable on its own.
+/// - The review body starts with the verdict and counts derived from the
+///   findings actually posted. Optional walkthrough and Mermaid follow.
 /// - `event` is `RequestChanges` if any finding has severity `Error`,
-///   otherwise `Approved`. Advisory findings still become inline comments,
-///   but warning-only or note-only reviews must supersede this bot's stale
-///   `RequestChanges` reviews and satisfy branch protection.
-/// - Each unique finding message/severity pair becomes one inline
-///   `ReviewComment` anchored at `new_position = line_start`. Multi-line
-///   ranges are rendered as a `**Lines N–M:**` prefix in the body since
-///   Forgejo's per-line position schema doesn't carry an end line.
+///   otherwise `Approved`. Advisory findings are printed in the review body
+///   and never open conversations that require resolution.
+/// - Each unique blocking finding with a line anchor becomes one inline
+///   `ReviewComment`; file-level blockers instead appear in the review body.
+///   Multi-line ranges are rendered as a `**Lines N–M:**` prefix in the
+///   comment since Forgejo's per-line position schema doesn't carry an end line.
 #[inline]
 #[must_use = "mapping has no side effects; the request must be posted to take effect"]
 pub fn output_to_review_request(out: &ReviewOutput, head_sha: &str) -> CreateReviewRequest {
-    let event = if out
-        .findings
-        .iter()
-        .any(|finding| matches!(finding.severity, ReviewSeverity::Error))
-    {
+    map_review(out, head_sha, false)
+}
+
+/// Map final findings and the trusted metadata check into one posted verdict.
+#[inline]
+#[must_use = "the resulting verdict and comments must be posted to take effect"]
+pub fn map_review(
+    out: &ReviewOutput,
+    head_sha: &str,
+    metadata_blocks: bool,
+) -> CreateReviewRequest {
+    map_review_with_evidence(
+        out,
+        head_sha,
+        metadata_blocks,
+        &[],
+        &ThreadStatus::default(),
+    )
+}
+
+/// Render unverified blockers with a request for clarifying evidence.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn map_review_with_evidence(
+    out: &ReviewOutput,
+    head_sha: &str,
+    metadata_blocks: bool,
+    uncertain: &[ReviewFinding],
+    threads: &ThreadStatus,
+) -> CreateReviewRequest {
+    let mut seen_findings = Vec::new();
+    let mut file_blockers = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut comments = Vec::new();
+    for finding in &out.findings {
+        let anchor = (finding.severity == ReviewSeverity::Error && finding.line_start > 0)
+            .then_some((finding.path.as_str(), finding.side, finding.line_start));
+        let key = (finding.severity, finding.message.as_str(), anchor);
+        if seen_findings.contains(&key) {
+            continue;
+        }
+        seen_findings.push(key);
+        if finding.severity != ReviewSeverity::Error {
+            suggestions.push(finding);
+        } else if finding.line_start == 0 {
+            file_blockers.push(finding);
+        } else {
+            let mut comment = finding_to_comment(finding);
+            if uncertain.contains(finding) {
+                comment.body.push_str(UNCERTAINTY_FOOTER);
+            }
+            comments.push(comment);
+        }
+    }
+    let blockers = comments.len().saturating_add(file_blockers.len());
+    let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
         ReviewEvent::Approved
     };
-
-    let mut seen_findings = Vec::new();
-    let comments = out
-        .findings
-        .iter()
-        .filter(|finding| {
-            let key = (finding.severity, finding.message.as_str());
-            if seen_findings.contains(&key) {
-                false
-            } else {
-                seen_findings.push(key);
-                true
-            }
-        })
-        .map(finding_to_comment)
-        .collect::<Vec<_>>();
+    let verdict = if event == ReviewEvent::RequestChanges {
+        "Changes requested"
+    } else {
+        "Approved"
+    };
+    let advisory = suggestions.len();
+    let metadata = if metadata_blocks {
+        " The pre-merge PR metadata check also requires changes."
+    } else {
+        ""
+    };
+    let mut summary = format!(
+        "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
+    );
+    threads.append_reasons(&mut summary);
+    append_summary_findings(
+        &mut summary,
+        "File-level blockers",
+        file_blockers,
+        uncertain,
+    );
+    append_summary_findings(&mut summary, "Non-blocking suggestions", suggestions, &[]);
 
     CreateReviewRequest {
-        body: render_body(out),
+        body: render_body(out, summary),
         commit_id: head_sha.to_owned(),
         event,
         comments,
     }
 }
 
-/// Render the top-level review body: summary, walkthrough and Mermaid
-/// sections, capped at [`REVIEW_BODY_MAX_BYTES`].
-fn render_body(out: &ReviewOutput) -> String {
-    let mut body = out.summary.clone();
-    if body.starts_with("This PR fixes ") || body.starts_with("This PR addresses ") {
-        if let Some((_, rest)) = body.split_once(". ") {
-            body = rest.to_owned();
+/// Render findings that must not open an inline conversation.
+fn append_summary_findings(
+    summary: &mut String,
+    heading: &str,
+    findings: Vec<&ReviewFinding>,
+    uncertain: &[ReviewFinding],
+) {
+    if findings.is_empty() || write!(summary, "\n\n## {heading}\n").is_err() {
+        return;
+    }
+    for finding in findings {
+        if summary.len() >= REVIEW_BODY_MAX_BYTES {
+            break;
+        }
+        let path = sanitize_title(&finding.path);
+        let line = finding.line_start;
+        let location = if line == 0 {
+            path
+        } else {
+            format!("{path}:{line}")
+        };
+        let body = finding_body(finding);
+        let evidence = if uncertain.contains(finding) {
+            " (Not independently verified.)"
+        } else {
+            ""
+        };
+        if writeln!(summary, "\n- {location} \u{2014} {body}{evidence}").is_err() {
+            break;
         }
     }
+}
+
+/// Render the top-level review body: summary, walkthrough and Mermaid
+/// sections, capped at [`REVIEW_BODY_MAX_BYTES`].
+fn render_body(out: &ReviewOutput, mut body: String) -> String {
     if !out.walkthrough.is_empty() {
-        if !body.is_empty() {
-            body.push_str("\n\n");
-        }
-        body.push_str("## Walkthrough\n\n");
+        body.push_str("\n\n## Walkthrough\n\n");
         body.push_str(&out.walkthrough);
     }
     if !out.mermaid.is_empty() {
-        if !body.is_empty() {
-            body.push_str("\n\n");
-        }
-        body.push_str("```mermaid\n");
+        body.push_str("\n\n```mermaid\n");
         body.push_str(out.mermaid.trim());
         body.push_str("\n```");
     }
@@ -114,7 +201,21 @@ fn render_body(out: &ReviewOutput) -> String {
 }
 
 /// Render one finding as an inline review comment on its first line.
-fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+    ReviewComment {
+        path: finding.path.clone(),
+        body: finding_body(finding),
+        old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
+        new_position: (finding.side != FindingSide::Old).then_some(finding.line_start),
+    }
+}
+
+/// Render the content shared by inline and summary findings.
+fn finding_body(finding: &ReviewFinding) -> String {
     let message = if finding.message.len() > FINDING_MESSAGE_MAX_BYTES {
         format!(
             "{}… [truncated]",
@@ -125,25 +226,24 @@ fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
     };
     let label = severity_label(finding.severity);
     let title = sanitize_title(&finding.title);
-    let prefix = if title.is_empty() {
-        label.to_owned()
+    let disposition = if finding.severity == ReviewSeverity::Error {
+        "blocking"
     } else {
-        format!("{label} **{title}** —")
+        "non-blocking"
     };
-    let body = match finding.line_end {
-        Some(end) if end > finding.line_start => {
+    let prefix = if title.is_empty() {
+        format!("{label} ({disposition})")
+    } else {
+        format!("{label} ({disposition}) **{title}** —")
+    };
+    match finding.line_end {
+        Some(end) if finding.line_start > 0 && end > finding.line_start => {
             format!(
                 "{prefix} **Lines {}–{}:** {message}",
                 finding.line_start, end
             )
         }
         _ => format!("{prefix} {message}"),
-    };
-    ReviewComment {
-        path: finding.path.clone(),
-        body,
-        old_position: None,
-        new_position: Some(finding.line_start),
     }
 }
 
@@ -215,6 +315,7 @@ mod tests {
         ReviewFinding {
             path: "src/x.rs".into(),
             line_start,
+            side: FindingSide::New,
             line_end,
             severity,
             message: "do the thing".into(),
@@ -230,10 +331,6 @@ mod tests {
 
     #[test]
     #[expect(
-        clippy::indexing_slicing,
-        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
-    )]
-    #[expect(
         clippy::non_ascii_literal,
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
     )]
@@ -248,17 +345,12 @@ mod tests {
             ),
             "x",
         );
-        assert_eq!(
-            req.comments[0].body,
-            "🟡 **Warning:** **Unchecked index** — do the thing"
-        );
+        assert!(req
+            .body
+            .contains("🟡 **Warning:** (non-blocking) **Unchecked index** — do the thing"));
     }
 
     #[test]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
-    )]
     #[expect(
         clippy::non_ascii_literal,
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
@@ -274,17 +366,12 @@ mod tests {
             ),
             "x",
         );
-        assert_eq!(
-            req.comments[0].body,
-            "🟡 **Warning:** **Unchecked index** — **Lines 5–9:** do the thing"
-        );
+        assert!(req.body.contains(
+            "🟡 **Warning:** (non-blocking) **Unchecked index** — **Lines 5–9:** do the thing"
+        ));
     }
 
     #[test]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
-    )]
     fn whitespace_only_title_renders_exactly_as_untitled() {
         for (start, end) in [(4, None), (5, Some(9))] {
             let untitled = output_to_review_request(
@@ -298,7 +385,7 @@ mod tests {
                 ),
                 "x",
             );
-            assert_eq!(blank.comments[0].body, untitled.comments[0].body);
+            assert_eq!(blank.body, untitled.body);
         }
     }
 
@@ -306,10 +393,6 @@ mod tests {
     #[expect(
         clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
-    )]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
     )]
     #[expect(
         clippy::non_ascii_literal,
@@ -324,10 +407,15 @@ mod tests {
             ),
             "x",
         );
-        let body = &req.comments[0].body;
-        assert!(!body.contains('\n') && !body.contains('\r') && !body.contains('\t'));
+        let body = req
+            .body
+            .lines()
+            .find(|line| line.contains("Warning:"))
+            .expect("suggestion line");
+        assert!(!body.contains('\r') && !body.contains('\t'));
         let title = body
-            .strip_prefix("🟡 **Warning:** **")
+            .split_once("🟡 **Warning:** (non-blocking) **")
+            .map(|(_, text)| text)
             .and_then(|rest| rest.split_once("** — "))
             .map(|(title, _)| title)
             .expect("title segment");
@@ -384,7 +472,10 @@ mod tests {
         let req = output_to_review_request(&output("lgtm", vec![]), "deadbeef");
         assert_eq!(req.event, ReviewEvent::Approved);
         assert!(req.comments.is_empty());
-        assert_eq!(req.body, "lgtm");
+        assert_eq!(
+            req.body,
+            "**Approved** \u{2014} Blocking findings: 0. Non-blocking findings: 0."
+        );
         assert_eq!(req.commit_id, "deadbeef");
     }
 
@@ -404,18 +495,15 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
-    )]
-    fn warning_only_or_note_only_output_is_approved_but_keeps_inline_comments() {
+    fn advisory_only_output_is_approved_without_inline_threads() {
         for severity in [ReviewSeverity::Warning, ReviewSeverity::Note] {
             let req =
                 output_to_review_request(&output("minor", vec![finding(severity, 7, None)]), "x");
             assert_eq!(req.event, ReviewEvent::Approved);
-            assert_eq!(req.comments.len(), 1);
-            assert_eq!(req.comments[0].new_position, Some(7));
-            assert!(req.comments[0].body.contains("do the thing"));
+            assert_eq!(req.comments.len(), 0);
+            assert!(req.body.contains("Non-blocking suggestions"));
+            assert!(req.body.contains("src/x.rs:7"));
+            assert!(req.body.contains("do the thing"));
         }
     }
 
@@ -426,7 +514,7 @@ mod tests {
     )]
     fn line_start_becomes_new_position() {
         let req = output_to_review_request(
-            &output("", vec![finding(ReviewSeverity::Note, 17, None)]),
+            &output("", vec![finding(ReviewSeverity::Error, 17, None)]),
             "x",
         );
         assert_eq!(req.comments[0].new_position, Some(17));
@@ -441,7 +529,7 @@ mod tests {
     #[expect(clippy::single_char_pattern, reason = "the assertion stays as written")]
     fn multi_line_range_is_annotated_in_body() {
         let req = output_to_review_request(
-            &output("", vec![finding(ReviewSeverity::Warning, 5, Some(9))]),
+            &output("", vec![finding(ReviewSeverity::Error, 5, Some(9))]),
             "x",
         );
         let body = &req.comments[0].body;
@@ -456,7 +544,7 @@ mod tests {
     )]
     fn single_line_range_does_not_include_range_label() {
         let req = output_to_review_request(
-            &output("", vec![finding(ReviewSeverity::Note, 3, Some(3))]),
+            &output("", vec![finding(ReviewSeverity::Error, 3, Some(3))]),
             "x",
         );
         let body = &req.comments[0].body;
@@ -485,32 +573,20 @@ mod tests {
             findings: vec![],
         };
         let req = output_to_review_request(&out, "x");
-        assert!(req.body.starts_with("TL;DR"));
+        assert!(req.body.starts_with("**Approved**"));
+        assert!(!req.body.contains("TL;DR"));
         assert!(req.body.contains("## Walkthrough"));
         assert!(req.body.contains("a.rs"));
     }
 
     #[test]
-    fn redundant_leading_pr_recap_sentence_is_dropped_from_review_body() {
-        for summary in [
-            "This PR fixes the flaky review summary. It keeps the actionable reviewer context.",
-            "This PR addresses the flaky review summary. It keeps the actionable reviewer context.",
-            "This PR fixes several issues, including the flaky review summary. It keeps the actionable reviewer context.",
-        ] {
-            let out = ReviewOutput {
-                summary: summary.into(),
-                walkthrough: "- File `mapping.rs`: keeps walkthrough rendering".into(),
-                mermaid: String::new(),
-                findings: vec![],
-            };
-
-            let req = output_to_review_request(&out, "x");
-
-            assert_eq!(
-                req.body,
-                "It keeps the actionable reviewer context.\n\n## Walkthrough\n\n- File `mapping.rs`: keeps walkthrough rendering"
-            );
-        }
+    fn metadata_only_blocker_and_summary_agree() {
+        let out = output("Looks good", vec![]);
+        let req = map_review(&out, "x", true);
+        assert_eq!(req.event, ReviewEvent::RequestChanges);
+        assert!(req.body.starts_with("**Changes requested**"));
+        assert!(req.body.contains("metadata check also requires changes"));
+        assert!(!req.body.contains("Looks good"));
     }
 
     #[test]
@@ -529,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_summary_with_walkthrough_does_not_double_blank_line() {
+    fn walkthrough_is_separated_from_the_posted_verdict() {
         let out = ReviewOutput {
             summary: String::new(),
             walkthrough: "all the details".into(),
@@ -537,18 +613,17 @@ mod tests {
             findings: vec![],
         };
         let req = output_to_review_request(&out, "x");
-        // No leading blank lines from concatenating "" + "\n\n" + walkthrough.
-        assert!(req.body.starts_with("## Walkthrough"));
+        assert!(req.body.starts_with("**Approved**"));
+        assert!(req.body.contains(".\n\n## Walkthrough\n\nall the details"));
     }
 
     #[test]
     fn oversized_body_is_truncated_with_marker() {
-        // The schema doesn't bound summary/walkthrough/mermaid
-        // length; a misbehaving LLM could emit a multi-MB body
-        // that 422s the create_review POST. Cap defensively.
+        // The schema doesn't bound walkthrough/mermaid length. A large
+        // walkthrough can make the forge reject the create_review POST.
         let out = ReviewOutput {
-            summary: "x".repeat(50_000),
-            walkthrough: String::new(),
+            summary: String::new(),
+            walkthrough: "x".repeat(50_000),
             mermaid: String::new(),
             findings: vec![],
         };
@@ -571,8 +646,9 @@ mod tests {
         let finding = ReviewFinding {
             path: "src/x.rs".into(),
             line_start: 1,
+            side: FindingSide::New,
             line_end: None,
-            severity: ReviewSeverity::Note,
+            severity: ReviewSeverity::Error,
             message: huge,
             title: String::new(),
             category: ar_prompts::FindingCategory::Correctness,
@@ -597,6 +673,6 @@ mod tests {
         };
         let req = output_to_review_request(&out, "x");
         assert!(!req.body.contains("[review body truncated]"));
-        assert!(req.body.contains("short summary"));
+        assert!(req.body.contains("brief walkthrough"));
     }
 }

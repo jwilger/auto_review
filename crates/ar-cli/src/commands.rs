@@ -1194,7 +1194,12 @@ pub async fn register_webhook(args: RegisterWebhookArgs) -> Result<()> {
             content_type: "json".into(),
             secret: args.webhook_secret,
         },
-        events: vec!["pull_request".into(), "issue_comment".into()],
+        events: vec![
+            "pull_request".into(),
+            "issue_comment".into(),
+            "pull_request_comment".into(),
+            "pull_request_review".into(),
+        ],
         active: true,
     };
     let created = client
@@ -2768,6 +2773,45 @@ mod tests {
             json: false,
         };
         list_webhooks(args).await.expect("ok");
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a failed registration must fail the test"
+    )]
+    #[tokio::test]
+    async fn register_webhook_subscribes_to_pr_conversation_activity() {
+        use crate::cli::RegisterWebhookArgs;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let events = serde_json::json!([
+            "pull_request",
+            "issue_comment",
+            "pull_request_comment",
+            "pull_request_review"
+        ]);
+        let hook_id: u64 = 7;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/hooks"))
+            .and(body_partial_json(serde_json::json!({"events": events})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": hook_id, "type": "forgejo", "active": true,
+                "events": events, "config": {"url": "https://gw.example/webhooks/forgejo"},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        register_webhook(RegisterWebhookArgs {
+            forgejo_url: server.uri(),
+            token: "tok".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            gateway_url: "https://gw.example".into(),
+            webhook_secret: "a-test-only-webhook-secret".into(),
+        })
+        .await
+        .expect("must register for native Forgejo PR comments and submitted reviews");
     }
 
     #[expect(

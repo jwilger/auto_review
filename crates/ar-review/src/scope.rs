@@ -1,0 +1,111 @@
+//! Map finding anchors to actual edits in the full pull-request diff.
+
+use crate::ignored::{extract_diff_path, has_file_delta, split_diff_sections};
+use alloc::borrow::Cow;
+use ar_prompts::{FindingSide, ReviewFinding};
+use std::collections::HashMap;
+
+/// Reviewable line and file-level edits in a file patch.
+#[derive(Default)]
+struct FileEdits {
+    /// Added lines in the new file.
+    added: Vec<u32>,
+    /// Removed lines in the old file.
+    deleted: Vec<u32>,
+    /// Explicit rename or mode change, independent of line edits.
+    file_delta: bool,
+}
+
+/// Index of changed files and reviewable edits in the PR patch.
+pub struct PrScope<'diff>(HashMap<Cow<'diff, str>, FileEdits>);
+
+impl<'diff> PrScope<'diff> {
+    /// Test whether this side and line identify an actual edit in the patch.
+    /// Line zero names a file-level edit, not a position for an inline comment.
+    pub fn contains_edit(&self, finding: &ReviewFinding) -> bool {
+        self.0.get(finding.path.as_str()).is_some_and(|edits| {
+            if finding.line_start == 0 {
+                return edits.file_delta
+                    && finding.side == FindingSide::New
+                    && finding.line_end.is_none();
+            }
+            let lines = match finding.side {
+                FindingSide::Old => &edits.deleted,
+                FindingSide::New => &edits.added,
+                _ => return false,
+            };
+            lines.binary_search(&finding.line_start).is_ok()
+        })
+    }
+
+    /// Test whether the PR patch includes a file section for this path.
+    pub fn contains_path(&self, path: &str) -> bool {
+        self.0.contains_key(path)
+    }
+
+    /// Index the actual edits in a unified Git patch.
+    pub fn from_diff(diff: &'diff str) -> Self {
+        Self(
+            split_diff_sections(diff)
+                .into_iter()
+                .filter_map(|section| Some((extract_diff_path(section)?, file_edits(section))))
+                .collect(),
+        )
+    }
+}
+
+/// A zero-length range names the line *before* the insertion point.
+fn range_start(range: &str, prefix: char) -> Option<u32> {
+    let coordinates = range.strip_prefix(prefix)?;
+    let (start_text, count_text) = coordinates.split_once(',').unwrap_or((coordinates, "1"));
+    let start: u32 = start_text.parse().ok()?;
+    let count: u32 = count_text.parse().ok()?;
+    Some(if count == 0 {
+        start.saturating_add(1)
+    } else {
+        start
+    })
+}
+
+/// Walk hunk lines, advancing each side only when that side contains the line.
+fn file_edits(section: &str) -> FileEdits {
+    let mut edits = FileEdits {
+        file_delta: has_file_delta(section),
+        ..FileEdits::default()
+    };
+    let mut position = None;
+    for line in section.lines() {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            position = (|| {
+                let mut ranges = header.split_ascii_whitespace();
+                Some((
+                    range_start(ranges.next()?, '-')?,
+                    range_start(ranges.next()?, '+')?,
+                ))
+            })();
+            continue;
+        }
+        let Some(&mut (ref mut old, ref mut new)) = position.as_mut() else {
+            continue;
+        };
+        match line.as_bytes().first().copied() {
+            Some(b'+') => {
+                edits.added.push(*new);
+                *new = new.saturating_add(1);
+            }
+            Some(b'-') => {
+                edits.deleted.push(*old);
+                *old = old.saturating_add(1);
+            }
+            Some(b' ') => {
+                *old = old.saturating_add(1);
+                *new = new.saturating_add(1);
+            }
+            Some(b'\\') => (), // no-newline marker; consumes neither side
+            _ => position = None,
+        }
+    }
+    edits.added.sort_unstable();
+    edits.deleted.sort_unstable();
+    edits
+}

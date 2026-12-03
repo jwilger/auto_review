@@ -6,12 +6,14 @@ use crate::config::PrMetadataCheck;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::host::ReviewHost;
-use crate::ignored::{diff_changed_paths, filter_changed_files, filter_diff_paths};
-use crate::mapping::output_to_review_request;
+use crate::ignored::{filter_changed_files, filter_diff_paths};
+use crate::mapping::{finding_to_comment, map_review_with_evidence};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
-use crate::review_core::{run_review_core, ReviewCoreArgs};
+use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs};
+use crate::scope::PrScope;
+use crate::threads::{reconcile, ThreadStatus};
 use crate::trusted_files::BaseRef;
 use alloc::sync::Arc;
 use ar_forge::{ChangedFile, PrReviewComment, ReviewEvent};
@@ -118,12 +120,8 @@ pub struct ReviewArgs<'args> {
     /// Changed-file list to use instead of `host.list_changed_files`.
     /// `Some` when the orchestrator computed the full pull request diff
     /// locally in the workspace, so no host file-count cap applies.
-    /// Ignored for incremental reviews, whose list comes from the
-    /// incremental diff itself.
     pub changed_files_override: Option<&'args [ChangedFile]>,
-    /// Pre-fetched diff to use instead of `host.get_pr_diff`: the
-    /// incremental `previous_sha..head_sha` diff, or the full pull
-    /// request diff the orchestrator computed locally in the workspace.
+    /// Pre-fetched full PR diff to use instead of `host.get_pr_diff`.
     /// `None` fetches the host's diff.
     pub diff_override: Option<&'args str>,
     pub guidelines: &'args str,
@@ -682,16 +680,8 @@ fn router_with_usage_log(llm: &LlmRouter) -> (LlmRouter, UsageLog) {
     (router, usage)
 }
 
-/// Paths the review may comment on: from the incremental diff itself for
-/// incremental reviews, otherwise the (override or host) changed-file
-/// list minus ignored paths.
-async fn changed_filenames(
-    args: &ReviewArgs<'_>,
-    pruned_diff: &str,
-) -> Result<Vec<String>, ReviewError> {
-    if args.diff_override.is_some() && args.previous_review_sha.is_some() {
-        return Ok(diff_changed_paths(pruned_diff));
-    }
+/// Paths from the full PR's changed-file list, minus ignored paths.
+async fn changed_filenames(args: &ReviewArgs<'_>) -> Result<Vec<String>, ReviewError> {
     let fetched;
     let raw_files = if let Some(files) = args.changed_files_override {
         files
@@ -747,7 +737,7 @@ fn metadata_failure_blocks(args: &ReviewArgs<'_>, validation: &PrMetadataValidat
 /// so a later merge commit no longer advertises an override that no longer
 /// applies. Best-effort: a failed edit must not fail the review.
 async fn strip_override_marker_after_clean_approval(args: &ReviewArgs<'_>, event: &ReviewEvent) {
-    if *event == ReviewEvent::RequestChanges
+    if *event != ReviewEvent::Approved
         || !(title_has_marker(args.pr_title) || body_has_section(args.pr_body))
     {
         return;
@@ -769,9 +759,8 @@ async fn strip_override_marker_after_clean_approval(args: &ReviewArgs<'_>, event
     }
 }
 
-/// The PR diff (override or host) with ignored paths removed, and that
-/// diff capped for the model. Logs when filtering or capping shrank it.
-async fn review_diff(args: &ReviewArgs<'_>) -> Result<(String, String), ReviewError> {
+/// The full PR diff (override or host), with ignored paths removed.
+async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> {
     let raw_diff = match args.diff_override {
         Some(override_diff) => override_diff.to_owned(),
         None => {
@@ -780,17 +769,7 @@ async fn review_diff(args: &ReviewArgs<'_>) -> Result<(String, String), ReviewEr
                 .await?
         }
     };
-    let pruned = filter_diff_paths(&raw_diff, args.ignored_paths);
-    let diff = cap_diff(&pruned, DEFAULT_MAX_DIFF_BYTES);
-    if diff.len() < raw_diff.len() {
-        tracing::info!(
-            original = raw_diff.len(),
-            after_ignore = pruned.len(),
-            after_cap = diff.len(),
-            "diff filtered/capped before sending to LLM"
-        );
-    }
-    Ok((pruned, diff))
+    Ok(filter_diff_paths(&raw_diff, args.ignored_paths))
 }
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
@@ -840,10 +819,65 @@ fn count_severity(output: &ReviewOutput, severity: ReviewSeverity) -> usize {
 ///
 /// Returns [`ReviewError::Host`] or [`ReviewError::Forgejo`] when fetching
 /// the diff or changed files or posting the review fails, and the
-/// generation errors of [`run_review_core`]. Prior-discussion, metadata
+/// generation errors of [`crate::run_review_core`]. Prior-discussion, metadata
 /// and override-marker failures are logged and do not fail the review.
 #[inline]
 pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, ReviewError> {
+    review_pull_request_with_increment(args, None).await
+}
+
+/// Line-level blockers must point to an actual edit in the reviewed patch.
+fn retain_in_scope(output: &mut ReviewOutput, diff: &str) {
+    let scope = PrScope::from_diff(diff);
+    output.findings.retain(|finding| {
+        if finding.line_start == 0
+            || finding.severity == ReviewSeverity::Error
+            || finding.side == ar_prompts::FindingSide::Old
+        {
+            scope.contains_edit(finding)
+        } else {
+            scope.contains_path(&finding.path)
+        }
+    });
+}
+
+/// Reuse outstanding conversations and confirm resolution before allowing approval.
+async fn reconcile_findings(
+    args: &ReviewArgs<'_>,
+    llm: &LlmRouter,
+    diff: &str,
+    nonce: &str,
+    output: &mut ReviewOutput,
+    metadata_blocks: bool,
+) -> ThreadStatus {
+    let mut status = reconcile(args, llm, diff, nonce).await;
+    output.findings.retain(|finding| {
+        finding.line_start == 0
+            || finding.severity != ReviewSeverity::Error
+            || !status.already_posted(args, &finding_to_comment(finding))
+    });
+    let has_new_blocker = output
+        .findings
+        .iter()
+        .any(|finding| finding.severity == ReviewSeverity::Error);
+    if status.needs_approval_confirmation() && !metadata_blocks && !has_new_blocker {
+        status.confirm_approval(args).await;
+    }
+    status
+}
+
+/// Review the whole PR with an optional push delta for walkthrough context.
+/// `args.diff_override` always describes the full PR, never the increment.
+///
+/// # Errors
+///
+/// Returns the same errors as [`review_pull_request`], including when the
+/// full PR diff is unavailable even though an incremental diff is available.
+#[inline]
+pub async fn review_pull_request_with_increment(
+    args: ReviewArgs<'_>,
+    increment: Option<&str>,
+) -> Result<ReviewOutcome, ReviewError> {
     tracing::debug!(
         repo = format!("{}/{}", args.owner, args.repo),
         pr = args.pr_number,
@@ -853,55 +887,78 @@ pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, 
     );
     let (llm, usage) = router_with_usage_log(args.llm);
 
-    let (pruned, diff) = review_diff(&args).await?;
-    let changed_filenames = changed_filenames(&args, &pruned).await?;
+    let full_diff = full_review_diff(&args).await?;
+    let pruned_increment = increment.map(|delta| filter_diff_paths(delta, args.ignored_paths));
+    let diff = cap_diff(&full_diff, DEFAULT_MAX_DIFF_BYTES);
+    if diff.len() < full_diff.len() {
+        tracing::info!(
+            original = full_diff.len(),
+            after_cap = diff.len(),
+            "diff capped before sending to LLM"
+        );
+    }
+    let changed_filenames = changed_filenames(&args).await?;
 
     let repo_full = format!("{}/{}", args.owner, args.repo);
     let prior_discussion = prior_discussion(&args).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
-    let draft = run_review_core(ReviewCoreArgs {
-        llm: &llm,
-        repo_full_name: &repo_full,
-        pr_number: args.pr_number,
-        pr_title: args.pr_title,
-        pr_body: args.pr_body,
-        diff: &diff,
-        changed_files: &changed_filenames,
-        guidelines: args.guidelines,
-        repo_context: args.repo_context,
-        previous_review_sha: args.previous_review_sha,
-        prior_discussion: &prior_discussion,
-        fence_nonce: &fence_nonce,
-        verify_mode: args.verify_mode,
-        workspace_path: args.workspace_path,
-        min_severity: args.min_severity,
-    })
+    let draft = run_review_core_with_increment(
+        ReviewCoreArgs {
+            llm: &llm,
+            repo_full_name: &repo_full,
+            pr_number: args.pr_number,
+            pr_title: args.pr_title,
+            pr_body: args.pr_body,
+            diff: &diff,
+            changed_files: &changed_filenames,
+            guidelines: args.guidelines,
+            repo_context: args.repo_context,
+            previous_review_sha: args.previous_review_sha,
+            prior_discussion: &prior_discussion,
+            fence_nonce: &fence_nonce,
+            verify_mode: args.verify_mode,
+            workspace_path: args.workspace_path,
+            min_severity: args.min_severity,
+        },
+        pruned_increment.as_deref(),
+    )
     .await?;
     let verifier_dropped = draft.verifier_dropped;
-    let output = draft.output;
+    let mut output = draft.output;
+    retain_in_scope(&mut output, &diff);
+    let metadata_blocker = validate_pr_metadata(&args, &llm, &fence_nonce)
+        .await
+        .filter(|validation| metadata_failure_blocks(&args, validation));
 
-    let findings_count = output.findings.len();
-
-    let metadata_validation = validate_pr_metadata(&args, &llm, &fence_nonce).await;
-
-    let mut req = output_to_review_request(&output, args.head_sha);
+    let thread_status = reconcile_findings(
+        &args,
+        &llm,
+        &diff,
+        &fence_nonce,
+        &mut output,
+        metadata_blocker.is_some(),
+    )
+    .await;
+    let mut req = map_review_with_evidence(
+        &output,
+        args.head_sha,
+        metadata_blocker.is_some(),
+        &draft.uncertain,
+        &thread_status,
+    );
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
-    if let Some(validation) = metadata_validation {
-        if metadata_failure_blocks(&args, &validation) {
-            append_pre_merge_checks(&mut req.body, &validation);
-            req.event = ReviewEvent::RequestChanges;
-        }
+    if let Some(validation) = metadata_blocker {
+        append_pre_merge_checks(&mut req.body, &validation);
     }
-
-    strip_override_marker_after_clean_approval(&args, &req.event).await;
 
     let created = args
         .host
         .create_review(args.owner, args.repo, args.pr_number, &req)
         .await?;
+    strip_override_marker_after_clean_approval(&args, &req.event).await;
 
     Ok(ReviewOutcome {
-        findings_count,
+        findings_count: output.findings.len(),
         review_id: created.id,
         errors: count_severity(&output, ReviewSeverity::Error),
         warnings: count_severity(&output, ReviewSeverity::Warning),
@@ -921,6 +978,7 @@ mod tests {
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
+    use ar_prompts::FindingSide;
     use async_trait::async_trait;
     use std::env;
     use std::sync::Mutex;
@@ -1072,6 +1130,7 @@ mod tests {
     #[derive(Default)]
     struct FakeReviewHost {
         posted_reviews: Mutex<Vec<CreateReviewRequest>>,
+        threads: Mutex<Vec<ar_forge::OwnedReviewThread>>,
     }
 
     #[async_trait]
@@ -1191,6 +1250,34 @@ mod tests {
             Ok(())
         }
 
+        async fn resolve_owned_review_thread(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+            thread: &ar_forge::OwnedReviewThread,
+        ) -> Result<(), ar_forge::HostError> {
+            let mut threads = self.threads.lock().map_err(|error| {
+                ar_forge::HostError::new(format!("poisoned test inventory: {error}"))
+            })?;
+            threads.retain(|candidate| candidate.id != thread.id);
+            Ok(())
+        }
+
+        async fn unresolved_owned_review_threads(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+        ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            self.threads
+                .lock()
+                .map(|threads| threads.clone())
+                .map_err(|error| {
+                    ar_forge::HostError::new(format!("poisoned test inventory: {error}"))
+                })
+        }
+
         async fn update_pull_request(
             &self,
             _owner: &str,
@@ -1256,6 +1343,31 @@ mod tests {
 
         fn provider_base_url(&self) -> String {
             self.base_url.clone()
+        }
+    }
+
+    /// Establish an empty, authoritative bot thread inventory on Forgejo.
+    async fn mount_empty_owned_thread_inventory(server: &MockServer, pull: u64) {
+        let bot_user_id: u64 = 42;
+        for (endpoint, response) in [
+            (
+                "/api/v1/version".to_owned(),
+                serde_json::json!({"version": "18.0.0"}),
+            ),
+            (
+                "/api/v1/user".to_owned(),
+                serde_json::json!({"id": bot_user_id, "login": "auto-review"}),
+            ),
+            (
+                format!("/api/v1/repos/o/r/pulls/{pull}/reviews"),
+                serde_json::json!([]),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .mount(server)
+                .await;
         }
     }
 
@@ -1325,6 +1437,120 @@ mod tests {
         assert_eq!(posted[0].commit_id, "abc123");
     }
 
+    #[expect(
+        clippy::absolute_paths,
+        clippy::expect_used,
+        reason = "local test fixture and labelled assertions"
+    )]
+    async fn post_follow_up(
+        anchor: Option<ar_forge::ReviewThreadAnchor>,
+        addressed: bool,
+    ) -> CreateReviewRequest {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old first\n-old second\n+new first\n+new second\n";
+        let concern = "\u{1f534} **Error:** (blocking) **Handle failure** \u{2014} Handle the returned error.";
+        let reply = "The first call now propagates the error to its caller.";
+        let body = if addressed {
+            concern.to_owned()
+        } else {
+            format!("{concern}\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.")
+        };
+        let mut thread = ar_forge::OwnedReviewThread::new(
+            "thread".to_owned(),
+            "src/lib.rs".to_owned(),
+            body,
+            vec![reply.to_owned()],
+        );
+        thread.anchor = anchor;
+        let host = FakeReviewHost {
+            threads: Mutex::new(vec![thread]),
+            ..FakeReviewHost::default()
+        };
+        let assessment = if addressed {
+            r#"{"addressed":true,"source":"reply","evidence":"propagates the error to its caller"}"#
+        } else {
+            r#"{"addressed":false,"source":"reply","evidence":""}"#
+        };
+        let llm = router_with(Arc::new(CannedProvider::new(vec![
+            assessment,
+            r#"{"summary":"check both calls","findings":[{"path":"src/lib.rs","line_start":2,"side":"new","severity":"error","title":"Handle failure","message":"Handle the returned error.","category":"correctness"}]}"#,
+        ]))).with(ModelTier::Cheap, Arc::new(CannedProvider::new(vec![
+            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
+        ])));
+        review_pull_request(ReviewArgs {
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "head",
+            base_ref: &test_base_ref(),
+            pr_title: "fix: propagate errors",
+            pr_body: "Propagate errors from both calls.",
+            ignored_paths: &GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: None,
+            diff_override: Some(diff),
+            previous_review_sha: None,
+            verify_mode: VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: crate::config::PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("post follow-up review");
+        if addressed {
+            assert_eq!(
+                host.threads.into_inner().expect("test inventory"),
+                Vec::<ar_forge::OwnedReviewThread>::new()
+            );
+        }
+        host.posted_reviews
+            .into_inner()
+            .expect("posted reviews")
+            .pop()
+            .expect("follow-up review")
+    }
+
+    #[tokio::test]
+    async fn resolved_thread_does_not_hide_same_text_at_another_location() {
+        for anchor in [
+            Some(ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 1)),
+            Some(ar_forge::ReviewThreadAnchor::old_side(
+                "head".to_owned(),
+                "base".to_owned(),
+                2,
+            )),
+            Some(ar_forge::ReviewThreadAnchor::new_side(
+                "stale".to_owned(),
+                2,
+            )),
+            None,
+        ] {
+            let posted = post_follow_up(anchor, true).await;
+            assert_eq!(posted.event, ReviewEvent::RequestChanges);
+            assert_eq!(posted.comments.len(), 1);
+            assert_eq!(
+                posted
+                    .comments
+                    .first()
+                    .and_then(|comment| comment.new_position),
+                Some(2)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertainty_footer_does_not_duplicate_same_thread() {
+        let anchor = ar_forge::ReviewThreadAnchor::new_side("head".to_owned(), 2);
+        let posted = post_follow_up(Some(anchor), false).await;
+        assert_eq!(posted.event, ReviewEvent::RequestChanges);
+        assert_eq!(posted.comments.len(), 0);
+    }
+
     #[test]
     fn severity_rank_is_total_order() {
         assert!(severity_rank(ReviewSeverity::Note) < severity_rank(ReviewSeverity::Warning));
@@ -1335,6 +1561,7 @@ mod tests {
         ar_prompts::ReviewFinding {
             path: path.into(),
             line_start: 1,
+            side: FindingSide::New,
             line_end: None,
             severity: ReviewSeverity::Warning,
             message: "msg".into(),
@@ -1692,6 +1919,7 @@ mod tests {
     )]
     async fn source_only_diff_with_no_findings_omits_pre_merge_checks_without_request_changes() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string("@@ -1 +1 @@\n+x\n"))
@@ -1787,6 +2015,7 @@ mod tests {
     async fn full_source_only_git_diff_with_no_findings_omits_pre_merge_checks_without_request_changes(
     ) {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2136,6 +2365,7 @@ mod tests {
     async fn clearly_acceptable_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks()
     {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2247,6 +2477,7 @@ mod tests {
     )]
     async fn imperative_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2359,6 +2590,7 @@ mod tests {
     async fn scoped_pr_metadata_with_summary_and_verification_does_not_request_changes_when_cheap_model_over_blocks(
     ) {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2471,6 +2703,7 @@ mod tests {
     async fn unscoped_conventional_pr_metadata_with_summary_and_verification_does_not_request_changes_when_cheap_model_over_blocks(
     ) {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2582,6 +2815,7 @@ mod tests {
     )]
     async fn release_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2697,6 +2931,7 @@ mod tests {
         // not be driven to REQUEST_CHANGES by a Cheap-tier metadata false
         // negative. The deterministic release-title recognizer exempts it.
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 8).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/8.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2808,6 +3043,7 @@ mod tests {
     )]
     async fn generated_release_pr_metadata_does_not_request_changes_when_cheap_model_over_blocks() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -2922,6 +3158,7 @@ mod tests {
         // pipeline must strip the override marker from the title/body via PATCH
         // so the marker no longer rides into the merge commit.
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 11).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/11.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -3036,6 +3273,7 @@ mod tests {
     )]
     async fn clean_approval_without_a_marker_does_not_patch_the_pr() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 12).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/12.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -3387,6 +3625,7 @@ mod tests {
     )]
     async fn disabled_pr_metadata_check_skips_cheap_metadata_gate() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -3502,6 +3741,7 @@ mod tests {
     )]
     async fn disabled_body_required_check_allows_empty_body_metadata() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -3734,6 +3974,7 @@ mod tests {
     )]
     async fn custom_pre_merge_checks_are_not_evaluated_or_emitted_for_no_finding_reviews() {
         let server = MockServer::start().await;
+        mount_empty_owned_thread_inventory(&server, 7).await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -4351,8 +4592,7 @@ mod tests {
         clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
-    async fn incremental_compare_diff_changed_files_context_and_path_guard_ignore_stale_full_pr_files(
-    ) {
+    async fn findings_cannot_use_paths_absent_from_the_reviewed_full_diff() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7/files"))
@@ -4416,12 +4656,12 @@ mod tests {
             .last_user_prompt()
             .expect("LLM should have been called");
         assert!(
-            prompt.contains("- src/new.rs") && !prompt.contains("- src/old.rs"),
-            "incremental compare-diff prompt changed-files context should come from the compare diff, not stale full-PR files; prompt was:\n{prompt}",
+            prompt.contains("- src/new.rs") && prompt.contains("- src/old.rs"),
+            "the previous review SHA must not narrow the full PR changed-file list; prompt was:\n{prompt}",
         );
         assert_eq!(
             outcome.findings_count, 1,
-            "incremental compare-diff path guard should drop findings on stale full-PR files"
+            "the posted review must omit findings for files absent from its diff"
         );
     }
 
@@ -4492,7 +4732,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/pulls/7.diff"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("d"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\n"),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))

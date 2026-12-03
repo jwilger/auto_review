@@ -11,10 +11,36 @@ use crate::diff::{cap_for_prompt, CHEAP_TIER_DIFF_CAP};
 use crate::error::ReviewError;
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router};
 use ar_prompts::{
-    validate_verification_output, verification_schema, verification_system_prompt, ReviewOutput,
+    validate_verification_output, verification_schema, verification_system_prompt, ReviewFinding,
+    ReviewOutput, ReviewSeverity, VerificationVerdict,
 };
 use core::fmt::Write as _;
 use std::collections::HashSet;
+
+/// Retained findings and which blockers lack corroboration.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) struct Verification {
+    /// Output after dropping contradicted findings.
+    pub output: ReviewOutput,
+    /// Retained blockers with no positive verifier verdict.
+    pub uncertain: Vec<ReviewFinding>,
+}
+
+impl Verification {
+    /// Retain the candidates without treating them as independently confirmed.
+    pub(super) fn unavailable(output: ReviewOutput) -> Self {
+        let uncertain = output
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == ReviewSeverity::Error)
+            .cloned()
+            .collect();
+        Self { output, uncertain }
+    }
+}
 
 /// Run the verifier over `output.findings` against the diff that
 /// produced them. Returns a new `ReviewOutput` with only the findings
@@ -39,8 +65,21 @@ pub async fn verify_findings(
     output: ReviewOutput,
     diff: &str,
 ) -> Result<ReviewOutput, ReviewError> {
+    Ok(verify_with_evidence(router, output, diff).await.output)
+}
+
+/// Verify candidates and preserve uncertainty for omitted or failed verdicts.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) async fn verify_with_evidence(
+    router: &Router,
+    output: ReviewOutput,
+    diff: &str,
+) -> Verification {
     if router.provider(ModelTier::Cheap).is_err() || output.findings.is_empty() {
-        return Ok(output);
+        return Verification::unavailable(output);
     }
 
     let prompt = render_user_prompt(&output, diff);
@@ -60,34 +99,46 @@ pub async fn verify_findings(
         Ok(response) => response,
         Err(err) => {
             tracing::warn!(error = %err, "verifier LLM call failed; keeping all findings");
-            return Ok(output);
+            return Verification::unavailable(output);
         }
     };
     let verdicts = match validate_verification_output(&resp.content) {
         Ok(parsed) => parsed,
         Err(err) => {
             tracing::warn!(error = %err, "verifier output failed validation; keeping all findings");
-            return Ok(output);
+            return Verification::unavailable(output);
         }
     };
 
+    apply_verdicts(output, &verdicts.verdicts)
+}
+
+/// Drop contradicted findings and mark those without a verdict as uncertain.
+fn apply_verdicts(output: ReviewOutput, verdicts: &[VerificationVerdict]) -> Verification {
     let dropped_indices: HashSet<usize> = verdicts
-        .verdicts
         .iter()
         .filter(|verdict| !verdict.keep)
         .map(|verdict| verdict.finding_index)
         .collect();
 
+    let kept_indices: HashSet<_> = verdicts
+        .iter()
+        .filter(|verdict| verdict.keep)
+        .map(|verdict| verdict.finding_index)
+        .collect();
+    let mut uncertain = Vec::new();
     let kept: Vec<_> = output
         .findings
         .into_iter()
         .enumerate()
         .filter_map(|(index, finding)| {
             if dropped_indices.contains(&index) {
-                None
-            } else {
-                Some(finding)
+                return None;
             }
+            if finding.severity == ReviewSeverity::Error && !kept_indices.contains(&index) {
+                uncertain.push(finding.clone());
+            }
+            Some(finding)
         })
         .collect();
 
@@ -100,10 +151,13 @@ pub async fn verify_findings(
         );
     }
 
-    Ok(ReviewOutput {
-        findings: kept,
-        ..output
-    })
+    Verification {
+        output: ReviewOutput {
+            findings: kept,
+            ..output
+        },
+        uncertain,
+    }
 }
 
 /// Render the verifier's user prompt: numbered findings, then the capped diff.
@@ -123,8 +177,8 @@ fn render_user_prompt(output: &ReviewOutput, diff: &str) -> String {
         )]
         let _ = writeln!(
             out,
-            "{index}. [{:?}] {}:{} — {}",
-            finding.severity, finding.path, finding.line_start, finding.message
+            "{index}. [{:?}] {}:{} ({:?} side) — {}",
+            finding.severity, finding.path, finding.line_start, finding.side, finding.message
         );
     }
     out.push_str("\nUnified diff:\n```diff\n");
@@ -141,7 +195,7 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use ar_llm::{CompleteResponse, Error as LlmError, LlmProvider};
-    use ar_prompts::{ReviewFinding, ReviewSeverity};
+    use ar_prompts::{FindingSide, ReviewFinding, ReviewSeverity};
     use async_trait::async_trait;
     use std::sync::Mutex;
 
@@ -166,6 +220,7 @@ mod tests {
         ReviewFinding {
             path: format!("f{i}.rs"),
             line_start: i,
+            side: FindingSide::New,
             line_end: None,
             severity: ReviewSeverity::Warning,
             message: format!("issue {i}"),

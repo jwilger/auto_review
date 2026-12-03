@@ -6,18 +6,22 @@
 )]
 
 use crate::metrics::Metrics;
-use crate::webhook::is_safe_repo_path_segment;
+use crate::webhook::{is_safe_repo_path_segment, CandidateRejection, ReviewEdits};
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
-use ar_github::{CheckProgress, InstallationRef, ReviewWaitEnd, WebhookRepository};
+use ar_github::{CheckProgress, InstallationRef, ReviewWaitEnd, WebhookRepository, WebhookUser};
+use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{CheckRequirement, GitHubAutomaticReview};
 use ar_review::load_repo_config_from_base;
+use core::future::{ready, Future};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Bound a single readiness query, including pagination.
@@ -36,13 +40,72 @@ const SETTLE: Duration = if cfg!(test) {
 const WATCH_WINDOW: Duration = Duration::from_hours(2);
 
 /// In-flight webhook revisions, shared by requests to this gateway.
-#[derive(Default)]
-pub(crate) struct Candidates(Mutex<HashMap<Revision, Option<u64>>>);
+pub(crate) struct Candidates {
+    /// Revisions already being checked or waiting for CI.
+    active: Mutex<HashMap<Revision, Pending>>,
+    /// Bound concurrent comment-to-head lookups.
+    lookups: Arc<Semaphore>,
+}
+
+/// Follow-ups can upgrade an in-flight lifecycle watch, without bypassing admission.
+struct Pending {
+    /// Follow-up intent shared with the final worker admission check.
+    force: Arc<AtomicBool>,
+    /// Installation for a new event that may restore eligibility.
+    retry: Option<u64>,
+}
+
+impl Default for Candidates {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            lookups: Arc::new(Semaphore::new(MAX_CANDIDATES)),
+        }
+    }
+}
+
+impl Candidates {
+    /// Reserve bounded background capacity before claiming a signed comment.
+    pub(crate) fn reserve_comment(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.lookups).try_acquire_owned().ok()
+    }
+}
 
 #[cfg(test)]
 impl Candidates {
+    /// Simulate a full lookup pool while exercising the public router.
+    pub(crate) fn fill_lookup_pool(&self) -> Option<OwnedSemaphorePermit> {
+        let count = u32::try_from(MAX_CANDIDATES).ok()?;
+        Arc::clone(&self.lookups).try_acquire_many_owned(count).ok()
+    }
+
+    /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
-        self.0.lock().await.is_empty()
+        self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
+    }
+
+    /// Fill or drain the candidate queue independently of the watcher tasks.
+    pub(crate) async fn set_candidate_queue_full(&self, full: bool) {
+        let mut active = self.active.lock().await;
+        if full {
+            assert!(active.is_empty());
+            active.extend((0..MAX_CANDIDATES).map(|index| {
+                (
+                    Revision {
+                        number: 0,
+                        owner: "saturation-fixture".to_owned(),
+                        repo: index.to_string(),
+                        sha: "deadbeef".to_owned(),
+                    },
+                    Pending {
+                        force: Arc::default(),
+                        retry: None,
+                    },
+                )
+            }));
+        } else {
+            active.clear();
+        }
     }
 }
 
@@ -65,6 +128,8 @@ struct PullRequest {
 pub(crate) struct PullRequestEvent {
     /// Pull-request lifecycle action.
     action: String,
+    /// Changed fields on a PR edit.
+    changes: Option<ReviewEdits>,
     /// Installation on the base repository.
     installation: InstallationRef,
     /// Pull-request number in the base repository.
@@ -73,6 +138,15 @@ pub(crate) struct PullRequestEvent {
     pull_request: PullRequest,
     /// Base repository, even for a fork PR.
     repository: WebhookRepository,
+    /// Actor responsible for the edit (not needed for existing lifecycle events).
+    sender: Option<WebhookUser>,
+}
+
+impl PullRequestEvent {
+    /// Edits defer delivery dedup until the candidate can be admitted.
+    pub(crate) fn is_edit(&self) -> bool {
+        self.action == "edited"
+    }
 }
 
 /// Identity of one candidate review.
@@ -124,7 +198,7 @@ enum Readiness {
     /// The revision no longer satisfies the live PR eligibility rules.
     Obsolete,
     /// Checks permit dispatch.
-    Ready(ReviewJob),
+    Ready(PreparedReview),
     /// Try again after backing off.
     Waiting,
 }
@@ -135,40 +209,60 @@ async fn admit(
     revision: &Revision,
     policy: &Policy,
     started: Instant,
+    follow_up: &Arc<AtomicBool>,
 ) -> Admission {
     let (notify, result) = oneshot::channel();
     let gateway = github.clone();
     let candidate = revision.clone();
     let admission_policy = policy.clone();
+    let pending_force = Arc::clone(follow_up);
+    let key = PrKey {
+        owner: revision.owner.clone(),
+        pr_number: revision.number,
+        repo: revision.repo.clone(),
+    };
     github
         .dispatcher
-        .dispatch_when_ready(Box::pin(async move {
-            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
-            if remaining.is_zero() || notify.is_closed() {
-                return None;
-            }
-            let checked = timeout(API_TIMEOUT.min(remaining), async {
-                if load_policy(&gateway, &candidate).await?.as_ref() != Some(&admission_policy) {
-                    return Ok(Readiness::Obsolete);
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+                if remaining.is_zero() || notify.is_closed() {
+                    return None;
                 }
-                reconcile(&gateway, &candidate, &admission_policy)
-                    .await
-                    .map_err(|error| {
-                        tracing::debug!(%error, "Could not confirm GitHub review admission");
-                    })
-            })
-            .await;
-            let (admission, job) = match checked {
-                Ok(Ok(Readiness::Ready(job))) => (Admission::Dispatched, Some(job)),
-                Ok(Ok(Readiness::Obsolete)) => (Admission::Obsolete, None),
-                _ => (Admission::Retry, None),
-            };
-            if notify.send(admission).is_ok() {
-                job
-            } else {
-                None
-            }
-        }))
+                // Consume follow-ups before the final metadata read. Later edits may
+                // not be in that snapshot; the watch will schedule another pass.
+                let force = pending_force.swap(false, Ordering::Relaxed);
+                let checked = timeout(API_TIMEOUT.min(remaining), async {
+                    if load_policy(&gateway, &candidate).await?.as_ref() != Some(&admission_policy)
+                    {
+                        return Ok(Readiness::Obsolete);
+                    }
+                    reconcile(&gateway, &candidate, &admission_policy)
+                        .await
+                        .map_err(|error| {
+                            tracing::debug!(%error, "Could not confirm GitHub review admission");
+                        })
+                })
+                .await;
+                let (admission, job) = match checked {
+                    Ok(Ok(Readiness::Ready(mut review))) => {
+                        review.job.force = force;
+                        (Admission::Dispatched, Some(review))
+                    }
+                    Ok(Ok(Readiness::Obsolete)) => (Admission::Obsolete, None),
+                    _ => (Admission::Retry, None),
+                };
+                if force && job.is_none() {
+                    pending_force.store(true, Ordering::Relaxed);
+                }
+                if notify.send(admission).is_ok() {
+                    job
+                } else {
+                    None
+                }
+            }),
+        )
         .await;
     let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
     match timeout(remaining, result).await {
@@ -252,76 +346,212 @@ fn readiness_from_pr(revision: &Revision, policy: &Policy, pr: PullRequestSummar
     if !policy.permits(&pr, revision) {
         return Readiness::Obsolete;
     }
-    Readiness::Ready(ReviewJob {
+    let job = ReviewJob {
         owner: revision.owner.clone(),
         repo: revision.repo.clone(),
         pr_number: revision.number,
         head_sha: revision.sha.clone(),
-        pr_title: pr.title,
-        pr_body: pr.body,
-        base_sha: Some(pr.base.sha),
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
         force: false,
-    })
+    };
+    Readiness::Ready(PreparedReview::new(job, pr))
 }
 
 /// Start one background watch for an eligible PR revision.
-pub(crate) async fn schedule(state: &AppState, github: GitHubDeps, evt: PullRequestEvent) {
-    if !matches!(
-        evt.action.as_str(),
-        "opened" | "reopened" | "synchronize" | "ready_for_review"
-    ) || !is_safe_repo_path_segment(&evt.repository.owner.login)
-        || !is_safe_repo_path_segment(&evt.repository.name)
-        || !valid_sha(&evt.pull_request.head.sha)
-    {
-        return;
-    }
-
+pub(crate) async fn schedule(
+    state: &AppState,
+    github: GitHubDeps,
+    evt: PullRequestEvent,
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
+    let (force, retry) = match evt.action.as_str() {
+        "opened" | "synchronize" => (false, false),
+        "ready_for_review" | "reopened" => (false, true),
+        "edited"
+            if evt.changes.is_some_and(|changes| changes.affects_review())
+                && evt.sender.is_some_and(|sender| {
+                    !sender.is_bot() && !sender.login.eq_ignore_ascii_case(&github.bot_login)
+                }) =>
+        {
+            (true, true)
+        }
+        _ => return CandidateRejection::check_duplicate(duplicate).await,
+    };
     let revision = Revision {
         owner: evt.repository.owner.login,
         repo: evt.repository.name,
         number: evt.number,
         sha: evt.pull_request.head.sha,
     };
-    let inserted = {
-        let mut active = github.review_candidates.0.lock().await;
-        if let Some(retry) = active.get_mut(&revision) {
-            // The same SHA can become eligible during a live metadata read.
-            if matches!(evt.action.as_str(), "ready_for_review" | "reopened") {
-                *retry = Some(evt.installation.id);
-            }
-            return;
-        }
-        if active.len() >= MAX_CANDIDATES {
-            tracing::warn!(owner = %revision.owner, repo = %revision.repo, pr = revision.number,
-                "GitHub review readiness queue is full");
-            return;
-        }
-        active.insert(revision.clone(), None).is_none()
-    };
-    debug_assert!(
-        inserted,
-        "the locked candidate set did not contain this revision"
-    );
+    enqueue(
+        Arc::clone(&state.metrics),
+        github,
+        revision,
+        evt.installation.id,
+        (force, retry),
+        Instant::now(),
+        duplicate,
+    )
+    .await
+}
 
+/// Resolve the current PR head off the HTTP path; comments do not name a review revision.
+pub(crate) fn schedule_comment(
+    state: &AppState,
+    github: GitHubDeps,
+    repository: &WebhookRepository,
+    number: u64,
+    installation: InstallationRef,
+    permit: OwnedSemaphorePermit,
+) {
+    if !is_safe_repo_path_segment(&repository.owner.login)
+        || !is_safe_repo_path_segment(&repository.name)
+    {
+        return;
+    }
     let metrics = Arc::clone(&state.metrics);
+    let mut revision = Revision {
+        owner: repository.owner.login.clone(),
+        repo: repository.name.clone(),
+        number,
+        sha: String::new(),
+    };
     tokio::spawn(async move {
-        let mut installation = evt.installation.id;
+        let _permit = permit;
+        let started = Instant::now();
+        let mut delay = SETTLE;
+        github
+            .host
+            .remember_installation(&revision.owner, &revision.repo, installation.id)
+            .await;
         loop {
-            let dispatched = watch(&github, &metrics, &revision, installation).await;
-            let mut active = github.review_candidates.0.lock().await;
-            let retry = if dispatched {
-                None
-            } else {
-                active.get_mut(&revision).and_then(Option::take)
-            };
-            if let Some(next_installation) = retry {
-                installation = next_installation;
+            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(pr = number, "GitHub comment admission expired");
+                break;
+            }
+            match timeout(API_TIMEOUT.min(remaining), fetch_pr(&github, &revision)).await {
+                Ok(Ok(pr)) if pr.state == "open" => {
+                    revision.sha = pr.head.sha;
+                    if enqueue(
+                        Arc::clone(&metrics),
+                        github.clone(),
+                        revision.clone(),
+                        installation.id,
+                        (true, true),
+                        started,
+                        ready(false),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) if !retryable_comment_lookup(&error) => {
+                    tracing::debug!(%error, pr = number, "GitHub comment lookup rejected");
+                    break;
+                }
+                _ => {}
+            }
+            sleep(delay.min(WATCH_WINDOW.saturating_sub(started.elapsed()))).await;
+            delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
+        }
+    });
+}
+
+/// GitHub can also report exhausted rate limits as a forbidden response.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only HTTP status determines whether to retry"
+)]
+fn retryable_comment_lookup(error: &ar_github::Error) -> bool {
+    matches!(
+        error,
+        ar_github::Error::Http(_)
+            | ar_github::Error::Timeout(_)
+            | ar_github::Error::Api {
+                status: 403 | 408 | 429 | 500..=599,
+                ..
+            }
+    )
+}
+
+/// Coalesce events naming the same revision until they can use a worker slot.
+async fn enqueue(
+    metrics: Arc<Metrics>,
+    github: GitHubDeps,
+    revision: Revision,
+    installation: u64,
+    intent: (bool, bool),
+    first_attempt: Instant,
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
+    let (force, retry) = intent;
+    if !is_safe_repo_path_segment(&revision.owner)
+        || !is_safe_repo_path_segment(&revision.repo)
+        || !valid_sha(&revision.sha)
+    {
+        return CandidateRejection::check_duplicate(duplicate).await;
+    }
+    let pending_force = {
+        let mut active = github.review_candidates.active.lock().await;
+        if active.len() >= MAX_CANDIDATES && !active.contains_key(&revision) {
+            return Err(CandidateRejection::Full);
+        }
+        // Keep the slot (or coalescing target) available until the delivery is claimed.
+        CandidateRejection::check_duplicate(duplicate).await?;
+        if let Some(pending) = active.get_mut(&revision) {
+            if force {
+                pending.force.store(true, Ordering::Relaxed);
+            }
+            if retry {
+                pending.retry = Some(installation);
+            }
+            return Ok(());
+        }
+        let pending_force = Arc::new(AtomicBool::new(force));
+        let _prior = active.insert(
+            revision.clone(),
+            Pending {
+                force: Arc::clone(&pending_force),
+                retry: None,
+            },
+        );
+        pending_force
+    };
+    tokio::spawn(async move {
+        let mut current_installation = installation;
+        let mut started = first_attempt;
+        loop {
+            let dispatched = watch(
+                &github,
+                &metrics,
+                &revision,
+                current_installation,
+                &pending_force,
+                started,
+            )
+            .await;
+            let mut active = github.review_candidates.active.lock().await;
+            let queued_installation = active
+                .get_mut(&revision)
+                .and_then(|pending| pending.retry.take());
+            if let Some(next_installation) =
+                queued_installation.filter(|_| !dispatched || pending_force.load(Ordering::Relaxed))
+            {
+                current_installation = next_installation;
+                started = Instant::now();
             } else {
                 active.remove(&revision);
                 break;
             }
         }
     });
+    Ok(())
 }
 
 /// Reject non-hex values before interpolating a SHA into an API path.
@@ -401,12 +631,13 @@ async fn watch(
     metrics: &Metrics,
     revision: &Revision,
     installation: u64,
+    pending_force: &Arc<AtomicBool>,
+    started: Instant,
 ) -> bool {
     github
         .host
         .remember_installation(&revision.owner, &revision.repo, installation)
         .await;
-    let started = Instant::now();
     let Some(policy) = wait_for_policy(github, revision, started).await else {
         return false;
     };
@@ -428,7 +659,9 @@ async fn watch(
             None
         }
     };
-    if let Some(reason) = wait_and_dispatch(github, metrics, revision, &policy, started).await {
+    if let Some(reason) =
+        wait_and_dispatch(github, metrics, revision, &policy, started, pending_force).await
+    {
         report_wait_end(github, revision, pending_id, reason).await;
         return false;
     }
@@ -442,6 +675,7 @@ async fn wait_and_dispatch(
     revision: &Revision,
     policy: &Policy,
     started: Instant,
+    pending_force: &Arc<AtomicBool>,
 ) -> Option<ReviewWaitEnd> {
     let mut delay = if policy.config.required_checks.is_empty() {
         Duration::ZERO
@@ -461,15 +695,17 @@ async fn wait_and_dispatch(
         .await
         {
             Ok(Ok(Readiness::Obsolete)) => return Some(ReviewWaitEnd::Canceled),
-            Ok(Ok(Readiness::Ready(_))) => match admit(github, revision, policy, started).await {
-                Admission::Dispatched => {
-                    metrics.record_job_dispatched();
-                    return None;
+            Ok(Ok(Readiness::Ready(_))) => {
+                match admit(github, revision, policy, started, pending_force).await {
+                    Admission::Dispatched => {
+                        metrics.record_job_dispatched();
+                        return None;
+                    }
+                    Admission::Obsolete => return Some(ReviewWaitEnd::Canceled),
+                    Admission::Expired => return Some(ReviewWaitEnd::TimedOut),
+                    Admission::Retry => (),
                 }
-                Admission::Obsolete => return Some(ReviewWaitEnd::Canceled),
-                Admission::Expired => return Some(ReviewWaitEnd::TimedOut),
-                Admission::Retry => (),
-            },
+            }
             Ok(Ok(Readiness::Waiting)) => (),
             Ok(Err(_)) | Err(_) => tracing::debug!(
                 owner = %revision.owner, repo = %revision.repo, pr = revision.number,

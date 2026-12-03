@@ -5,18 +5,22 @@
     reason = "rustfmt uses shorthand for crate scope"
 )]
 
-use crate::webhook::is_safe_repo_path_segment;
+use crate::webhook::{is_safe_repo_path_segment, CandidateRejection};
 use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
 use ar_forgejo::{ActionJobProgress, Client, PullRequestEvent, ReviewWaitEnd};
+use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{AutomaticReview, CheckRequirement, ForgejoTrigger};
 use ar_review::load_repo_config_from_base;
 use ar_review::trusted_files::{ConfigProvenance, REPO_CONFIG_FILE_NAMES};
+use core::future::{ready, Future};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, time::Duration};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Bounds a sequence of admission API reads.
@@ -37,14 +41,83 @@ const SETTLE: Duration = if cfg!(test) {
 const WATCH_WINDOW: Duration = Duration::from_hours(2);
 
 /// Coalesce concurrent candidate deliveries, retaining a possible readiness transition.
-#[derive(Default)]
-pub(crate) struct Candidates(Mutex<HashMap<Revision, bool>>);
+pub(crate) struct Candidates {
+    /// Revisions already being checked or waiting for CI.
+    active: Mutex<HashMap<Revision, Pending>>,
+    /// Bound concurrent comment-to-head lookups.
+    lookups: Arc<Semaphore>,
+}
+
+/// Follow-ups can upgrade an in-flight lifecycle watch, without bypassing admission.
+struct Pending {
+    /// Follow-up intent shared with the final worker admission check.
+    force: Arc<AtomicBool>,
+    /// Another event may have restored eligibility.
+    retry: bool,
+}
+
+impl Default for Candidates {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            lookups: Arc::new(Semaphore::new(MAX_CANDIDATES)),
+        }
+    }
+}
+
+/// Why a signed event should enter the automatic watcher.
+#[derive(Clone, Copy)]
+pub(crate) enum Trigger {
+    /// New discussion or edited PR context on an existing head.
+    FollowUp,
+    /// Opening or pushing to a PR.
+    Push,
+    /// Reopening or marking a PR ready.
+    Transition,
+}
+
+impl Candidates {
+    /// Reserve bounded background capacity before claiming a signed comment.
+    pub(crate) fn reserve_comment(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.lookups).try_acquire_owned().ok()
+    }
+}
 
 #[cfg(test)]
 impl Candidates {
+    /// Simulate a full lookup pool while exercising the public router.
+    pub(crate) fn fill_lookup_pool(&self) -> Option<OwnedSemaphorePermit> {
+        let count = u32::try_from(MAX_CANDIDATES).ok()?;
+        Arc::clone(&self.lookups).try_acquire_many_owned(count).ok()
+    }
+
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
-        self.0.lock().await.is_empty()
+        self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
+    }
+
+    /// Fill or drain the candidate queue independently of the watcher tasks.
+    pub(crate) async fn set_candidate_queue_full(&self, full: bool) {
+        let mut active = self.active.lock().await;
+        if full {
+            assert!(active.is_empty());
+            active.extend((0..MAX_CANDIDATES).map(|index| {
+                (
+                    Revision {
+                        number: 0,
+                        owner: "saturation-fixture".to_owned(),
+                        repo: index.to_string(),
+                        sha: "deadbeef".to_owned(),
+                    },
+                    Pending {
+                        force: Arc::default(),
+                        retry: false,
+                    },
+                )
+            }));
+        } else {
+            active.clear();
+        }
     }
 }
 
@@ -229,7 +302,7 @@ enum Readiness {
     /// The candidate or policy no longer applies.
     Obsolete,
     /// A job constructed from live metadata.
-    Ready(ReviewJob),
+    Ready(PreparedReview),
     /// Allow another attempt within the watch window.
     Waiting,
 }
@@ -239,44 +312,156 @@ pub(crate) async fn schedule(
     state: &AppState,
     deps: ForgejoDeps,
     evt: PullRequestEvent,
-    retry: bool,
-) {
+    trigger: Trigger,
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
     let revision = Revision {
         number: evt.number,
         owner: evt.repository.owner.login,
         repo: evt.repository.name,
         sha: evt.pull_request.head.sha,
     };
+    enqueue(state, deps, revision, trigger, Instant::now(), duplicate).await
+}
+
+/// Resolve the current PR head off the HTTP path; old comment payloads lack it.
+pub(crate) fn schedule_comment(
+    state: &AppState,
+    deps: ForgejoDeps,
+    owner: String,
+    repo: String,
+    number: u64,
+    permit: OwnedSemaphorePermit,
+) {
+    if !is_safe_repo_path_segment(&owner) || !is_safe_repo_path_segment(&repo) {
+        return;
+    }
+    let lookup_state = state.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let started = Instant::now();
+        let mut delay = SETTLE;
+        let mut revision = Revision {
+            owner,
+            repo,
+            number,
+            sha: String::new(),
+        };
+        loop {
+            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(pr = number, "Forgejo comment admission expired");
+                break;
+            }
+            let lookup = deps
+                .host
+                .get_pull_request(&revision.owner, &revision.repo, number);
+            match timeout(API_TIMEOUT.min(remaining), lookup).await {
+                Ok(Ok(pr)) if pr.state.eq_ignore_ascii_case("open") => {
+                    revision.sha = pr.head.sha;
+                    if enqueue(
+                        &lookup_state,
+                        deps.clone(),
+                        revision.clone(),
+                        Trigger::FollowUp,
+                        started,
+                        ready(false),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) if !retryable_comment_lookup(&error) => {
+                    tracing::debug!(%error, pr = number, "Forgejo comment lookup rejected");
+                    break;
+                }
+                _ => {}
+            }
+            sleep(delay.min(WATCH_WINDOW.saturating_sub(started.elapsed()))).await;
+            delay = backoff(delay);
+        }
+    });
+}
+
+/// Retry transport failures, throttling and server errors, not missing PRs.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only HTTP status determines whether to retry"
+)]
+fn retryable_comment_lookup(error: &ar_forgejo::Error) -> bool {
+    matches!(
+        error,
+        ar_forgejo::Error::Http(_)
+            | ar_forgejo::Error::Timeout(_)
+            | ar_forgejo::Error::Api {
+                status: 408 | 429 | 500..=599,
+                ..
+            }
+    )
+}
+
+/// Coalesce events naming the same revision until they can use a worker slot.
+async fn enqueue(
+    state: &AppState,
+    deps: ForgejoDeps,
+    revision: Revision,
+    trigger: Trigger,
+    first_attempt: Instant,
+    duplicate: impl Future<Output = bool>,
+) -> Result<(), CandidateRejection> {
     if !is_safe_repo_path_segment(&revision.owner)
         || !is_safe_repo_path_segment(&revision.repo)
         || revision.sha.is_empty()
         || !revision.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return;
+        return CandidateRejection::check_duplicate(duplicate).await;
     }
-    {
-        let mut active = deps.review_candidates.0.lock().await;
-        if let Some(queued) = active.get_mut(&revision) {
-            *queued |= retry;
-            return;
+    let force = matches!(trigger, Trigger::FollowUp);
+    let pending_force = {
+        let mut active = deps.review_candidates.active.lock().await;
+        if active.len() >= MAX_CANDIDATES && !active.contains_key(&revision) {
+            return Err(CandidateRejection::Full);
         }
-        if active.len() >= MAX_CANDIDATES {
-            tracing::warn!("Forgejo automatic review queue is full");
-            return;
+        // Keep the slot (or coalescing target) available until the delivery is claimed.
+        CandidateRejection::check_duplicate(duplicate).await?;
+        if let Some(pending) = active.get_mut(&revision) {
+            if force {
+                pending.force.store(true, Ordering::Relaxed);
+            }
+            pending.retry |= !matches!(trigger, Trigger::Push);
+            return Ok(());
         }
-        let _prior = active.insert(revision.clone(), false);
-    }
+        let pending_force = Arc::new(AtomicBool::new(force));
+        let _prior = active.insert(
+            revision.clone(),
+            Pending {
+                force: Arc::clone(&pending_force),
+                retry: false,
+            },
+        );
+        pending_force
+    };
     let watch_state = state.clone();
     tokio::spawn(async move {
+        let mut started = first_attempt;
         loop {
-            let dispatched = watch(&watch_state, &deps.host, &revision).await;
-            let mut active = deps.review_candidates.0.lock().await;
-            if dispatched || !active.get_mut(&revision).is_some_and(mem::take) {
+            let dispatched =
+                watch(&watch_state, &deps.host, &revision, &pending_force, started).await;
+            let mut active = deps.review_candidates.active.lock().await;
+            let retry = active
+                .get_mut(&revision)
+                .is_some_and(|pending| mem::take(&mut pending.retry));
+            if !retry || (dispatched && !pending_force.load(Ordering::Relaxed)) {
                 active.remove(&revision);
                 break;
             }
+            started = Instant::now();
         }
     });
+    Ok(())
 }
 
 /// Check the live revision without relying on delivery metadata.
@@ -369,16 +554,17 @@ async fn reconcile(host: &Client, revision: &Revision, policy: &Policy) -> Resul
             return Ok(Readiness::Obsolete);
         }
     }
-    Ok(Readiness::Ready(ReviewJob {
+    let job = ReviewJob {
         owner: revision.owner.clone(),
         repo: revision.repo.clone(),
         pr_number: revision.number,
         head_sha: revision.sha.clone(),
-        pr_title: pr.title,
-        pr_body: pr.body,
-        base_sha: Some(pr.base.sha),
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
         force: false,
-    }))
+    };
+    Ok(Readiness::Ready(PreparedReview::new(job, pr)))
 }
 
 /// Reconcile once more under worker admission and report the outcome to the watch.
@@ -388,45 +574,63 @@ async fn admit(
     revision: &Revision,
     policy: &Policy,
     deadline: Instant,
+    follow_up: &Arc<AtomicBool>,
 ) -> Readiness {
     let worker_host = Arc::clone(host);
     let worker_triggers = Arc::clone(&state.forgejo_triggers);
     let worker_revision = revision.clone();
     let worker_policy = policy.clone();
+    let pending_force = Arc::clone(follow_up);
     let (notify, result) = oneshot::channel();
+    let key = PrKey {
+        owner: revision.owner.clone(),
+        pr_number: revision.number,
+        repo: revision.repo.clone(),
+    };
     state
         .dispatcher
-        .dispatch_when_ready(Box::pin(async move {
-            if notify.is_closed() || Instant::now() >= deadline {
-                return None;
-            }
-            let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
-                // A switch back to CI (or any changed policy) invalidates an old watch.
-                if load_policy(&worker_host, &worker_triggers, &worker_revision)
-                    .await?
-                    .as_ref()
-                    != Some(&worker_policy)
-                {
-                    return Ok(Readiness::Obsolete);
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                if notify.is_closed() || Instant::now() >= deadline {
+                    return None;
                 }
-                reconcile(&worker_host, &worker_revision, &worker_policy).await
-            })
-            .await;
-            let outcome = match checked {
-                Ok(Ok(readiness)) => readiness,
-                _ => Readiness::Waiting,
-            };
-            match outcome {
-                Readiness::Ready(job) => notify
-                    .send(Readiness::Ready(job.clone()))
-                    .ok()
-                    .map(|()| job),
-                Readiness::Obsolete | Readiness::Waiting => {
-                    let _closed = notify.send(outcome);
-                    None
+                // Later edits may not be in the final snapshot; keep them pending.
+                let force = pending_force.swap(false, Ordering::Relaxed);
+                let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
+                    // A switch back to CI (or any changed policy) invalidates an old watch.
+                    if load_policy(&worker_host, &worker_triggers, &worker_revision)
+                        .await?
+                        .as_ref()
+                        != Some(&worker_policy)
+                    {
+                        return Ok(Readiness::Obsolete);
+                    }
+                    reconcile(&worker_host, &worker_revision, &worker_policy).await
+                })
+                .await;
+                let outcome = match checked {
+                    Ok(Ok(readiness)) => readiness,
+                    _ => Readiness::Waiting,
+                };
+                match outcome {
+                    Readiness::Ready(mut review) => {
+                        review.job.force = force;
+                        notify
+                            .send(Readiness::Ready(review.clone()))
+                            .ok()
+                            .map(|()| review)
+                    }
+                    Readiness::Obsolete | Readiness::Waiting => {
+                        if force {
+                            pending_force.store(true, Ordering::Relaxed);
+                        }
+                        let _closed = notify.send(outcome);
+                        None
+                    }
                 }
-            }
-        }))
+            }),
+        )
         .await;
     match timeout(remaining(deadline), result).await {
         Ok(Ok(outcome)) => outcome,
@@ -468,8 +672,14 @@ async fn wait_for_policy(
 }
 
 /// Track one revision to admission, cancellation, or expiry.
-async fn watch(state: &AppState, host: &Arc<Client>, revision: &Revision) -> bool {
-    let Some(deadline) = Instant::now().checked_add(WATCH_WINDOW) else {
+async fn watch(
+    state: &AppState,
+    host: &Arc<Client>,
+    revision: &Revision,
+    pending_force: &Arc<AtomicBool>,
+    started: Instant,
+) -> bool {
+    let Some(deadline) = started.checked_add(WATCH_WINDOW) else {
         return false;
     };
     let Some(policy) = wait_for_policy(host, &state.forgejo_triggers, revision, deadline).await
@@ -494,7 +704,9 @@ async fn watch(state: &AppState, host: &Arc<Client>, revision: &Revision) -> boo
         )
         .await;
         let outcome = match checked {
-            Ok(Ok(Readiness::Ready(_))) => admit(state, host, revision, &policy, deadline).await,
+            Ok(Ok(Readiness::Ready(_))) => {
+                admit(state, host, revision, &policy, deadline, pending_force).await
+            }
             Ok(Ok(readiness)) => readiness,
             _ => Readiness::Waiting,
         };

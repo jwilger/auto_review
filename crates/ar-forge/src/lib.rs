@@ -1,6 +1,7 @@
 //! Provider-neutral repository host DTOs.
 
 use async_trait::async_trait;
+use core::iter::once;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -66,6 +67,94 @@ impl HostCapabilities {
             resolve_threads: true,
             suggestion_blocks: true,
             thread_replies: true,
+        }
+    }
+}
+
+/// A line in the diff version that the forge associated with a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReviewThreadPosition {
+    /// One-based line on the head side.
+    New(u32),
+    /// One-based line on the base side, qualified by the comparison base.
+    #[non_exhaustive]
+    Old {
+        /// Base revision of the comparison.
+        base_sha: String,
+        /// One-based line number.
+        line: u32,
+    },
+}
+
+/// A thread anchor with enough revision evidence to compare to a new finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReviewThreadAnchor {
+    /// Head revision of the comparison.
+    pub head_sha: String,
+    /// Side and line within that comparison.
+    pub position: ReviewThreadPosition,
+}
+
+impl ReviewThreadAnchor {
+    /// Construct an anchor on the head side of a diff.
+    #[inline]
+    #[must_use = "constructing an anchor has no side effect"]
+    pub fn new_side(head_sha: String, line: u32) -> Self {
+        Self {
+            head_sha,
+            position: ReviewThreadPosition::New(line),
+        }
+    }
+
+    /// Construct an anchor on the base side of a diff.
+    #[inline]
+    #[must_use = "constructing an anchor has no side effect"]
+    pub fn old_side(head_sha: String, base_sha: String, line: u32) -> Self {
+        Self {
+            head_sha,
+            position: ReviewThreadPosition::Old { base_sha, line },
+        }
+    }
+}
+
+/// An unresolved blocking thread whose root belongs to the authenticated bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedReviewThread {
+    /// Additional independent blockers in the same native conversation.
+    pub additional_findings: Vec<String>,
+    /// Verified diff anchor, when the forge provides enough evidence.
+    pub anchor: Option<ReviewThreadAnchor>,
+    /// Original blocker text.
+    pub finding: String,
+    /// Host-specific resolution identifier.
+    pub id: String,
+    /// Repository-relative path of the original finding.
+    pub path: String,
+    /// Thread replies, oldest first.
+    pub replies: Vec<String>,
+}
+
+impl OwnedReviewThread {
+    /// Iterate over every blocker in the native conversation.
+    #[inline]
+    pub fn findings(&self) -> impl Iterator<Item = &str> {
+        once(self.finding.as_str()).chain(self.additional_findings.iter().map(String::as_str))
+    }
+
+    /// Construct a thread after validating root ownership and resolution state.
+    #[inline]
+    #[must_use = "the validated thread must be added to the inventory"]
+    pub fn new(id: String, path: String, finding: String, replies: Vec<String>) -> Self {
+        Self {
+            additional_findings: Vec::new(),
+            anchor: None,
+            finding,
+            id,
+            path,
+            replies,
         }
     }
 }
@@ -238,6 +327,34 @@ pub trait ReviewHost: Send + Sync {
         Err(HostError::new(format!(
             "issue comments not available for {owner}/{repo}#{issue_number}"
         )))
+    }
+
+    /// Resolve a previously inventoried bot-owned thread. Return an error
+    /// if the mutation or ownership cannot be confirmed.
+    #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _thread: &OwnedReviewThread,
+    ) -> Result<(), HostError> {
+        Err(HostError::new(
+            "bot review thread resolution is unavailable",
+        ))
+    }
+
+    /// List all unresolved bot-owned blocking threads, or report why the
+    /// inventory could not be established. Implementations must not use
+    /// the configured mention login as proof of ownership.
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+    ) -> Result<Vec<OwnedReviewThread>, HostError> {
+        Err(HostError::new("bot review thread inventory is unavailable"))
     }
 
     async fn update_pull_request(
