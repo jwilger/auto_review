@@ -103,7 +103,9 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .unwrap_or("");
     state.metrics.record_event(event);
 
-    if is_duplicate(&state, &headers).await {
+    if !matches!(event, "issue_comment" | "pull_request_review_comment")
+        && is_duplicate(&state, &headers).await
+    {
         return (StatusCode::OK, "duplicate").into_response();
     }
 
@@ -116,7 +118,11 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 Err(error) => return payload_failure(&state, &error),
             };
             if !evt.is_pull_request_comment() {
-                return accepted();
+                return if is_duplicate(&state, &headers).await {
+                    (StatusCode::OK, "duplicate").into_response()
+                } else {
+                    accepted()
+                };
             }
             handle_comment(
                 &state,
@@ -130,6 +136,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                     pr_number: evt.issue.number,
                     follow_up: true,
                 },
+                &headers,
             )
             .await
         }
@@ -151,6 +158,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                     follow_up: serde_json::from_slice::<ReviewCommentReply>(&body)
                         .is_ok_and(|reply| reply.comment.in_reply_to_id.is_some()),
                 },
+                &headers,
             )
             .await
         }
@@ -214,28 +222,48 @@ async fn handle_pull_request(state: &AppState, github: GitHubDeps, body: &[u8]) 
 }
 
 /// Routes new human comments to automatic admission or the existing mention handler.
-async fn handle_comment(state: &AppState, github: &GitHubDeps, evt: CommentEvent<'_>) -> Response {
-    // Edited and deleted comments must not re-fire commands.
-    if evt.action != "created" {
-        return accepted();
-    }
-    // Never act on bot accounts (including this app) to avoid reply loops.
-    if evt.sender.is_bot() || evt.sender.login.eq_ignore_ascii_case(&github.bot_login) {
-        return accepted();
-    }
-    let command = parse_chat_command(evt.body, &github.bot_name);
-    if matches!(command, ChatCommand::NotMentioned) {
-        if let (true, Some(installation)) = (evt.follow_up, evt.installation) {
-            schedule_comment(
-                state,
-                github.clone(),
-                evt.repository,
-                evt.pr_number,
-                installation,
+async fn handle_comment(
+    state: &AppState,
+    github: &GitHubDeps,
+    evt: CommentEvent<'_>,
+    headers: &HeaderMap,
+) -> Response {
+    // Edits, deletions and bot accounts (including this app) must not re-fire commands.
+    let human_creation = evt.action == "created"
+        && !evt.sender.is_bot()
+        && !evt.sender.login.eq_ignore_ascii_case(&github.bot_login);
+    let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
+    if let (true, true, Some(installation)) = (
+        matches!(parsed, Some(ChatCommand::NotMentioned)),
+        evt.follow_up,
+        evt.installation,
+    ) {
+        // A failed reservation must leave the delivery ID available to a retry.
+        let Some(permit) = github.review_candidates.reserve_comment() else {
+            return reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "follow-up head lookup queue is full",
             );
+        };
+        if is_duplicate(state, headers).await {
+            return (StatusCode::OK, "duplicate").into_response();
         }
+        schedule_comment(
+            state,
+            github.clone(),
+            evt.repository,
+            evt.pr_number,
+            installation,
+            permit,
+        );
         return accepted();
     }
+    if is_duplicate(state, headers).await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    let Some(command) = parsed.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
+        return accepted();
+    };
     state.metrics.record_chat_command();
 
     let owner = evt.repository.owner.login.clone();
@@ -937,6 +965,69 @@ mod tests {
         }
         wait_for_watch_exit(&deps).await;
         assert_eq!(dispatcher.jobs().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn github_comment_can_be_redelivered_after_lookup_saturation() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        let full = deps.review_candidates.fill_lookup_pool().unwrap();
+        let request = followup_request(&deps.webhook_secret, "comment", "retry-full");
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(full);
+        let retry = followup_request(&deps.webhook_secret, "comment", "retry-full");
+        assert_eq!(
+            app.oneshot(retry).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        wait_for_watch_exit(&deps).await;
+        assert_eq!(dispatcher.jobs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_comment_survives_transient_head_lookup() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/42"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&github)
+            .await;
+        mount_pull_request(&github, "deadbeef").await;
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        );
+        let app = build_router(
+            AppState::new("unused", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let request = followup_request(&deps.webhook_secret, "comment", "retry-head");
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        wait_for_watch_exit(&deps).await;
+        let jobs = dispatcher.jobs();
+        assert_eq!(jobs.len(), 1, "accepted comment must survive a 503 lookup");
+        assert!(jobs.first().unwrap().force);
     }
 
     #[tokio::test]

@@ -17,7 +17,7 @@ use ar_review::trusted_files::{ConfigProvenance, REPO_CONFIG_FILE_NAMES};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{mem, time::Duration};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Bounds a sequence of admission API reads.
@@ -73,8 +73,21 @@ pub(crate) enum Trigger {
     Transition,
 }
 
+impl Candidates {
+    /// Reserve bounded background capacity before claiming a signed comment.
+    pub(crate) fn reserve_comment(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.lookups).try_acquire_owned().ok()
+    }
+}
+
 #[cfg(test)]
 impl Candidates {
+    /// Simulate a full lookup pool while exercising the public router.
+    pub(crate) fn fill_lookup_pool(&self) -> Option<OwnedSemaphorePermit> {
+        let count = u32::try_from(MAX_CANDIDATES).ok()?;
+        Arc::clone(&self.lookups).try_acquire_many_owned(count).ok()
+    }
+
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
         self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
@@ -280,7 +293,9 @@ pub(crate) async fn schedule(
         repo: evt.repository.name,
         sha: evt.pull_request.head.sha,
     };
-    enqueue(state, deps, revision, trigger).await;
+    if !enqueue(state, deps, revision, trigger, Instant::now()).await {
+        tracing::warn!("Forgejo automatic review queue is full");
+    }
 }
 
 /// Resolve the current PR head off the HTTP path; old comment payloads lack it.
@@ -290,45 +305,90 @@ pub(crate) fn schedule_comment(
     owner: String,
     repo: String,
     number: u64,
+    permit: OwnedSemaphorePermit,
 ) {
     if !is_safe_repo_path_segment(&owner) || !is_safe_repo_path_segment(&repo) {
         return;
     }
-    let Ok(permit) = Arc::clone(&deps.review_candidates.lookups).try_acquire_owned() else {
-        tracing::warn!(pr = number, "Forgejo follow-up head lookup queue is full");
-        return;
-    };
     let lookup_state = state.clone();
     tokio::spawn(async move {
         let _permit = permit;
+        let started = Instant::now();
+        let mut delay = SETTLE;
         let mut revision = Revision {
             owner,
             repo,
             number,
             sha: String::new(),
         };
-        if let Ok(Ok(pr)) = timeout(API_TIMEOUT, live_pr(&deps.host, &revision)).await {
-            if pr.state.eq_ignore_ascii_case("open") {
-                revision.sha = pr.head.sha;
-                enqueue(&lookup_state, deps, revision, Trigger::FollowUp).await;
+        loop {
+            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(pr = number, "Forgejo comment admission expired");
+                break;
             }
-        } else {
-            tracing::warn!(
-                pr = number,
-                "Could not resolve current Forgejo follow-up head"
-            );
+            let lookup = deps
+                .host
+                .get_pull_request(&revision.owner, &revision.repo, number);
+            match timeout(API_TIMEOUT.min(remaining), lookup).await {
+                Ok(Ok(pr)) if pr.state.eq_ignore_ascii_case("open") => {
+                    revision.sha = pr.head.sha;
+                    if enqueue(
+                        &lookup_state,
+                        deps.clone(),
+                        revision.clone(),
+                        Trigger::FollowUp,
+                        started,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) if !retryable_comment_lookup(&error) => {
+                    tracing::debug!(%error, pr = number, "Forgejo comment lookup rejected");
+                    break;
+                }
+                _ => {}
+            }
+            sleep(delay.min(WATCH_WINDOW.saturating_sub(started.elapsed()))).await;
+            delay = backoff(delay);
         }
     });
 }
 
+/// Retry transport failures, throttling and server errors, not missing PRs.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only HTTP status determines whether to retry"
+)]
+fn retryable_comment_lookup(error: &ar_forgejo::Error) -> bool {
+    matches!(
+        error,
+        ar_forgejo::Error::Http(_)
+            | ar_forgejo::Error::Timeout(_)
+            | ar_forgejo::Error::Api {
+                status: 408 | 429 | 500..=599,
+                ..
+            }
+    )
+}
+
 /// Coalesce events naming the same revision until they can use a worker slot.
-async fn enqueue(state: &AppState, deps: ForgejoDeps, revision: Revision, trigger: Trigger) {
+async fn enqueue(
+    state: &AppState,
+    deps: ForgejoDeps,
+    revision: Revision,
+    trigger: Trigger,
+    first_attempt: Instant,
+) -> bool {
     if !is_safe_repo_path_segment(&revision.owner)
         || !is_safe_repo_path_segment(&revision.repo)
         || revision.sha.is_empty()
         || !revision.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
-        return;
+        return true;
     }
     let force = matches!(trigger, Trigger::FollowUp);
     let pending_force = {
@@ -338,11 +398,10 @@ async fn enqueue(state: &AppState, deps: ForgejoDeps, revision: Revision, trigge
                 pending.force.store(true, Ordering::Relaxed);
             }
             pending.retry |= !matches!(trigger, Trigger::Push);
-            return;
+            return true;
         }
         if active.len() >= MAX_CANDIDATES {
-            tracing::warn!("Forgejo automatic review queue is full");
-            return;
+            return false;
         }
         let pending_force = Arc::new(AtomicBool::new(force));
         let _prior = active.insert(
@@ -356,8 +415,10 @@ async fn enqueue(state: &AppState, deps: ForgejoDeps, revision: Revision, trigge
     };
     let watch_state = state.clone();
     tokio::spawn(async move {
+        let mut started = first_attempt;
         loop {
-            let dispatched = watch(&watch_state, &deps.host, &revision, &pending_force).await;
+            let dispatched =
+                watch(&watch_state, &deps.host, &revision, &pending_force, started).await;
             let mut active = deps.review_candidates.active.lock().await;
             let retry = active
                 .get_mut(&revision)
@@ -366,8 +427,10 @@ async fn enqueue(state: &AppState, deps: ForgejoDeps, revision: Revision, trigge
                 active.remove(&revision);
                 break;
             }
+            started = Instant::now();
         }
     });
+    true
 }
 
 /// Check the live revision without relying on delivery metadata.
@@ -574,8 +637,9 @@ async fn watch(
     host: &Arc<Client>,
     revision: &Revision,
     pending_force: &Arc<AtomicBool>,
+    started: Instant,
 ) -> bool {
-    let Some(deadline) = Instant::now().checked_add(WATCH_WINDOW) else {
+    let Some(deadline) = started.checked_add(WATCH_WINDOW) else {
         return false;
     };
     let Some(policy) = wait_for_policy(host, &state.forgejo_triggers, revision, deadline).await

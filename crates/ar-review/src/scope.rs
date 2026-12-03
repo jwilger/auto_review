@@ -1,17 +1,19 @@
 //! Map finding anchors to actual edits in the full pull-request diff.
 
-use crate::ignored::{extract_diff_path, split_diff_sections};
+use crate::ignored::{extract_diff_path, has_file_delta, split_diff_sections};
 use alloc::borrow::Cow;
 use ar_prompts::{FindingSide, ReviewFinding};
 use std::collections::HashMap;
 
-/// Reviewable line numbers on each side of a file patch.
+/// Reviewable line and file-level edits in a file patch.
 #[derive(Default)]
 struct FileEdits {
     /// Added lines in the new file.
     added: Vec<u32>,
     /// Removed lines in the old file.
     deleted: Vec<u32>,
+    /// Explicit rename or mode change, independent of line edits.
+    file_delta: bool,
 }
 
 /// Index of changed files and reviewable edits in the PR patch.
@@ -19,8 +21,14 @@ pub struct PrScope<'diff>(HashMap<Cow<'diff, str>, FileEdits>);
 
 impl<'diff> PrScope<'diff> {
     /// Test whether this side and line identify an actual edit in the patch.
+    /// Line zero names a file-level edit, not a position for an inline comment.
     pub fn contains_edit(&self, finding: &ReviewFinding) -> bool {
         self.0.get(finding.path.as_str()).is_some_and(|edits| {
+            if finding.line_start == 0 {
+                return edits.file_delta
+                    && finding.side == FindingSide::New
+                    && finding.line_end.is_none();
+            }
             let lines = match finding.side {
                 FindingSide::Old => &edits.deleted,
                 FindingSide::New => &edits.added,
@@ -61,7 +69,10 @@ fn range_start(range: &str, prefix: char) -> Option<u32> {
 
 /// Walk hunk lines, advancing each side only when that side contains the line.
 fn file_edits(section: &str) -> FileEdits {
-    let mut edits = FileEdits::default();
+    let mut edits = FileEdits {
+        file_delta: has_file_delta(section),
+        ..FileEdits::default()
+    };
     let mut position = None;
     for line in section.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {

@@ -105,6 +105,7 @@ pub enum FindingSide {
 )]
 pub struct ReviewFinding {
     pub path: String,
+    /// One-based edit line, or zero for a proved rename or mode change on the new side.
     pub line_start: u32,
     /// File coordinates are relative to this side.
     #[serde(default)]

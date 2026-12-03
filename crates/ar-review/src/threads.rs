@@ -14,6 +14,8 @@ use serde::Deserialize;
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) struct ThreadStatus {
+    /// Previously posted concerns, including those addressed in this run.
+    inventoried: Vec<OwnedReviewThread>,
     /// The forge could not establish thread inventory or resolution.
     unconfirmed: bool,
     /// Previously reported blockers not confirmed resolved.
@@ -21,6 +23,13 @@ pub(super) struct ThreadStatus {
 }
 
 impl ThreadStatus {
+    /// Reuse the existing conversation for an exactly repeated concern.
+    pub(super) fn already_posted(&self, path: &str, body: &str) -> bool {
+        self.inventoried
+            .iter()
+            .any(|thread| thread.path == path && thread.findings().any(|finding| finding == body))
+    }
+
     /// Add the thread-specific reasons after the verdict.
     pub(super) fn append_reasons(&self, summary: &mut String) {
         if self.unresolved > 0
@@ -41,6 +50,29 @@ impl ThreadStatus {
     /// Block approval until every owned thread is confirmed resolved.
     pub(super) fn blocks(&self) -> bool {
         self.unresolved > 0 || self.unconfirmed
+    }
+
+    /// Recheck the forge after resolution rather than trusting a prior count.
+    pub(super) async fn confirm_approval(&mut self, args: &ReviewArgs<'_>) {
+        let remaining = args
+            .host
+            .unresolved_owned_review_threads(args.owner, args.repo, args.pr_number)
+            .await;
+        match remaining {
+            Ok(threads) => self.unresolved = threads.len(),
+            Err(error) => {
+                tracing::warn!(%error, "could not recheck bot review threads before approval");
+                self.unconfirmed = true;
+            }
+        }
+        if !head_is_current(args).await {
+            self.unconfirmed = true;
+        }
+    }
+
+    /// A stale inventory is most likely after the resolution calls and assessments.
+    pub(super) fn needs_approval_confirmation(&self) -> bool {
+        !self.inventoried.is_empty() && !self.blocks()
     }
 }
 
@@ -94,9 +126,10 @@ pub(super) async fn reconcile(
     let mut status = ThreadStatus {
         unresolved: threads.len(),
         unconfirmed: false,
+        inventoried: Vec::new(),
     };
     for thread in &threads {
-        if !assess(router, thread, diff, nonce).await {
+        if !assess_thread(router, thread, diff, nonce).await {
             continue;
         }
         if !head_is_current(args).await {
@@ -114,6 +147,7 @@ pub(super) async fn reconcile(
             }
         }
     }
+    status.inventoried = threads;
     status
 }
 
@@ -125,17 +159,32 @@ async fn head_is_current(args: &ReviewArgs<'_>) -> bool {
         .is_ok_and(|pr| pr.head.sha == args.head_sha && pr.state.eq_ignore_ascii_case("open"))
 }
 
+/// Every blocker must be addressed before resolving its conversation.
+async fn assess_thread(
+    router: &Router,
+    thread: &OwnedReviewThread,
+    diff: &str,
+    nonce: &str,
+) -> bool {
+    for concern in thread.findings() {
+        if !assess(router, thread, concern, diff, nonce).await {
+            return false;
+        }
+    }
+    true
+}
+
 /// Require a positive assessment and a quotation from the supplied evidence.
-async fn assess(router: &Router, thread: &OwnedReviewThread, diff: &str, nonce: &str) -> bool {
+async fn assess(
+    router: &Router,
+    thread: &OwnedReviewThread,
+    concern: &str,
+    diff: &str,
+    nonce: &str,
+) -> bool {
     let context = format!(
         "{}\n{}\n{}",
-        fence_untrusted(
-            "finding",
-            &[("path", &thread.path)],
-            &thread.finding,
-            3000,
-            nonce
-        ),
+        fence_untrusted("finding", &[("path", &thread.path)], concern, 3000, nonce),
         fence_untrusted("replies", &[], &thread.replies.join("\n"), 8000, nonce),
         fence_untrusted("current_full_pr_diff", &[], diff, 90_000, nonce),
     );

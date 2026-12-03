@@ -1198,6 +1198,7 @@ pub async fn register_webhook(args: RegisterWebhookArgs) -> Result<()> {
             "pull_request".into(),
             "issue_comment".into(),
             "pull_request_comment".into(),
+            "pull_request_review".into(),
         ],
         active: true,
     };
@@ -2784,7 +2785,12 @@ mod tests {
         use wiremock::matchers::{body_partial_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        let events = serde_json::json!(["pull_request", "issue_comment", "pull_request_comment"]);
+        let events = serde_json::json!([
+            "pull_request",
+            "issue_comment",
+            "pull_request_comment",
+            "pull_request_review"
+        ]);
         let hook_id: u64 = 7;
         Mock::given(method("POST"))
             .and(path("/api/v1/repos/o/r/hooks"))
@@ -2805,7 +2811,7 @@ mod tests {
             webhook_secret: "a-test-only-webhook-secret".into(),
         })
         .await
-        .expect("must register for native Forgejo PR comments");
+        .expect("must register for native Forgejo PR comments and submitted reviews");
     }
 
     #[expect(

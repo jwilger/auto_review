@@ -9,6 +9,7 @@
 mod tests {
     use ar_forge::{OwnedReviewThread, ReviewHost as _};
     use ar_forgejo::Client;
+    use core::slice;
     use serde_json::{json, Value};
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -131,6 +132,72 @@ mod tests {
         assert!(threads
             .iter()
             .any(|thread| thread.id == "20" && thread.replies.is_empty()));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "require the exact grouped snapshot")]
+    async fn inventories_and_resolves_all_blockers_at_one_native_anchor() {
+        let (server, client) = setup("18.0.0", json!({"id":42})).await;
+        let second =
+            "\u{1f534} **Error:** (blocking) Missing input validation\n\nValidate before parsing.";
+        let mut blocker = comment(1, 11, 42, 8, "2026-11-20T00:00:00Z");
+        blocker["body"] = json!(second);
+        let mut human = comment(1, 12, 51, 8, "2026-11-20T00:00:00Z");
+        human["body"] = json!("Human discussion");
+        let duplicate = comment(1, 13, 42, 8, "2026-11-20T00:00:00Z");
+        reviews(
+            &server,
+            "1",
+            ResponseTemplate::new(200)
+                .insert_header("X-Total-Count", "1")
+                .set_body_json(json!([{"id":1, "comments_count":4}])),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{REVIEWS}/1/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                blocker,
+                human,
+                duplicate,
+                root()
+            ])))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let mut resolved = root();
+        resolved["resolver"] = json!({"id":42});
+        Mock::given(method("POST"))
+            .and(path(RESOLVE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(resolved))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let threads = client
+            .unresolved_owned_review_threads("acme", "demo", 7)
+            .await
+            .expect("inventory the native conversation");
+        let mut expected = OwnedReviewThread::new(
+            "10".to_owned(),
+            "src/lib.rs".to_owned(),
+            FINDING.to_owned(),
+            vec!["Human discussion".to_owned()],
+        );
+        expected.additional_findings.push(second.to_owned());
+        assert_eq!(threads.as_slice(), slice::from_ref(&expected));
+
+        let mut stale = expected.clone();
+        stale.additional_findings.clear();
+        stale.replies.insert(0, second.to_owned());
+        stale.replies.push(FINDING.to_owned());
+        client
+            .resolve_owned_review_thread("acme", "demo", 7, &stale)
+            .await
+            .expect_err("assessing only the root is not the same snapshot");
+        client
+            .resolve_owned_review_thread("acme", "demo", 7, &expected)
+            .await
+            .expect("resolve the real root using the complete snapshot");
     }
 
     #[tokio::test]

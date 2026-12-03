@@ -7,13 +7,13 @@ use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, filter_diff_paths};
-use crate::mapping::map_review_with_evidence;
+use crate::mapping::{finding_to_comment, map_review_with_evidence};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
 use crate::review_core::{run_review_core_with_increment, ReviewCoreArgs};
 use crate::scope::PrScope;
-use crate::threads::reconcile;
+use crate::threads::{reconcile, ThreadStatus};
 use crate::trusted_files::BaseRef;
 use alloc::sync::Arc;
 use ar_forge::{ChangedFile, PrReviewComment, ReviewEvent};
@@ -826,6 +826,46 @@ pub async fn review_pull_request(args: ReviewArgs<'_>) -> Result<ReviewOutcome, 
     review_pull_request_with_increment(args, None).await
 }
 
+/// Line-level blockers must point to an actual edit in the reviewed patch.
+fn retain_in_scope(output: &mut ReviewOutput, diff: &str) {
+    let scope = PrScope::from_diff(diff);
+    output.findings.retain(|finding| {
+        if finding.line_start == 0
+            || finding.severity == ReviewSeverity::Error
+            || finding.side == ar_prompts::FindingSide::Old
+        {
+            scope.contains_edit(finding)
+        } else {
+            scope.contains_path(&finding.path)
+        }
+    });
+}
+
+/// Reuse outstanding conversations and confirm resolution before allowing approval.
+async fn reconcile_findings(
+    args: &ReviewArgs<'_>,
+    llm: &LlmRouter,
+    diff: &str,
+    nonce: &str,
+    output: &mut ReviewOutput,
+    metadata_blocks: bool,
+) -> ThreadStatus {
+    let mut status = reconcile(args, llm, diff, nonce).await;
+    output.findings.retain(|finding| {
+        finding.line_start == 0
+            || finding.severity != ReviewSeverity::Error
+            || !status.already_posted(&finding.path, &finding_to_comment(finding).body)
+    });
+    let has_new_blocker = output
+        .findings
+        .iter()
+        .any(|finding| finding.severity == ReviewSeverity::Error);
+    if status.needs_approval_confirmation() && !metadata_blocks && !has_new_blocker {
+        status.confirm_approval(args).await;
+    }
+    status
+}
+
 /// Review the whole PR with an optional push delta for walkthrough context.
 /// `args.diff_override` always describes the full PR, never the increment.
 ///
@@ -885,22 +925,20 @@ pub async fn review_pull_request_with_increment(
     .await?;
     let verifier_dropped = draft.verifier_dropped;
     let mut output = draft.output;
-    let scope = PrScope::from_diff(&diff);
-    output.findings.retain(|finding| {
-        if finding.severity == ReviewSeverity::Error || finding.side == ar_prompts::FindingSide::Old
-        {
-            scope.contains_edit(finding)
-        } else {
-            scope.contains_path(&finding.path)
-        }
-    });
-    let findings_count = output.findings.len();
-
+    retain_in_scope(&mut output, &diff);
     let metadata_blocker = validate_pr_metadata(&args, &llm, &fence_nonce)
         .await
         .filter(|validation| metadata_failure_blocks(&args, validation));
 
-    let thread_status = reconcile(&args, &llm, &diff, &fence_nonce).await;
+    let thread_status = reconcile_findings(
+        &args,
+        &llm,
+        &diff,
+        &fence_nonce,
+        &mut output,
+        metadata_blocker.is_some(),
+    )
+    .await;
     let mut req = map_review_with_evidence(
         &output,
         args.head_sha,
@@ -920,7 +958,7 @@ pub async fn review_pull_request_with_increment(
     strip_override_marker_after_clean_approval(&args, &req.event).await;
 
     Ok(ReviewOutcome {
-        findings_count,
+        findings_count: output.findings.len(),
         review_id: created.id,
         errors: count_severity(&output, ReviewSeverity::Error),
         warnings: count_severity(&output, ReviewSeverity::Warning),

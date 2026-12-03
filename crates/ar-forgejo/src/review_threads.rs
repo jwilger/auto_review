@@ -11,6 +11,7 @@ use std::collections::HashSet;
 /// Bound each strict inventory or resolution request independently.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Separate independent blocking comments in a portable finding. Ordinary
 /// A review and the expected size of its complete comment snapshot.
 #[derive(Deserialize)]
 struct ReviewRow {
@@ -107,22 +108,10 @@ impl CommentRow {
 
 /// Unresolved bot conversation reconstructed from the REST snapshots.
 struct Thread {
-    /// Markdown of all later comments on that anchor, in order.
-    replies: Vec<String>,
-    /// Earliest comment at the anchor.
+    /// Exactly the snapshot supplied to the reviewer for assessment.
+    owned: OwnedReviewThread,
+    /// Earliest comment at the anchor, retained verbatim for native resolution.
     root: CommentRow,
-}
-
-impl Thread {
-    /// Return the portable snapshot without Forgejo's internal anchor data.
-    fn into_owned(self) -> OwnedReviewThread {
-        OwnedReviewThread::new(
-            self.root.id.to_string(),
-            self.root.path,
-            self.root.body,
-            self.replies,
-        )
-    }
 }
 
 /// Require native resolution capability and authenticate ownership by ID.
@@ -264,16 +253,32 @@ fn collect_owned_roots(
             continue;
         };
         if root.is_owned_blocker(actor) && !root.is_resolved()? {
+            // Forgejo uses the same native thread for independent inline
+            // findings posted at this anchor. Resolving its root clears them all.
+            let mut blockers = Vec::new();
             let mut replies = Vec::new();
-            for reply in ordered {
-                if matches!(reply.resolver, Resolver::Resolved(_)) {
+            for comment in ordered {
+                if matches!(comment.resolver, Resolver::Resolved(_)) {
                     return Err(HostError::new(
                         "Forgejo reported resolution on a non-root reply",
                     ));
                 }
-                replies.push(reply.body);
+                if comment.is_owned_blocker(actor) {
+                    if comment.body != root.body && !blockers.contains(&comment.body) {
+                        blockers.push(comment.body);
+                    }
+                } else {
+                    replies.push(comment.body);
+                }
             }
-            result.push(Thread { replies, root });
+            let mut owned = OwnedReviewThread::new(
+                root.id.to_string(),
+                root.path.clone(),
+                root.body.clone(),
+                replies,
+            );
+            owned.additional_findings = blockers;
+            result.push(Thread { owned, root });
         }
     }
     Ok(())
@@ -295,7 +300,7 @@ pub(super) async fn inventory(
     Ok(unresolved(client, &pull, actor)
         .await?
         .into_iter()
-        .map(Thread::into_owned)
+        .map(|thread| thread.owned)
         .collect())
 }
 
@@ -316,12 +321,7 @@ pub(super) async fn resolve(
     let current = unresolved(client, &pull, actor)
         .await?
         .into_iter()
-        .find(|candidate| {
-            candidate.root.id.to_string() == thread.id
-                && candidate.root.path == thread.path
-                && candidate.root.body == thread.finding
-                && candidate.replies == thread.replies
-        })
+        .find(|candidate| candidate.owned == *thread)
         .ok_or_else(|| {
             HostError::new("Forgejo review thread is not the same unresolved bot-owned root")
         })?;

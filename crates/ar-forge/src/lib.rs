@@ -1,6 +1,7 @@
 //! Provider-neutral repository host DTOs.
 
 use async_trait::async_trait;
+use core::iter::once;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -74,6 +75,8 @@ impl HostCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OwnedReviewThread {
+    /// Additional independent blockers in the same native conversation.
+    pub additional_findings: Vec<String>,
     /// Original blocker text.
     pub finding: String,
     /// Host-specific resolution identifier.
@@ -85,11 +88,18 @@ pub struct OwnedReviewThread {
 }
 
 impl OwnedReviewThread {
+    /// Iterate over every blocker in the native conversation.
+    #[inline]
+    pub fn findings(&self) -> impl Iterator<Item = &str> {
+        once(self.finding.as_str()).chain(self.additional_findings.iter().map(String::as_str))
+    }
+
     /// Construct a thread after validating root ownership and resolution state.
     #[inline]
     #[must_use = "the validated thread must be added to the inventory"]
     pub fn new(id: String, path: String, finding: String, replies: Vec<String>) -> Self {
         Self {
+            additional_findings: Vec::new(),
             finding,
             id,
             path,

@@ -40,7 +40,7 @@ const PRIOR_DISCUSSION_MAX_BYTES: usize = 8_192;
 /// System prompt returned by [`system_prompt`].
 const SYSTEM_PROMPT: &str = "\
 You are an expert code reviewer. Your job is to review a pull-request diff \
-and produce structured feedback that will be posted as inline comments on a \
+and produce structured feedback that will be posted as a review on a \
 pull request.
 
 Rules:
@@ -64,8 +64,11 @@ Rules:
 - `findings`: flag only problems the PR introduces or worsens, not \
   unchanged problems or changes inherited from the base branch. Anchor each \
   finding to the PR edit causing it (1-based new-file line number, or the \
-  old-file line and `side: old` for a deletion). Unchanged code can be evidence, \
-  but is not itself the anchor. Explain how the edit causes the problem. \
+  old-file line and `side: old` for a deletion). If an explicit rename or mode \
+  change causes the problem independently of any line edit, use the postimage \
+  path, `line_start: 0`, `side: new`, and `line_end: null`. Do not use 0 as a \
+  fallback for an unknown line. Unchanged code can be evidence, but is not \
+  itself the anchor. Explain how the edit causes the problem. \
   If you have nothing useful to say, return `findings: []`.
 - Do not flag style/formatting unless the codebase has explicit conventions \
   in the diff. Do not invent issues to look thorough.

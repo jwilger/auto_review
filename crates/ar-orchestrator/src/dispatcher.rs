@@ -1,5 +1,5 @@
 use crate::review_history::{InMemoryReviewHistory, PrKey, ReviewHistory};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use ar_forge::ReviewHost;
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
 use ar_index::{LearningsStore, VectorStore};
@@ -14,10 +14,12 @@ use async_trait::async_trait;
 use core::future::{ready, Future};
 use core::pin::Pin;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::env;
 use std::path::Path;
+use std::sync::{Mutex as BlockingMutex, PoisonError};
 use std::time::Instant;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 /// Fallback label for a review whose workspace could not be cloned at all
 /// (clone URL lookup or clone failed), so no local diff could be attempted.
@@ -285,6 +287,57 @@ impl JobDispatcher for InlineDispatcher {
     }
 }
 
+/// Shared by dispatcher clones. The index owns no queues; the last worker
+/// to finish with a queue removes its key.
+#[derive(Default)]
+struct PrReviewQueues(BlockingMutex<HashMap<PrKey, Weak<PrReviewQueue>>>);
+
+/// Serializes publication for one pull request.
+struct PrReviewQueue {
+    /// Pull request identifying this queue in the index.
+    key: PrKey,
+    /// Held through review publication and failure handling.
+    lock: AsyncMutex<()>,
+    /// Index from which to remove the entry when the last worker leaves.
+    queues: Arc<PrReviewQueues>,
+}
+
+impl PrReviewQueues {
+    /// Reuse a queue while any worker for the same pull request still holds it.
+    fn queue(self: &Arc<Self>, job: &ReviewJob) -> Arc<PrReviewQueue> {
+        let key = PrKey {
+            owner: job.owner.to_ascii_lowercase(),
+            repo: job.repo.to_ascii_lowercase(),
+            pr_number: job.pr_number,
+        };
+        let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(queue) = queues.get(&key).and_then(Weak::upgrade) {
+            return queue;
+        }
+        let queue = Arc::new(PrReviewQueue {
+            key: key.clone(),
+            lock: AsyncMutex::new(()),
+            queues: Arc::clone(self),
+        });
+        let _previous = queues.insert(key, Arc::downgrade(&queue));
+        queue
+    }
+}
+
+impl Drop for PrReviewQueue {
+    fn drop(&mut self) {
+        let mut queues = self.queues.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A new worker can replace our expired entry before this destructor
+        // locks the index. Do not remove a queue that still has users.
+        if queues
+            .get(&self.key)
+            .is_some_and(|queue| queue.strong_count() == 0)
+        {
+            let _expired = queues.remove(&self.key);
+        }
+    }
+}
+
 /// Production dispatcher: posts a "pending" commit status, spawns
 /// [`run_review_job`] in the background, and returns to the caller.
 ///
@@ -318,6 +371,8 @@ pub struct SpawningDispatcher {
     llm: Arc<LlmRouter>,
     /// Optional metrics sink for review outcomes.
     observer: Option<Arc<dyn ReviewObserver>>,
+    /// Serialize reviews of the same PR through publication (regardless of SHA).
+    pr_queues: Arc<PrReviewQueues>,
     /// Optional shared vector store for symbol embeddings. When set,
     /// embeddings persist across reviews (and, when SQLite-backed,
     /// across gateway restarts) so re-reviews of the same PR don't
@@ -355,6 +410,7 @@ impl SpawningDispatcher {
             learnings: None,
             llm,
             observer: None,
+            pr_queues: Arc::default(),
             vector_store: None,
         }
     }
@@ -434,45 +490,32 @@ impl JobDispatcher for SpawningDispatcher {
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
         let concurrency_limit = self.concurrency_limit.clone();
+        let pr_queues = Arc::clone(&self.pr_queues);
         // Outer spawn returns immediately so the webhook handler can ack.
         // Inner spawn runs the actual review; the outer awaits the inner's
         // JoinHandle so panics or cancellations get logged AND surface to
         // the PR as a failure status — silent crashes make ops debugging
         // miserable.
         tokio::spawn(async move {
-            // Acquire the concurrency permit BEFORE the inner spawn
-            // so the wait actually limits in-flight reviews. Held
-            // for the lifetime of the inner task — releases when
-            // the review finishes (or panics).
-            let _permit = match concurrency_limit.as_ref() {
-                Some(sem) => {
-                    // Best-effort detection of "this acquire had to
-                    // wait": if no permits are available right now,
-                    // this acquire will block. Race-y (permits can
-                    // change between the check and the acquire) but
-                    // approximate is fine for an ops counter.
-                    if sem.available_permits() == 0 {
-                        if let Some(obs) = observer.as_deref() {
-                            obs.record(ReviewObservation::QueueWait);
-                        }
-                    }
-                    if let Ok(permit) = Arc::clone(sem).acquire_owned().await {
-                        Some(permit)
-                    } else {
-                        // Semaphore was closed, which we never
-                        // do. Defensive: log and continue
-                        // without limiting rather than dropping
-                        // the review.
-                        tracing::warn!(
-                            "concurrency semaphore closed; running review without limit"
-                        );
-                        None
-                    }
-                }
-                None => None,
-            };
+            let mut queue_observer = observer.as_deref();
+            let permit =
+                acquire_review_permit(concurrency_limit.as_ref(), &mut queue_observer).await;
             let Some(job) = prepare.await else {
                 return;
+            };
+            let queue = pr_queues.queue(&job);
+            // Preparation runs under worker admission, but a job waiting
+            // behind the same PR must not tie up a worker that another PR
+            // could use. Hold the PR lock through the whole inner job and
+            // its panic-status fallback.
+            let (_pr_guard, _permit) = if let Ok(guard) = queue.lock.try_lock() {
+                (guard, permit)
+            } else {
+                drop(permit);
+                let guard = queue.lock.lock().await;
+                let resumed_permit =
+                    acquire_review_permit(concurrency_limit.as_ref(), &mut queue_observer).await;
+                (guard, resumed_permit)
             };
             let repo = format!("{}/{}", job.owner, job.repo);
             let pr = job.pr_number;
@@ -934,6 +977,26 @@ pub async fn run_review_job(
             sha = %job.head_sha,
             "review failed; not recording SHA so next webhook re-runs a full review"
         );
+    }
+}
+
+/// Acquire worker capacity, recording at most one queue wait for this job.
+async fn acquire_review_permit(
+    limit: Option<&Arc<Semaphore>>,
+    queue_observer: &mut Option<&dyn ReviewObserver>,
+) -> Option<OwnedSemaphorePermit> {
+    let sem = limit?;
+    // Best-effort metric: permit availability can change before acquire.
+    if sem.available_permits() == 0 {
+        if let Some(obs) = queue_observer.take() {
+            obs.record(ReviewObservation::QueueWait);
+        }
+    }
+    if let Ok(permit) = Arc::clone(sem).acquire_owned().await {
+        Some(permit)
+    } else {
+        tracing::warn!("concurrency semaphore closed; running review without limit");
+        None
     }
 }
 
@@ -1447,6 +1510,8 @@ mod tests {
 
     use std::sync::Mutex;
 
+    use tokio::sync::Notify;
+
     use tracing::subscriber::{set_default, DefaultGuard};
 
     use wiremock::matchers::{method, path};
@@ -1588,6 +1653,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// Clone URL of a local head repository; `None` serves an
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
+        hold_change_request: Option<(Notify, Notify)>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
         /// Base SHA `get_pull_request` reports; `None` serves `"base"`.
         pr_base_sha: Option<String>,
@@ -1599,9 +1665,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_fetches: Mutex<usize>,
         pr_head_sha: Option<String>,
         resolved_threads: Mutex<Vec<String>>,
+        review_published: Notify,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
         status_requests: Mutex<Vec<(String, String, String, CommitStatus)>>,
         thread_inventory_unavailable: bool,
+        thread_reopened_after_resolution: bool,
     }
 
     impl RecordingReviewHost {
@@ -1682,12 +1750,21 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             pr_number: u64,
             request: &ar_forge::CreateReviewRequest,
         ) -> Result<ar_forge::CreatedReview, ar_forge::HostError> {
+            if let Some(gate) = self.hold_change_request.as_ref() {
+                let entered = &gate.0;
+                let release = &gate.1;
+                if request.event == ar_forge::ReviewEvent::RequestChanges {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
             self.review_requests.lock().unwrap().push((
                 owner.to_owned(),
                 repo.to_owned(),
                 pr_number,
                 request.clone(),
             ));
+            self.review_published.notify_one();
             Ok(ar_forge::CreatedReview {
                 id: 1,
                 state: "COMMENT".to_owned(),
@@ -1878,7 +1955,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(self
                 .owned_threads
                 .iter()
-                .filter(|thread| !resolved.contains(&thread.id))
+                .filter(|thread| {
+                    self.thread_reopened_after_resolution || !resolved.contains(&thread.id)
+                })
                 .cloned()
                 .collect())
         }
@@ -2288,7 +2367,16 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn posted_review_resolves_bot_thread_after_technical_reply() {
+    async fn posted_review_does_not_reopen_addressed_finding() {
+        assert_technical_reply_resolution(false).await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_approve_a_reopened_thread() {
+        assert_technical_reply_resolution(true).await;
+    }
+
+    async fn assert_technical_reply_resolution(reopened: bool) {
         let pr = pr_repo_with(
             &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
             &[("src/lib.rs", "const CAPACITY: u32 = 0;\n")],
@@ -2298,24 +2386,36 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             owned_threads: vec![ar_forge::OwnedReviewThread::new(
                 "thread-1".into(),
                 "src/lib.rs".into(),
-                "Capacity must be nonzero.".into(),
+                "\u{1f534} **Error:** (blocking) **Capacity** \u{2014} Capacity must be nonzero."
+                    .into(),
                 vec!["Zero selects the dynamic allocator, not a zero-length buffer.".into()],
             )],
             pr_head_sha: Some(pr.head_sha.clone()),
+            thread_reopened_after_resolution: reopened,
             ..RecordingReviewHost::default()
         }
         .with_head_clone_url(&pr.url)
         .with_pr_base_sha(&pr.base_sha);
         let provider = Arc::new(CannedProvider::new(vec![
             r#"{"addressed":true,"evidence":"Zero selects the dynamic allocator","source":"reply"}"#,
-            r#"{"summary":"ok","findings":[]}"#,
+            if reopened {
+                r#"{"summary":"ok","findings":[]}"#
+            } else {
+                r#"{"summary":"ok","findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","title":"Capacity","message":"Capacity must be nonzero."}]}"#
+            },
         ]));
         run_with(&host, provider, None, &pr.head_sha).await;
         assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
+        let reviews = host.review_requests.lock().unwrap();
         assert_eq!(
-            host.review_requests.lock().unwrap()[0].3.event,
-            ar_forge::ReviewEvent::Approved
+            reviews[0].3.event,
+            if reopened {
+                ar_forge::ReviewEvent::RequestChanges
+            } else {
+                ar_forge::ReviewEvent::Approved
+            }
         );
+        assert_eq!(reviews[0].3.comments.len(), 0);
     }
 
     async fn assert_unconfirmed_thread_blocks_approval(unavailable: bool) {
@@ -3866,6 +3966,117 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         // (A third acquire would block — we don't test that path
         // here, since the timing's flaky; the prod code path
         // covers it via the spawned task.)
+    }
+
+    #[test]
+    fn pr_review_queue_is_removed_after_the_last_worker_leaves() {
+        let queues = Arc::new(PrReviewQueues::default());
+        let job = job_at("head");
+        let first = queues.queue(&job);
+        let next = queues.queue(&ReviewJob {
+            owner: job.owner.to_ascii_uppercase(),
+            repo: job.repo.to_ascii_uppercase(),
+            ..job
+        });
+        assert!(Arc::ptr_eq(&first, &next));
+        drop(first);
+        assert_eq!(queues.0.lock().unwrap().len(), 1);
+        drop(next);
+        assert!(queues.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawned_follow_up_publishes_after_the_first_review_without_blocking_another_pr() {
+        use ar_forge::ReviewEvent;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let deadline = Duration::from_secs(10);
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
+            &[("src/lib.rs", "const CAPACITY: u32 = 0;\n")],
+            &[],
+        );
+        let host = Arc::new(
+            RecordingReviewHost {
+                hold_change_request: Some(Default::default()),
+                pr_head_sha: Some(pr.head_sha.clone()),
+                ..RecordingReviewHost::default()
+            }
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha),
+        );
+        let llm = Arc::new(router_with(Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Capacity is zero.","findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","title":"Capacity","message":"Capacity must be nonzero."}]}"#,
+        ]))));
+        let review_host = Arc::clone(&host);
+        let dispatcher =
+            SpawningDispatcher::new_with_host(review_host, llm, "", "").with_concurrency_limit(2);
+        let job = job_at(&pr.head_sha);
+        let number = job.pr_number;
+        dispatcher.dispatch(job.clone()).await;
+        let gate = host.hold_change_request.as_ref().unwrap();
+        let entered = &gate.0;
+        let release = &gate.1;
+        timeout(deadline, entered.notified())
+            .await
+            .expect("first review reached publication");
+
+        let (prepared, preparation_done) = oneshot::channel();
+        let follow_up = ReviewJob {
+            force: true,
+            pr_title: "corrected title".into(),
+            ..job.clone()
+        };
+        dispatcher
+            .clone()
+            .dispatch_when_ready(Box::pin(async move {
+                prepared.send(()).unwrap();
+                Some(follow_up)
+            }))
+            .await;
+        timeout(deadline, preparation_done).await.unwrap().unwrap();
+
+        let other_number = number + 1;
+        dispatcher
+            .dispatch(ReviewJob {
+                pr_number: other_number,
+                ..job
+            })
+            .await;
+        timeout(deadline, async {
+            while !host
+                .review_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|review| review.2 == other_number)
+            {
+                host.review_published.notified().await;
+            }
+        })
+        .await
+        .expect("the waiting follow-up must not tie up the other worker");
+        assert!(
+            host.review_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|review| review.2 != number),
+            "the forced same-head follow-up published before the held review"
+        );
+
+        release.notify_one();
+        timeout(deadline, async {
+            while host.review_requests.lock().unwrap().len() < 3 {
+                host.review_published.notified().await;
+            }
+        })
+        .await
+        .expect("both same-head reviews must publish");
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews[1].3.event, ReviewEvent::RequestChanges);
+        assert_eq!(reviews[2].3.event, ReviewEvent::Approved);
     }
 
     #[tokio::test]

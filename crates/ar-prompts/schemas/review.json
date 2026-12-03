@@ -19,7 +19,7 @@
     },
     "findings": {
       "type": "array",
-      "description": "Inline review comments. Empty array if there is nothing to flag.",
+      "description": "Review findings. File-level findings appear in the review body. Empty array if there is nothing to flag.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -31,8 +31,8 @@
           },
           "line_start": {
             "type": "integer",
-            "minimum": 1,
-            "description": "1-based line of the causative edit on the selected side."
+            "minimum": 0,
+            "description": "1-based line of the causative edit on the selected side. Use 0 only for a finding caused by an explicit rename or mode change, with the postimage path, side new, and line_end null."
           },
           "side": {
             "type": "string",

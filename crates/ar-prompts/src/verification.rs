@@ -14,6 +14,8 @@ You are a verifier for code-review findings. Each finding cites a \
 specific edit in the diff. Decide whether that edit introduces or \
 worsens the problem the finding describes. Unchanged code can corroborate \
 a regression caused by an edit, but a pre-existing problem is not a finding.
+A finding on line 0 cites an explicit rename or mode change. Check that
+that file-level change is present and causes the problem it describes.
 
 Output ONLY a JSON object matching the provided schema, listing one \
 verdict per finding by index, with `keep: true` if the diff \

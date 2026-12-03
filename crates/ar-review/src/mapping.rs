@@ -37,10 +37,10 @@ const FINDING_TITLE_MAX_BYTES: usize = 120;
 /// - `event` is `RequestChanges` if any finding has severity `Error`,
 ///   otherwise `Approved`. Advisory findings are printed in the review body
 ///   and never open conversations that require resolution.
-/// - Each unique blocking finding becomes one inline
-///   `ReviewComment` anchored at `new_position = line_start`. Multi-line
-///   ranges are rendered as a `**Lines N–M:**` prefix in the body since
-///   Forgejo's per-line position schema doesn't carry an end line.
+/// - Each unique blocking finding with a line anchor becomes one inline
+///   `ReviewComment`; file-level blockers instead appear in the review body.
+///   Multi-line ranges are rendered as a `**Lines N–M:**` prefix in the
+///   comment since Forgejo's per-line position schema doesn't carry an end line.
 #[inline]
 #[must_use = "mapping has no side effects; the request must be posted to take effect"]
 pub fn output_to_review_request(out: &ReviewOutput, head_sha: &str) -> CreateReviewRequest {
@@ -77,33 +77,28 @@ pub(super) fn map_review_with_evidence(
     threads: &ThreadStatus,
 ) -> CreateReviewRequest {
     let mut seen_findings = Vec::new();
+    let mut file_blockers = Vec::new();
     let mut suggestions = Vec::new();
-    let comments = out
-        .findings
-        .iter()
-        .filter(|finding| {
-            let key = (finding.severity, finding.message.as_str());
-            if seen_findings.contains(&key) {
-                false
-            } else {
-                seen_findings.push(key);
-                true
+    let mut comments = Vec::new();
+    for finding in &out.findings {
+        let key = (finding.severity, finding.message.as_str());
+        if seen_findings.contains(&key) {
+            continue;
+        }
+        seen_findings.push(key);
+        if finding.severity != ReviewSeverity::Error {
+            suggestions.push(finding);
+        } else if finding.line_start == 0 {
+            file_blockers.push(finding);
+        } else {
+            let mut comment = finding_to_comment(finding);
+            if uncertain.contains(finding) {
+                comment.body.push_str("\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.");
             }
-        })
-        .filter_map(|finding| {
-            if finding.severity == ReviewSeverity::Error {
-                let mut comment = finding_to_comment(finding);
-                if uncertain.contains(finding) {
-                    comment.body.push_str("\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.");
-                }
-                Some(comment)
-            } else {
-                suggestions.push(finding);
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    let blockers = comments.len();
+            comments.push(comment);
+        }
+    }
+    let blockers = comments.len().saturating_add(file_blockers.len());
     let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
@@ -124,26 +119,52 @@ pub(super) fn map_review_with_evidence(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );
     threads.append_reasons(&mut summary);
-    if !suggestions.is_empty() {
-        summary.push_str("\n\n## Non-blocking suggestions\n");
-        for finding in suggestions {
-            if summary.len() >= REVIEW_BODY_MAX_BYTES {
-                break;
-            }
-            let comment = finding_to_comment(finding);
-            let path = sanitize_title(&finding.path);
-            let line = finding.line_start;
-            if writeln!(summary, "\n- {path}:{line} \u{2014} {}", comment.body).is_err() {
-                break;
-            }
-        }
-    }
+    append_summary_findings(
+        &mut summary,
+        "File-level blockers",
+        file_blockers,
+        uncertain,
+    );
+    append_summary_findings(&mut summary, "Non-blocking suggestions", suggestions, &[]);
 
     CreateReviewRequest {
         body: render_body(out, summary),
         commit_id: head_sha.to_owned(),
         event,
         comments,
+    }
+}
+
+/// Render findings that must not open an inline conversation.
+fn append_summary_findings(
+    summary: &mut String,
+    heading: &str,
+    findings: Vec<&ReviewFinding>,
+    uncertain: &[ReviewFinding],
+) {
+    if findings.is_empty() || write!(summary, "\n\n## {heading}\n").is_err() {
+        return;
+    }
+    for finding in findings {
+        if summary.len() >= REVIEW_BODY_MAX_BYTES {
+            break;
+        }
+        let path = sanitize_title(&finding.path);
+        let line = finding.line_start;
+        let location = if line == 0 {
+            path
+        } else {
+            format!("{path}:{line}")
+        };
+        let body = finding_body(finding);
+        let evidence = if uncertain.contains(finding) {
+            " (Not independently verified.)"
+        } else {
+            ""
+        };
+        if writeln!(summary, "\n- {location} \u{2014} {body}{evidence}").is_err() {
+            break;
+        }
     }
 }
 
@@ -171,7 +192,21 @@ fn render_body(out: &ReviewOutput, mut body: String) -> String {
 }
 
 /// Render one finding as an inline review comment on its first line.
-fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
+    ReviewComment {
+        path: finding.path.clone(),
+        body: finding_body(finding),
+        old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
+        new_position: (finding.side != FindingSide::Old).then_some(finding.line_start),
+    }
+}
+
+/// Render the content shared by inline and summary findings.
+fn finding_body(finding: &ReviewFinding) -> String {
     let message = if finding.message.len() > FINDING_MESSAGE_MAX_BYTES {
         format!(
             "{}… [truncated]",
@@ -192,20 +227,14 @@ fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
     } else {
         format!("{label} ({disposition}) **{title}** —")
     };
-    let body = match finding.line_end {
-        Some(end) if end > finding.line_start => {
+    match finding.line_end {
+        Some(end) if finding.line_start > 0 && end > finding.line_start => {
             format!(
                 "{prefix} **Lines {}–{}:** {message}",
                 finding.line_start, end
             )
         }
         _ => format!("{prefix} {message}"),
-    };
-    ReviewComment {
-        path: finding.path.clone(),
-        body,
-        old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
-        new_position: (finding.side != FindingSide::Old).then_some(finding.line_start),
     }
 }
 

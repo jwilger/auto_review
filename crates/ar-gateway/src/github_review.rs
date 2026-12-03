@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Bound a single readiness query, including pagination.
@@ -61,8 +61,21 @@ impl Default for Candidates {
     }
 }
 
+impl Candidates {
+    /// Reserve bounded background capacity before claiming a signed comment.
+    pub(crate) fn reserve_comment(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.lookups).try_acquire_owned().ok()
+    }
+}
+
 #[cfg(test)]
 impl Candidates {
+    /// Simulate a full lookup pool while exercising the public router.
+    pub(crate) fn fill_lookup_pool(&self) -> Option<OwnedSemaphorePermit> {
+        let count = u32::try_from(MAX_CANDIDATES).ok()?;
+        Arc::clone(&self.lookups).try_acquire_many_owned(count).ok()
+    }
+
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
         self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
@@ -323,15 +336,19 @@ pub(crate) async fn schedule(state: &AppState, github: GitHubDeps, evt: PullRequ
         number: evt.number,
         sha: evt.pull_request.head.sha,
     };
-    enqueue(
+    if !enqueue(
         Arc::clone(&state.metrics),
         github,
         revision,
         evt.installation.id,
         force,
         retry,
+        Instant::now(),
     )
-    .await;
+    .await
+    {
+        tracing::warn!("GitHub review readiness queue is full");
+    }
 }
 
 /// Resolve the current PR head off the HTTP path; comments do not name a review revision.
@@ -341,16 +358,13 @@ pub(crate) fn schedule_comment(
     repository: &WebhookRepository,
     number: u64,
     installation: InstallationRef,
+    permit: OwnedSemaphorePermit,
 ) {
     if !is_safe_repo_path_segment(&repository.owner.login)
         || !is_safe_repo_path_segment(&repository.name)
     {
         return;
     }
-    let Ok(permit) = Arc::clone(&github.review_candidates.lookups).try_acquire_owned() else {
-        tracing::warn!(pr = number, "GitHub follow-up head lookup queue is full");
-        return;
-    };
     let metrics = Arc::clone(&state.metrics);
     let mut revision = Revision {
         owner: repository.owner.login.clone(),
@@ -360,26 +374,63 @@ pub(crate) fn schedule_comment(
     };
     tokio::spawn(async move {
         let _permit = permit;
-        let live = timeout(API_TIMEOUT, async {
-            github
-                .host
-                .remember_installation(&revision.owner, &revision.repo, installation.id)
-                .await;
-            fetch_pr(&github, &revision).await
-        })
-        .await;
-        if let Ok(Ok(pr)) = live {
-            if pr.state == "open" {
-                revision.sha = pr.head.sha;
-                enqueue(metrics, github, revision, installation.id, true, true).await;
+        let started = Instant::now();
+        let mut delay = SETTLE;
+        github
+            .host
+            .remember_installation(&revision.owner, &revision.repo, installation.id)
+            .await;
+        loop {
+            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(pr = number, "GitHub comment admission expired");
+                break;
             }
-        } else {
-            tracing::warn!(
-                pr = number,
-                "Could not resolve current GitHub follow-up head"
-            );
+            match timeout(API_TIMEOUT.min(remaining), fetch_pr(&github, &revision)).await {
+                Ok(Ok(pr)) if pr.state == "open" => {
+                    revision.sha = pr.head.sha;
+                    if enqueue(
+                        Arc::clone(&metrics),
+                        github.clone(),
+                        revision.clone(),
+                        installation.id,
+                        true,
+                        true,
+                        started,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => break,
+                Ok(Err(error)) if !retryable_comment_lookup(&error) => {
+                    tracing::debug!(%error, pr = number, "GitHub comment lookup rejected");
+                    break;
+                }
+                _ => {}
+            }
+            sleep(delay.min(WATCH_WINDOW.saturating_sub(started.elapsed()))).await;
+            delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
         }
     });
+}
+
+/// GitHub can also report exhausted rate limits as a forbidden response.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only HTTP status determines whether to retry"
+)]
+fn retryable_comment_lookup(error: &ar_github::Error) -> bool {
+    matches!(
+        error,
+        ar_github::Error::Http(_)
+            | ar_github::Error::Timeout(_)
+            | ar_github::Error::Api {
+                status: 403 | 408 | 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 /// Coalesce events naming the same revision until they can use a worker slot.
@@ -390,12 +441,13 @@ async fn enqueue(
     installation: u64,
     force: bool,
     retry: bool,
-) {
+    first_attempt: Instant,
+) -> bool {
     if !is_safe_repo_path_segment(&revision.owner)
         || !is_safe_repo_path_segment(&revision.repo)
         || !valid_sha(&revision.sha)
     {
-        return;
+        return true;
     }
     let pending_force = {
         let mut active = github.review_candidates.active.lock().await;
@@ -406,12 +458,10 @@ async fn enqueue(
             if retry {
                 pending.retry = Some(installation);
             }
-            return;
+            return true;
         }
         if active.len() >= MAX_CANDIDATES {
-            tracing::warn!(owner = %revision.owner, repo = %revision.repo, pr = revision.number,
-                "GitHub review readiness queue is full");
-            return;
+            return false;
         }
         let pending_force = Arc::new(AtomicBool::new(force));
         let _prior = active.insert(
@@ -425,6 +475,7 @@ async fn enqueue(
     };
     tokio::spawn(async move {
         let mut current_installation = installation;
+        let mut started = first_attempt;
         loop {
             let dispatched = watch(
                 &github,
@@ -432,6 +483,7 @@ async fn enqueue(
                 &revision,
                 current_installation,
                 &pending_force,
+                started,
             )
             .await;
             let mut active = github.review_candidates.active.lock().await;
@@ -442,12 +494,14 @@ async fn enqueue(
                 queued_installation.filter(|_| !dispatched || pending_force.load(Ordering::Relaxed))
             {
                 current_installation = next_installation;
+                started = Instant::now();
             } else {
                 active.remove(&revision);
                 break;
             }
         }
     });
+    true
 }
 
 /// Reject non-hex values before interpolating a SHA into an API path.
@@ -528,12 +582,12 @@ async fn watch(
     revision: &Revision,
     installation: u64,
     pending_force: &Arc<AtomicBool>,
+    started: Instant,
 ) -> bool {
     github
         .host
         .remember_installation(&revision.owner, &revision.repo, installation)
         .await;
-    let started = Instant::now();
     let Some(policy) = wait_for_policy(github, revision, started).await else {
         return false;
     };

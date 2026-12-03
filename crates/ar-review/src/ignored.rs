@@ -142,6 +142,17 @@ pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
             };
         }
     }
+    // Pure mode changes lack ---/+++ markers. Prefer identical paths for
+    // unquoted headers: a path can itself contain the apparent ` b/` separator.
+    if let Some(path) = header
+        .split_at_checked(header.len().div_euclid(2))
+        .and_then(|(preimage, postimage)| {
+            let path = preimage.strip_prefix("a/")?;
+            (postimage.strip_prefix(" b/") == Some(path)).then_some(path)
+        })
+    {
+        return Some(Cow::Borrowed(path));
+    }
     let token = header
         .rsplit_once(" \"b/")
         .or_else(|| header.rsplit_once(" b/"))?
@@ -151,6 +162,49 @@ pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
     } else {
         Some(Cow::Borrowed(token))
     }
+}
+
+/// Whether paired Git extended headers prove a rename or mode change.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn has_file_delta(section: &str) -> bool {
+    let mut old_path = None;
+    let mut new_path = None;
+    let mut old_mode = None;
+    let mut new_mode = None;
+    for line in section.lines().skip(1) {
+        if line.starts_with("@@ ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("Binary files ")
+            || line == "GIT binary patch"
+        {
+            break;
+        }
+        if let Some(token) = line.strip_prefix("rename from ") {
+            old_path = decode_path(token, "").filter(|path| !path.is_empty());
+        } else if let Some(token) = line.strip_prefix("rename to ") {
+            new_path = decode_path(token, "").filter(|path| !path.is_empty());
+        } else if let Some(mode) = line.strip_prefix("old mode ") {
+            old_mode = Some(mode).filter(|value| valid_git_mode(value));
+        } else if let Some(mode) = line.strip_prefix("new mode ") {
+            new_mode = Some(mode).filter(|value| valid_git_mode(value));
+        } else {
+            // Other extended headers do not establish a rename or mode change.
+        }
+    }
+    old_path.zip(new_path).is_some_and(|(old, new)| old != new)
+        || old_mode.zip(new_mode).is_some_and(|(old, new)| old != new)
+}
+
+/// Recognize Git's regular file permissions, symlink and gitlink modes.
+fn valid_git_mode(mode: &str) -> bool {
+    matches!(mode, "120000" | "160000")
+        || mode.strip_prefix("100").is_some_and(|bits| {
+            bits.len() == 3 && bits.bytes().all(|byte| octal_digit(byte).is_some())
+        })
 }
 
 /// Remove the diff prefix and decode quoting if Git used it.
@@ -308,6 +362,13 @@ diff --git a/vendor/x.go b/vendor/x.go
         // fall through and ignored_paths globs wouldn't match.
         let section = "diff --git \"a/My File.txt\" \"b/My File.txt\"\n";
         assert_eq!(extract_diff_path(section).as_deref(), Some("My File.txt"));
+    }
+
+    #[test]
+    fn extract_diff_path_handles_mode_change_with_separator_in_path() {
+        let section =
+            "diff --git a/tool b/run.sh b/tool b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert_eq!(extract_diff_path(section).as_deref(), Some("tool b/run.sh"));
     }
 
     #[test]

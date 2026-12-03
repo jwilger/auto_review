@@ -302,11 +302,12 @@ automatic_review:
 Open, synchronize, reopen, title and description edits, and new PR comments
 start admission. Forgejo delivers immediate inline replies through its PR
 comment event, the same event used for top-level PR comments. Subscribe to
-`pull_request_comment` as well as `pull_request` and `issue_comment`; for
-existing hooks, enable the PR comment event in Forgejo's webhook settings.
-Pending review comments are not visible until submitted, and a standalone
-review submission is not treated as a reply. Comments addressed to the bot
-continue through the chat command path.
+`pull_request_comment` and `pull_request_review` as well as `pull_request`
+and `issue_comment`. For existing hooks, enable the PR comment and PR review
+events in Forgejo's webhook settings. A human review submission can publish
+pending replies, so it triggers a recheck of the bot's existing threads; it
+is not itself treated as a reply. Comments addressed to the bot continue
+through the chat command path.
 
 The gateway checks the live PR and the same admission policy for follow-ups,
 even when the head SHA has not changed. No CI API is queried unless you add

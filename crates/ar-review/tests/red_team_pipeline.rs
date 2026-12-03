@@ -618,6 +618,117 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
     assert!(!labels.contains("nitpick"));
 }
 
+#[tokio::test]
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "exercise public review posting with a recording host and fail on fixture errors"
+)]
+async fn file_level_blocker_requires_proven_rename_or_mode_change() {
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Reasoning,
+        Arc::new(AlwaysSameProvider {
+            response: r#"{"summary":"Review","findings":[
+                {"path":"src/lib.rs","line_start":0,"side":"new","line_end":null,
+                 "severity":"error","title":"Build entry point breaks","category":"correctness",
+                 "message":"The file-level change breaks the build entry point."},
+                {"path":"src/lib.rs","line_start":0,"side":"new","line_end":null,
+                 "severity":"warning","title":"Review packaging rules","category":"correctness",
+                 "message":"Check the file-level change against packaging rules."},
+                {"path":"src/lib.rs","line_start":0,"side":"old","line_end":null,
+                 "severity":"error","message":"Invalid old side anchor."},
+                {"path":"src/lib.rs","line_start":0,"side":"new","line_end":1,
+                 "severity":"error","message":"Invalid range anchor."}
+            ]}"#,
+            calls: Mutex::new(0),
+        }),
+    );
+    let base_ref = ar_review::trusted_files::BaseRef {
+        name: "main".to_owned(),
+        sha: "base".to_owned(),
+    };
+    for (delta, blocks) in [
+        (
+            "similarity index 100%\nrename from src/old.rs\nrename to src/lib.rs\n",
+            true,
+        ),
+        ("old mode 100644\nnew mode 100755\n", true),
+        ("old mode 100644\nnew mode 100644\n", false),
+        ("old mode 100644\nnew mode banana\n", false),
+        ("new file mode 100644\n", false),
+        ("rename to src/lib.rs\n", false),
+        ("rename from src/lib.rs\nrename to src/lib.rs\n", false),
+        ("@@ -1 +1 @@\n-old mode 100644\n+new mode 100755\n", false),
+        ("", false),
+    ] {
+        let preimage = if delta.contains("rename from src/old.rs") {
+            "src/old.rs"
+        } else {
+            "src/lib.rs"
+        };
+        let diff = format!("diff --git a/{preimage} b/src/lib.rs\n{delta}");
+        let host = RecordingHost::default();
+        ar_review::review_pull_request(ar_review::ReviewArgs {
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "head",
+            base_ref: &base_ref,
+            pr_title: "fix: something",
+            pr_body: "body",
+            ignored_paths: &ar_review::GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: None,
+            diff_override: Some(&diff),
+            previous_review_sha: None,
+            verify_mode: ar_review::VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: ar_review::config::PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("review with a file-level anchor should post");
+
+        let reviews = host.posted_reviews.lock().expect("recording host lock");
+        assert_eq!(reviews.len(), 1, "{diff:?}");
+        let review = reviews.first().expect("one posted review");
+        assert_eq!(
+            review.event,
+            if blocks {
+                ar_forge::ReviewEvent::RequestChanges
+            } else {
+                ar_forge::ReviewEvent::Approved
+            },
+            "{diff:?}"
+        );
+        assert!(review.comments.is_empty(), "{diff:?}");
+        for text in [
+            "## File-level blockers",
+            "Blocking findings: 1.",
+            "Build entry point breaks",
+            "src/lib.rs",
+            "The file-level change breaks the build entry point.",
+            "Review packaging rules",
+        ] {
+            assert_eq!(review.body.contains(text), blocks, "{text:?} in {diff:?}");
+        }
+        for text in [
+            "Invalid old side anchor.",
+            "Invalid range anchor.",
+            "src/lib.rs:0",
+        ] {
+            assert!(!review.body.contains(text), "{text:?} in {diff:?}");
+        }
+    }
+}
+
 fn close_marker() -> String {
     format!("{FENCE_MARKER_PREFIX}END_UNTRUSTED_DATA nonce=\"{NONCE}\">>>")
 }
