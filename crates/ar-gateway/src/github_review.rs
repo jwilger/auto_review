@@ -11,6 +11,8 @@ use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
 use ar_github::{CheckProgress, InstallationRef, ReviewWaitEnd, WebhookRepository, WebhookUser};
+use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{CheckRequirement, GitHubAutomaticReview};
 use ar_review::load_repo_config_from_base;
@@ -196,7 +198,7 @@ enum Readiness {
     /// The revision no longer satisfies the live PR eligibility rules.
     Obsolete,
     /// Checks permit dispatch.
-    Ready(ReviewJob),
+    Ready(PreparedReview),
     /// Try again after backing off.
     Waiting,
 }
@@ -214,44 +216,53 @@ async fn admit(
     let candidate = revision.clone();
     let admission_policy = policy.clone();
     let pending_force = Arc::clone(follow_up);
+    let key = PrKey {
+        owner: revision.owner.clone(),
+        pr_number: revision.number,
+        repo: revision.repo.clone(),
+    };
     github
         .dispatcher
-        .dispatch_when_ready(Box::pin(async move {
-            let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
-            if remaining.is_zero() || notify.is_closed() {
-                return None;
-            }
-            // Consume follow-ups before the final metadata read. Later edits may
-            // not be in that snapshot; the watch will schedule another pass.
-            let force = pending_force.swap(false, Ordering::Relaxed);
-            let checked = timeout(API_TIMEOUT.min(remaining), async {
-                if load_policy(&gateway, &candidate).await?.as_ref() != Some(&admission_policy) {
-                    return Ok(Readiness::Obsolete);
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
+                if remaining.is_zero() || notify.is_closed() {
+                    return None;
                 }
-                reconcile(&gateway, &candidate, &admission_policy)
-                    .await
-                    .map_err(|error| {
-                        tracing::debug!(%error, "Could not confirm GitHub review admission");
-                    })
-            })
-            .await;
-            let (admission, job) = match checked {
-                Ok(Ok(Readiness::Ready(mut job))) => {
-                    job.force = force;
-                    (Admission::Dispatched, Some(job))
+                // Consume follow-ups before the final metadata read. Later edits may
+                // not be in that snapshot; the watch will schedule another pass.
+                let force = pending_force.swap(false, Ordering::Relaxed);
+                let checked = timeout(API_TIMEOUT.min(remaining), async {
+                    if load_policy(&gateway, &candidate).await?.as_ref() != Some(&admission_policy)
+                    {
+                        return Ok(Readiness::Obsolete);
+                    }
+                    reconcile(&gateway, &candidate, &admission_policy)
+                        .await
+                        .map_err(|error| {
+                            tracing::debug!(%error, "Could not confirm GitHub review admission");
+                        })
+                })
+                .await;
+                let (admission, job) = match checked {
+                    Ok(Ok(Readiness::Ready(mut review))) => {
+                        review.job.force = force;
+                        (Admission::Dispatched, Some(review))
+                    }
+                    Ok(Ok(Readiness::Obsolete)) => (Admission::Obsolete, None),
+                    _ => (Admission::Retry, None),
+                };
+                if force && job.is_none() {
+                    pending_force.store(true, Ordering::Relaxed);
                 }
-                Ok(Ok(Readiness::Obsolete)) => (Admission::Obsolete, None),
-                _ => (Admission::Retry, None),
-            };
-            if force && job.is_none() {
-                pending_force.store(true, Ordering::Relaxed);
-            }
-            if notify.send(admission).is_ok() {
-                job
-            } else {
-                None
-            }
-        }))
+                if notify.send(admission).is_ok() {
+                    job
+                } else {
+                    None
+                }
+            }),
+        )
         .await;
     let remaining = WATCH_WINDOW.saturating_sub(started.elapsed());
     match timeout(remaining, result).await {
@@ -335,16 +346,17 @@ fn readiness_from_pr(revision: &Revision, policy: &Policy, pr: PullRequestSummar
     if !policy.permits(&pr, revision) {
         return Readiness::Obsolete;
     }
-    Readiness::Ready(ReviewJob {
+    let job = ReviewJob {
         owner: revision.owner.clone(),
         repo: revision.repo.clone(),
         pr_number: revision.number,
         head_sha: revision.sha.clone(),
-        pr_title: pr.title,
-        pr_body: pr.body,
-        base_sha: Some(pr.base.sha),
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
         force: false,
-    })
+    };
+    Readiness::Ready(PreparedReview::new(job, pr))
 }
 
 /// Start one background watch for an eligible PR revision.

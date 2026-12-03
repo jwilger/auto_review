@@ -57,6 +57,14 @@ struct ReplyParent {
     in_reply_to_id: Option<u64>,
 }
 
+/// Clone GitHub webhook dependencies only when authentication is configured.
+fn configured_github(state: &AppState) -> Option<GitHubDeps> {
+    state
+        .github
+        .clone()
+        .filter(|github| !github.webhook_secret.is_empty())
+}
+
 /// `POST /webhooks/github`.
 ///
 /// 1. Applies the shared webhook rate limit.
@@ -68,7 +76,7 @@ struct ReplyParent {
 ///    their GitHub checks allow it.
 #[inline]
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(github) = state.github.clone() else {
+    let Some(github) = configured_github(&state) else {
         return reject(StatusCode::NOT_FOUND, "github webhooks not configured");
     };
 
@@ -367,6 +375,7 @@ mod tests {
     use alloc::sync::Arc;
     use ar_forge::{CommitStatus, CommitStatusState, ReviewHost as _};
     use ar_orchestrator::dispatcher::ReviewPreparation;
+    use ar_orchestrator::review_history::PrKey;
     use ar_orchestrator::{JobDispatcher, NoOpDispatcher, ReviewJob};
     use async_trait::async_trait;
     use axum::body::Body;
@@ -421,11 +430,11 @@ mod tests {
             self.seen.lock().unwrap().push(job);
         }
 
-        async fn dispatch_when_ready(&self, prepare: ReviewPreparation) {
+        async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
             self.queued.notify_one();
             self.slot.notified().await;
-            if let Some(job) = prepare.await {
-                self.dispatch(job).await;
+            if let Some(review) = prepare.await {
+                self.dispatch(review.job).await;
             }
         }
     }
@@ -1537,6 +1546,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn github_webhook_is_not_found_with_an_empty_secret() {
+        let mut github = github_deps("http://127.0.0.1:9", Arc::new(NoOpDispatcher));
+        github.webhook_secret = Arc::new(String::new());
+        let app = build_router(
+            AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(github),
+        );
+        let response = app
+            .oneshot(github_request("ping", br#"{"zen":"hi"}"#, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

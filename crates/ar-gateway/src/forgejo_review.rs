@@ -10,6 +10,8 @@ use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
 use ar_forgejo::{ActionJobProgress, Client, PullRequestEvent, ReviewWaitEnd};
+use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{AutomaticReview, CheckRequirement, ForgejoTrigger};
 use ar_review::load_repo_config_from_base;
@@ -300,7 +302,7 @@ enum Readiness {
     /// The candidate or policy no longer applies.
     Obsolete,
     /// A job constructed from live metadata.
-    Ready(ReviewJob),
+    Ready(PreparedReview),
     /// Allow another attempt within the watch window.
     Waiting,
 }
@@ -552,16 +554,17 @@ async fn reconcile(host: &Client, revision: &Revision, policy: &Policy) -> Resul
             return Ok(Readiness::Obsolete);
         }
     }
-    Ok(Readiness::Ready(ReviewJob {
+    let job = ReviewJob {
         owner: revision.owner.clone(),
         repo: revision.repo.clone(),
         pr_number: revision.number,
         head_sha: revision.sha.clone(),
-        pr_title: pr.title,
-        pr_body: pr.body,
-        base_sha: Some(pr.base.sha),
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
         force: false,
-    }))
+    };
+    Ok(Readiness::Ready(PreparedReview::new(job, pr)))
 }
 
 /// Reconcile once more under worker admission and report the outcome to the watch.
@@ -579,47 +582,55 @@ async fn admit(
     let worker_policy = policy.clone();
     let pending_force = Arc::clone(follow_up);
     let (notify, result) = oneshot::channel();
+    let key = PrKey {
+        owner: revision.owner.clone(),
+        pr_number: revision.number,
+        repo: revision.repo.clone(),
+    };
     state
         .dispatcher
-        .dispatch_when_ready(Box::pin(async move {
-            if notify.is_closed() || Instant::now() >= deadline {
-                return None;
-            }
-            // Later edits may not be in the final snapshot; keep them pending.
-            let force = pending_force.swap(false, Ordering::Relaxed);
-            let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
-                // A switch back to CI (or any changed policy) invalidates an old watch.
-                if load_policy(&worker_host, &worker_triggers, &worker_revision)
-                    .await?
-                    .as_ref()
-                    != Some(&worker_policy)
-                {
-                    return Ok(Readiness::Obsolete);
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                if notify.is_closed() || Instant::now() >= deadline {
+                    return None;
                 }
-                reconcile(&worker_host, &worker_revision, &worker_policy).await
-            })
-            .await;
-            let outcome = match checked {
-                Ok(Ok(readiness)) => readiness,
-                _ => Readiness::Waiting,
-            };
-            match outcome {
-                Readiness::Ready(mut job) => {
-                    job.force = force;
-                    notify
-                        .send(Readiness::Ready(job.clone()))
-                        .ok()
-                        .map(|()| job)
-                }
-                Readiness::Obsolete | Readiness::Waiting => {
-                    if force {
-                        pending_force.store(true, Ordering::Relaxed);
+                // Later edits may not be in the final snapshot; keep them pending.
+                let force = pending_force.swap(false, Ordering::Relaxed);
+                let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
+                    // A switch back to CI (or any changed policy) invalidates an old watch.
+                    if load_policy(&worker_host, &worker_triggers, &worker_revision)
+                        .await?
+                        .as_ref()
+                        != Some(&worker_policy)
+                    {
+                        return Ok(Readiness::Obsolete);
                     }
-                    let _closed = notify.send(outcome);
-                    None
+                    reconcile(&worker_host, &worker_revision, &worker_policy).await
+                })
+                .await;
+                let outcome = match checked {
+                    Ok(Ok(readiness)) => readiness,
+                    _ => Readiness::Waiting,
+                };
+                match outcome {
+                    Readiness::Ready(mut review) => {
+                        review.job.force = force;
+                        notify
+                            .send(Readiness::Ready(review.clone()))
+                            .ok()
+                            .map(|()| review)
+                    }
+                    Readiness::Obsolete | Readiness::Waiting => {
+                        if force {
+                            pending_force.store(true, Ordering::Relaxed);
+                        }
+                        let _closed = notify.send(outcome);
+                        None
+                    }
                 }
-            }
-        }))
+            }),
+        )
         .await;
     match timeout(remaining(deadline), result).await {
         Ok(Ok(outcome)) => outcome,

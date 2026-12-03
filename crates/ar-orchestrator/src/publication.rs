@@ -26,14 +26,9 @@ impl<'snapshot> PublicationHost<'snapshot> {
         }
         let live = self.host.get_pull_request(owner, repo, pr_number).await?;
         let expected = self.snapshot;
-        if live.head.sha == expected.head.sha
-            && live.head.ref_name == expected.head.ref_name
-            && live.base.sha == expected.base.sha
-            && live.base.ref_name == expected.base.ref_name
+        if same_admission_state(expected, &live)
             && live.title == expected.title
             && live.body == expected.body
-            && live.state == expected.state
-            && live.draft == expected.draft
         {
             Ok(())
         } else {
@@ -188,4 +183,14 @@ impl ReviewHost for PublicationHost<'_> {
             .update_pull_request(owner, repo, pr_number, title, body)
             .await
     }
+}
+
+/// PR attributes that must not drift between successful admission and review.
+pub fn same_admission_state(expected: &PullRequestSummary, live: &PullRequestSummary) -> bool {
+    live.head.sha == expected.head.sha
+        && live.head.ref_name == expected.head.ref_name
+        && live.base.sha == expected.base.sha
+        && live.base.ref_name == expected.base.ref_name
+        && live.state == expected.state
+        && live.draft == expected.draft
 }

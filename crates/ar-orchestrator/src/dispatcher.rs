@@ -1,7 +1,7 @@
-use crate::publication::PublicationHost;
+use crate::publication::{same_admission_state, PublicationHost};
 use crate::review_history::{InMemoryReviewHistory, PrKey, ReviewHistory};
 use alloc::sync::{Arc, Weak};
-use ar_forge::ReviewHost;
+use ar_forge::{PullRequestSummary, ReviewHost};
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
 use ar_index::{LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
@@ -127,6 +127,15 @@ pub struct ReviewJob {
 }
 
 impl ReviewJob {
+    /// Identity used by the PR queue and review history.
+    fn pr_key(&self) -> PrKey {
+        PrKey {
+            owner: self.owner.clone(),
+            pr_number: self.pr_number,
+            repo: self.repo.clone(),
+        }
+    }
+
     /// Learnings scope of the reviewed repository: the lowercased
     /// `owner/repo`, so a mixed-case job still finds its learnings.
     #[inline]
@@ -152,8 +161,33 @@ impl From<&PullRequestEvent> for ReviewJob {
     }
 }
 
+/// A job and the exact PR snapshot that passed admission.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PreparedReview {
+    /// Review inputs, including whether this is a forced follow-up.
+    pub job: ReviewJob,
+    /// PR state observed by the admission checks.
+    pub snapshot: Box<PullRequestSummary>,
+}
+
+impl PreparedReview {
+    /// Bind a job to the snapshot used for its policy and readiness checks.
+    #[inline]
+    #[must_use = "the bound review must be passed to the dispatcher"]
+    pub fn new(job: ReviewJob, snapshot: PullRequestSummary) -> Self {
+        Self {
+            job,
+            snapshot: Box::new(snapshot),
+        }
+    }
+}
+
 /// Resolves a job at worker admission, or returns `None` to skip it.
-pub type ReviewPreparation = Pin<Box<dyn Future<Output = Option<ReviewJob>> + Send>>;
+pub type ReviewPreparation = Pin<Box<dyn Future<Output = Option<PreparedReview>> + Send>>;
+
+/// Direct requests intentionally use current PR metadata without automatic admission.
+type ReviewInput = (ReviewJob, Option<Box<PullRequestSummary>>);
 
 /// Hands a [`ReviewJob`] off for processing. The webhook handler calls
 /// `dispatch` and returns immediately; the actual review may run for
@@ -167,11 +201,12 @@ pub type ReviewPreparation = Pin<Box<dyn Future<Output = Option<ReviewJob>> + Se
 pub trait JobDispatcher: Send + Sync {
     async fn dispatch(&self, job: ReviewJob);
 
-    /// Prepare a job immediately before a worker accepts it.
+    /// Prepare a job immediately before a worker accepts it. `key` identifies
+    /// the PR before admission and must match the prepared job.
     #[inline]
-    async fn dispatch_when_ready(&self, prepare: ReviewPreparation) {
-        if let Some(job) = prepare.await {
-            self.dispatch(job).await;
+    async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
+        if let Some(review) = prepare.await {
+            self.dispatch(review.job).await;
         }
     }
 }
@@ -235,6 +270,22 @@ impl InlineDispatcher {
         }
     }
 
+    /// Run to completion with the supplied admission snapshot, if any.
+    async fn run(&self, input: ReviewInput) {
+        run_review_input(
+            self.host.as_ref(),
+            &self.llm,
+            "",
+            "",
+            self.history.as_ref(),
+            self.learnings.as_deref(),
+            self.vector_store.as_deref(),
+            self.observer.as_deref(),
+            input,
+        )
+        .await;
+    }
+
     /// Replace the default in-memory history.
     #[inline]
     #[must_use = "builder method: returns the updated dispatcher and does nothing if dropped"]
@@ -272,18 +323,14 @@ impl InlineDispatcher {
 impl JobDispatcher for InlineDispatcher {
     #[inline]
     async fn dispatch(&self, job: ReviewJob) {
-        run_review_job(
-            self.host.as_ref(),
-            &self.llm,
-            "",
-            "",
-            self.history.as_ref(),
-            self.learnings.as_deref(),
-            self.vector_store.as_deref(),
-            self.observer.as_deref(),
-            job,
-        )
-        .await;
+        self.run((job, None)).await;
+    }
+
+    #[inline]
+    async fn dispatch_when_ready(&self, _key: PrKey, prepare: ReviewPreparation) {
+        if let Some(review) = prepare.await {
+            self.run((review.job, Some(review.snapshot))).await;
+        }
     }
 }
 
@@ -304,12 +351,9 @@ struct PrReviewQueue {
 
 impl PrReviewQueues {
     /// Reuse a queue while any worker for the same pull request still holds it.
-    fn queue(self: &Arc<Self>, job: &ReviewJob) -> Arc<PrReviewQueue> {
-        let key = PrKey {
-            owner: job.owner.to_ascii_lowercase(),
-            repo: job.repo.to_ascii_lowercase(),
-            pr_number: job.pr_number,
-        };
+    fn queue(self: &Arc<Self>, mut key: PrKey) -> Arc<PrReviewQueue> {
+        key.owner.make_ascii_lowercase();
+        key.repo.make_ascii_lowercase();
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(queue) = queues.get(&key).and_then(Weak::upgrade) {
             return queue;
@@ -382,6 +426,111 @@ pub struct SpawningDispatcher {
 }
 
 impl SpawningDispatcher {
+    /// Queue by PR before consuming worker capacity or checking eligibility.
+    fn enqueue(
+        &self,
+        key: PrKey,
+        prepare: impl Future<Output = Option<ReviewInput>> + Send + 'static,
+    ) {
+        let forgejo = Arc::clone(&self.host);
+        let llm = Arc::clone(&self.llm);
+        let base = Arc::clone(&self.forgejo_base);
+        let token = Arc::clone(&self.forgejo_token);
+        let history = Arc::clone(&self.history);
+        let learnings = self.learnings.clone();
+        let vector_store = self.vector_store.clone();
+        let observer = self.observer.clone();
+        let concurrency_limit = self.concurrency_limit.clone();
+        let pr_queues = Arc::clone(&self.pr_queues);
+        // Outer spawn returns immediately so the webhook handler can ack.
+        // Inner spawn runs the actual review; the outer awaits the inner's
+        // JoinHandle so panics or cancellations get logged AND surface to
+        // the PR as a failure status — silent crashes make ops debugging
+        // miserable.
+        tokio::spawn(async move {
+            let queue = pr_queues.queue(key.clone());
+            // Hold the lock through admission, publication and its panic-status
+            // fallback. Jobs queued behind this PR don't tie up a worker.
+            let _pr_guard = queue.lock.lock().await;
+            let _permit =
+                acquire_review_permit(concurrency_limit.as_ref(), observer.as_deref()).await;
+            let Some(input) = prepare.await else {
+                return;
+            };
+            let job = &input.0;
+            if job.pr_number != key.pr_number
+                || !job.owner.eq_ignore_ascii_case(&key.owner)
+                || !job.repo.eq_ignore_ascii_case(&key.repo)
+            {
+                tracing::error!(?key, "prepared job does not match its PR queue");
+                return;
+            }
+            let repo = format!("{}/{}", job.owner, job.repo);
+            let pr = job.pr_number;
+            let owner_for_status = job.owner.clone();
+            let repo_for_status = job.repo.clone();
+            let sha_for_status = job.head_sha.clone();
+            let forgejo_for_status = Arc::clone(&forgejo);
+            let observer_for_panic = observer.clone();
+            let panic_started = Instant::now();
+            let inner = tokio::spawn(async move {
+                run_review_input(
+                    forgejo.as_ref(),
+                    &llm,
+                    &base,
+                    &token,
+                    history.as_ref(),
+                    learnings.as_deref(),
+                    vector_store.as_deref(),
+                    observer.as_deref(),
+                    input,
+                )
+                .await;
+            });
+            if let Err(err) = inner.await {
+                tracing::error!(
+                    repo,
+                    pr,
+                    error = %err,
+                    "review task panicked or was cancelled"
+                );
+                // Without this observation, a panic mid-review would
+                // tick `reviews_started_total` but never tick any of
+                // the `reviews_failed_*` / `reviews_succeeded` /
+                // `reviews_skipped_*` counters — operators would see
+                // started/completed counts that don't add up. Bucket
+                // the panic under a stable "panic" class so dashboards
+                // can alert on it independently of the four ReviewError
+                // variants.
+                if let Some(obs) = observer_for_panic.as_deref() {
+                    obs.record(ReviewObservation::Failed {
+                        duration: panic_started.elapsed(),
+                        error_class: "panic",
+                    });
+                }
+                // Best-effort failure-status post; if this fails too, we
+                // log and give up.
+                let status = CommitStatus {
+                    state: CommitStatusState::Error,
+                    target_url: String::new(),
+                    description: "auto_review crashed; check logs".into(),
+                    context: STATUS_CONTEXT.into(),
+                };
+                if let Err(post_err) = forgejo_for_status
+                    .post_commit_status(
+                        &owner_for_status,
+                        &repo_for_status,
+                        &sha_for_status,
+                        &status,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %post_err, "failed to post crash status");
+                }
+            }
+        });
+    }
+
     /// Dispatcher over a Forgejo client.
     #[inline]
     pub fn new(
@@ -476,110 +625,15 @@ impl SpawningDispatcher {
 impl JobDispatcher for SpawningDispatcher {
     #[inline]
     async fn dispatch(&self, job: ReviewJob) {
-        self.dispatch_when_ready(Box::pin(ready(Some(job)))).await;
+        self.enqueue(job.pr_key(), ready(Some((job, None))));
     }
 
     #[inline]
-    async fn dispatch_when_ready(&self, prepare: ReviewPreparation) {
-        let forgejo = Arc::clone(&self.host);
-        let llm = Arc::clone(&self.llm);
-        let base = Arc::clone(&self.forgejo_base);
-        let token = Arc::clone(&self.forgejo_token);
-        let history = Arc::clone(&self.history);
-        let learnings = self.learnings.clone();
-        let vector_store = self.vector_store.clone();
-        let observer = self.observer.clone();
-        let concurrency_limit = self.concurrency_limit.clone();
-        let pr_queues = Arc::clone(&self.pr_queues);
-        // Outer spawn returns immediately so the webhook handler can ack.
-        // Inner spawn runs the actual review; the outer awaits the inner's
-        // JoinHandle so panics or cancellations get logged AND surface to
-        // the PR as a failure status — silent crashes make ops debugging
-        // miserable.
-        tokio::spawn(async move {
-            let mut queue_observer = observer.as_deref();
-            let permit =
-                acquire_review_permit(concurrency_limit.as_ref(), &mut queue_observer).await;
-            let Some(job) = prepare.await else {
-                return;
-            };
-            let queue = pr_queues.queue(&job);
-            // Preparation runs under worker admission, but a job waiting
-            // behind the same PR must not tie up a worker that another PR
-            // could use. Hold the PR lock through the whole inner job and
-            // its panic-status fallback.
-            let (_pr_guard, _permit) = if let Ok(guard) = queue.lock.try_lock() {
-                (guard, permit)
-            } else {
-                drop(permit);
-                let guard = queue.lock.lock().await;
-                let resumed_permit =
-                    acquire_review_permit(concurrency_limit.as_ref(), &mut queue_observer).await;
-                (guard, resumed_permit)
-            };
-            let repo = format!("{}/{}", job.owner, job.repo);
-            let pr = job.pr_number;
-            let owner_for_status = job.owner.clone();
-            let repo_for_status = job.repo.clone();
-            let sha_for_status = job.head_sha.clone();
-            let forgejo_for_status = Arc::clone(&forgejo);
-            let observer_for_panic = observer.clone();
-            let panic_started = Instant::now();
-            let inner = tokio::spawn(async move {
-                run_review_job(
-                    forgejo.as_ref(),
-                    &llm,
-                    &base,
-                    &token,
-                    history.as_ref(),
-                    learnings.as_deref(),
-                    vector_store.as_deref(),
-                    observer.as_deref(),
-                    job,
-                )
-                .await;
-            });
-            if let Err(err) = inner.await {
-                tracing::error!(
-                    repo,
-                    pr,
-                    error = %err,
-                    "review task panicked or was cancelled"
-                );
-                // Without this observation, a panic mid-review would
-                // tick `reviews_started_total` but never tick any of
-                // the `reviews_failed_*` / `reviews_succeeded` /
-                // `reviews_skipped_*` counters — operators would see
-                // started/completed counts that don't add up. Bucket
-                // the panic under a stable "panic" class so dashboards
-                // can alert on it independently of the four ReviewError
-                // variants.
-                if let Some(obs) = observer_for_panic.as_deref() {
-                    obs.record(ReviewObservation::Failed {
-                        duration: panic_started.elapsed(),
-                        error_class: "panic",
-                    });
-                }
-                // Best-effort failure-status post; if this fails too, we
-                // log and give up.
-                let status = CommitStatus {
-                    state: CommitStatusState::Error,
-                    target_url: String::new(),
-                    description: "auto_review crashed; check logs".into(),
-                    context: STATUS_CONTEXT.into(),
-                };
-                if let Err(post_err) = forgejo_for_status
-                    .post_commit_status(
-                        &owner_for_status,
-                        &repo_for_status,
-                        &sha_for_status,
-                        &status,
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %post_err, "failed to post crash status");
-                }
-            }
+    async fn dispatch_when_ready(&self, key: PrKey, prepare: ReviewPreparation) {
+        self.enqueue(key, async move {
+            prepare
+                .await
+                .map(|review| (review.job, Some(review.snapshot)))
         });
     }
 }
@@ -651,13 +705,6 @@ struct WorkspacePrepOutput {
     reason = "public entry point that ar-cli (commands) and both dispatchers call positionally; \
               bundling the parameters into a struct changes its signature"
 )]
-#[expect(
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    reason = "the job's ordered early exits (same SHA, PR fetch, triage, disabled config) each \
-              post a status and an observation in a fixed sequence that dashboards rely on; \
-              keeping them in one function keeps that order visible"
-)]
 #[inline]
 pub async fn run_review_job(
     forgejo: &dyn ReviewHost,
@@ -670,17 +717,45 @@ pub async fn run_review_job(
     observer: Option<&dyn ReviewObserver>,
     job: ReviewJob,
 ) {
+    run_review_input(
+        forgejo,
+        llm,
+        forgejo_base,
+        forgejo_token,
+        history,
+        learnings,
+        vector_store,
+        observer,
+        (job, None),
+    )
+    .await;
+}
+
+/// Run the dispatched job, rejecting any drift from its admitted PR state.
+#[expect(
+    clippy::cognitive_complexity,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "keep the existing review inputs and ordered status/observation exits together"
+)]
+async fn run_review_input(
+    forgejo: &dyn ReviewHost,
+    llm: &LlmRouter,
+    forgejo_base: &str,
+    forgejo_token: &str,
+    history: &dyn ReviewHistory,
+    learnings: Option<&dyn LearningsStore>,
+    vector_store: Option<&dyn VectorStore>,
+    observer: Option<&dyn ReviewObserver>,
+    (job, admission): ReviewInput,
+) {
     let started_at = Instant::now();
     let observe = |observation: ReviewObservation| {
         if let Some(obs) = observer {
             obs.record(observation);
         }
     };
-    let pr_key = PrKey {
-        owner: job.owner.clone(),
-        pr_number: job.pr_number,
-        repo: job.repo.clone(),
-    };
+    let pr_key = job.pr_key();
     let last_reviewed_sha = match history.last_reviewed(&pr_key).await {
         Ok(sha) => sha,
         Err(err) => {
@@ -721,13 +796,21 @@ pub async fn run_review_job(
         }
     }
 
-    // Queued preparation can run before the per-PR lock. Admit the current
-    // snapshot here, under the lock for spawned jobs, not the queued metadata.
+    // Use live metadata, but do not adopt policy-relevant changes that
+    // occurred after admission.
     let snapshot = match forgejo
         .get_pull_request(&job.owner, &job.repo, job.pr_number)
         .await
     {
-        Ok(pr) if pr.state.eq_ignore_ascii_case("open") && pr.head.sha == job.head_sha => pr,
+        Ok(pr)
+            if pr.state.eq_ignore_ascii_case("open")
+                && pr.head.sha == job.head_sha
+                && admission
+                    .as_deref()
+                    .is_none_or(|expected| same_admission_state(expected, &pr)) =>
+        {
+            pr
+        }
         Ok(_) => {
             tracing::info!(pr = job.pr_number, sha = %job.head_sha, "skipping closed or superseded pull request");
             observe(ReviewObservation::Skipped { reason: "stale_pr" });
@@ -999,12 +1082,12 @@ pub async fn run_review_job(
 /// Acquire worker capacity, recording at most one queue wait for this job.
 async fn acquire_review_permit(
     limit: Option<&Arc<Semaphore>>,
-    queue_observer: &mut Option<&dyn ReviewObserver>,
+    queue_observer: Option<&dyn ReviewObserver>,
 ) -> Option<OwnedSemaphorePermit> {
     let sem = limit?;
     // Best-effort metric: permit availability can change before acquire.
     if sem.available_permits() == 0 {
-        if let Some(obs) = queue_observer.take() {
+        if let Some(obs) = queue_observer {
             obs.record(ReviewObservation::QueueWait);
         }
     }
@@ -4154,12 +4237,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[test]
     fn pr_review_queue_is_removed_after_the_last_worker_leaves() {
         let queues = Arc::new(PrReviewQueues::default());
-        let job = job_at("head");
-        let first = queues.queue(&job);
-        let next = queues.queue(&ReviewJob {
-            owner: job.owner.to_ascii_uppercase(),
-            repo: job.repo.to_ascii_uppercase(),
-            ..job
+        let key = job_at("head").pr_key();
+        let first = queues.queue(key.clone());
+        let next = queues.queue(PrKey {
+            owner: key.owner.to_ascii_uppercase(),
+            repo: key.repo.to_ascii_uppercase(),
+            ..key
         });
         assert!(Arc::ptr_eq(&first, &next));
         drop(first);
@@ -4175,7 +4258,6 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     )]
     async fn spawned_follow_up_publishes_after_the_first_review_without_blocking_another_pr() {
         use ar_forge::ReviewEvent;
-        use tokio::sync::oneshot;
         use tokio::time::timeout;
 
         let deadline = Duration::from_secs(10);
@@ -4215,20 +4297,26 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .expect("first review reached publication");
 
-        let (prepared, preparation_done) = oneshot::channel();
+        let queue = dispatcher.pr_queues.queue(job.pr_key());
         let follow_up = ReviewJob {
             force: true,
             base_sha: Some(pr.head_sha.clone()),
             ..job.clone()
         };
+        let worker_host = Arc::clone(&host);
         dispatcher
-            .clone()
-            .dispatch_when_ready(Box::pin(async move {
-                prepared.send(()).unwrap();
-                Some(follow_up)
-            }))
+            .dispatch_when_ready(
+                job.pr_key(),
+                Box::pin(async move {
+                    let snapshot = worker_host
+                        .get_pull_request(&follow_up.owner, &follow_up.repo, number)
+                        .await
+                        .unwrap();
+                    Some(PreparedReview::new(follow_up, snapshot))
+                }),
+            )
             .await;
-        timeout(deadline, preparation_done).await.unwrap().unwrap();
+        wait_for_queue_users(&queue, 3).await;
 
         let other_number = number + 1;
         dispatcher
@@ -4297,6 +4385,120 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
 
+    async fn wait_for_queue_users(queue: &Arc<PrReviewQueue>, users: usize) {
+        use tokio::task::yield_now;
+        use tokio::time::timeout;
+
+        timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(queue) != users {
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("dispatcher did not reach the expected queue state");
+    }
+
+    #[tokio::test]
+    async fn queued_review_rechecks_policy_after_same_head_retarget() {
+        use tokio::sync::oneshot;
+
+        let job = job_at("not-a-sha");
+        let host = Arc::new(RecordingReviewHost::default().with_pr_head_sha(&job.head_sha));
+        let provider = Arc::new(CannedProvider::new(vec![]));
+        let dispatcher = SpawningDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(provider)),
+            "",
+            "",
+        )
+        .with_concurrency_limit(1);
+        let queue = dispatcher.pr_queues.queue(job.pr_key());
+        let mut live = host
+            .get_pull_request(&job.owner, &job.repo, job.pr_number)
+            .await
+            .unwrap();
+        let allowed_base = live.base.ref_name.clone();
+        // Deliberately hold the async PR lock while the dispatcher queues the job.
+        let guard = queue.lock.try_lock().unwrap();
+        let worker_host = Arc::clone(&host);
+        let (observed, base_checked) = oneshot::channel();
+        dispatcher
+            .dispatch_when_ready(
+                job.pr_key(),
+                Box::pin(async move {
+                    let snapshot = worker_host
+                        .get_pull_request(&job.owner, &job.repo, job.pr_number)
+                        .await
+                        .unwrap();
+                    let eligible = snapshot.base.ref_name == allowed_base;
+                    observed.send(snapshot.base.ref_name.clone()).unwrap();
+                    eligible.then(|| PreparedReview::new(job, snapshot))
+                }),
+            )
+            .await;
+        wait_for_queue_users(&queue, 2).await;
+        live.base.ref_name = "release".into();
+        *host.pr_snapshot_override.lock().unwrap() = Some(live);
+        drop(guard);
+        wait_for_queue_users(&queue, 1).await;
+
+        assert!(
+            host.review_requests.lock().unwrap().is_empty(),
+            "posted a review for the disallowed base"
+        );
+        assert_eq!(base_checked.await.unwrap(), "release");
+    }
+
+    #[tokio::test]
+    async fn dispatched_review_refuses_pr_changed_after_policy_checks() {
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let job = job_at("not-a-sha");
+        let host = Arc::new(RecordingReviewHost::default().with_pr_head_sha(&job.head_sha));
+        let dispatcher = SpawningDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(Arc::new(CannedProvider::new(vec![])))),
+            "",
+            "",
+        );
+        let queue = dispatcher.pr_queues.queue(job.pr_key());
+        let worker_host = Arc::clone(&host);
+        let (checked, checks_done) = oneshot::channel();
+        dispatcher
+            .dispatch_when_ready(
+                job.pr_key(),
+                Box::pin(async move {
+                    let snapshot = worker_host
+                        .get_pull_request(&job.owner, &job.repo, job.pr_number)
+                        .await
+                        .unwrap();
+                    assert_eq!(snapshot.base.ref_name, "trunk");
+                    // The retarget happens after successful checks but before the worker fetch.
+                    let mut live = snapshot.clone();
+                    live.base.ref_name = "release".into();
+                    *worker_host.pr_snapshot_override.lock().unwrap() = Some(live);
+                    checked.send(()).unwrap();
+                    Some(PreparedReview::new(job, snapshot))
+                }),
+            )
+            .await;
+        timeout(Duration::from_secs(10), checks_done)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_queue_users(&queue, 1).await;
+
+        assert!(
+            host.review_requests.lock().unwrap().is_empty(),
+            "posted a review after admission became stale"
+        );
+        assert!(
+            host.status_requests.lock().unwrap().is_empty(),
+            "started a review after admission became stale"
+        );
+    }
+
     #[tokio::test]
     async fn prepares_review_only_after_worker_admission() {
         use tokio::sync::oneshot;
@@ -4310,10 +4512,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let permit = semaphore.acquire().await.unwrap();
         let (prepared, mut notification) = oneshot::channel();
         dispatcher
-            .dispatch_when_ready(Box::pin(async move {
-                prepared.send(()).unwrap();
-                None
-            }))
+            .dispatch_when_ready(
+                job_at("head").pr_key(),
+                Box::pin(async move {
+                    prepared.send(()).unwrap();
+                    None
+                }),
+            )
             .await;
         assert!(
             timeout(Duration::from_millis(25), &mut notification)

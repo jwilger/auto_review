@@ -8,6 +8,7 @@ use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_forge::PullRequestSummary;
 use ar_forgejo::webhook::{Comment, Issue, Repository};
 use ar_forgejo::{Client, IssueCommentAction, PullRequestAction, PullRequestEvent};
+use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use axum::body::Bytes;
@@ -531,15 +532,23 @@ pub async fn handle_ci_review(
     let worker_host = Arc::clone(host);
     let worker_triggers = Arc::clone(triggers);
     let metrics = Arc::clone(&state.metrics);
+    let key = PrKey {
+        owner: req.owner.clone(),
+        pr_number: req.pr_number,
+        repo: req.repo.clone(),
+    };
     state
         .dispatcher
-        .dispatch_when_ready(Box::pin(async move {
-            let job = prepare_ci_job(&worker_host, &worker_triggers, req).await;
-            if job.is_some() {
-                metrics.record_job_dispatched();
-            }
-            job
-        }))
+        .dispatch_when_ready(
+            key,
+            Box::pin(async move {
+                let job = prepare_ci_job(&worker_host, &worker_triggers, req).await;
+                if job.is_some() {
+                    metrics.record_job_dispatched();
+                }
+                job
+            }),
+        )
         .await;
     (StatusCode::ACCEPTED, "").into_response()
 }
@@ -549,7 +558,7 @@ async fn prepare_ci_job(
     host: &Client,
     triggers: &forgejo_review::TriggerHistory,
     req: CiReviewRequest,
-) -> Option<ReviewJob> {
+) -> Option<PreparedReview> {
     let pr: PullRequestSummary = host
         .get_pull_request(&req.owner, &req.repo, req.pr_number)
         .await
@@ -564,16 +573,17 @@ async fn prepare_ci_job(
     {
         return None;
     }
-    Some(ReviewJob {
+    let job = ReviewJob {
         owner: req.owner,
         repo: req.repo,
         pr_number: req.pr_number,
         head_sha: req.head_sha,
-        pr_title: pr.title,
-        pr_body: pr.body,
-        base_sha: Some(pr.base.sha),
+        pr_title: pr.title.clone(),
+        pr_body: pr.body.clone(),
+        base_sha: Some(pr.base.sha.clone()),
         force: req.force,
-    })
+    };
+    Some(PreparedReview::new(job, pr))
 }
 
 /// Checks that a repository owner or name is safe as a single path segment.
