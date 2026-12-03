@@ -898,6 +898,7 @@ fn redact_token(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ar_prompts::FindingSide;
     use std::env;
     use std::fs;
     use tokio::sync::Mutex as AsyncMutex;
@@ -1760,8 +1761,9 @@ line three of the renamed file\nline four of the renamed file\n";
         let finding = |path: &str, line_start: u32| ar_prompts::ReviewFinding {
             path: path.to_owned(),
             line_start,
+            side: FindingSide::New,
             line_end: None,
-            severity: ar_prompts::ReviewSeverity::Warning,
+            severity: ar_prompts::ReviewSeverity::Error,
             message: format!("finding on {path}"),
             title: String::new(),
             category: ar_prompts::FindingCategory::Correctness,

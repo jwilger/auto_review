@@ -1,5 +1,5 @@
 use ar_forgejo::ReviewEvent;
-use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use ar_review::output_to_review_request;
 
 #[test]
@@ -45,8 +45,9 @@ fn duplicate_severity_and_message_across_locations_posts_one_inline_comment() {
             ReviewFinding {
                 path: "src/first.rs".into(),
                 line_start: 12,
+                side: FindingSide::New,
                 line_end: None,
-                severity: ReviewSeverity::Warning,
+                severity: ReviewSeverity::Error,
                 message: duplicate_message.into(),
                 title: String::new(),
                 category: ar_prompts::FindingCategory::Correctness,
@@ -54,8 +55,9 @@ fn duplicate_severity_and_message_across_locations_posts_one_inline_comment() {
             ReviewFinding {
                 path: "src/second.rs".into(),
                 line_start: 34,
+                side: FindingSide::New,
                 line_end: None,
-                severity: ReviewSeverity::Warning,
+                severity: ReviewSeverity::Error,
                 message: duplicate_message.into(),
                 title: String::new(),
                 category: ar_prompts::FindingCategory::Correctness,

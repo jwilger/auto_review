@@ -27,7 +27,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use ar_prompts::{
-    fence_untrusted, render_review_prompt, validate_review_output, ReviewPromptInputs,
+    fence_untrusted, render_review_prompt, validate_review_output, FindingSide, ReviewPromptInputs,
     ReviewSeverity, FENCE_MARKER_PREFIX,
 };
 use ar_review::{cap_diff, output_to_review_request, DEFAULT_MAX_DIFF_BYTES};
@@ -235,6 +235,15 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(1)
     }
 
+    async fn unresolved_owned_review_threads(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        Ok(Vec::new())
+    }
+
     async fn update_pull_request(
         &self,
         _owner: &str,
@@ -386,6 +395,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         findings: vec![ar_prompts::ReviewFinding {
             path: "a.rs".into(),
             line_start: 1,
+            side: FindingSide::New,
             line_end: None,
             severity: ReviewSeverity::Note,
             message: "style nit".into(),
@@ -400,6 +410,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         findings: vec![ar_prompts::ReviewFinding {
             path: "a.rs".into(),
             line_start: 1,
+            side: FindingSide::New,
             line_end: None,
             severity: ReviewSeverity::Error,
             message: "SQL injection".into(),

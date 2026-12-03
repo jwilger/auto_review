@@ -7,7 +7,7 @@
   "properties": {
     "summary": {
       "type": "string",
-      "description": "One- to three-sentence overall assessment of the change, including whether it appears safe to merge."
+      "description": "One- to three-sentence overall assessment of the change, without an approval verdict (rendered separately)."
     },
     "walkthrough": {
       "type": "string",
@@ -23,7 +23,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "line_start", "line_end", "severity", "title", "category", "message"],
+        "required": ["path", "line_start", "side", "line_end", "severity", "title", "category", "message"],
         "properties": {
           "path": {
             "type": "string",
@@ -32,7 +32,12 @@
           "line_start": {
             "type": "integer",
             "minimum": 1,
-            "description": "1-based line number in the new file content."
+            "description": "1-based line of the causative edit on the selected side."
+          },
+          "side": {
+            "type": "string",
+            "enum": ["new", "old"],
+            "description": "Use new for lines in the head file, or old to anchor to a deleted line in the base file."
           },
           "line_end": {
             "type": ["integer", "null"],

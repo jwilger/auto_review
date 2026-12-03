@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod app_host;
+mod review_threads;
 pub mod webhook;
 
 #[expect(
@@ -429,6 +430,44 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .post_issue_comment(owner, repo, issue_number, body, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        thread: &ar_forge::OwnedReviewThread,
+    ) -> Result<(), ar_forge::HostError> {
+        crate::review_threads::ThreadClient::new(&self.client)
+            .resolve_review_thread(
+                owner,
+                repo,
+                pr_number,
+                thread,
+                &self.installation_token,
+                self.identity_timeout,
+            )
+            .await
+    }
+
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        crate::review_threads::ThreadClient::new(&self.client)
+            .owned_review_threads(
+                owner,
+                repo,
+                pr_number,
+                &self.installation_token,
+                self.identity_timeout,
+            )
+            .await
     }
 
     #[inline]

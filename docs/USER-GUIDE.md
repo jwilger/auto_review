@@ -26,12 +26,33 @@ The status badge `auto_review` on the commit reflects the result:
 the bot couldn't complete the review (LLM unhealable, etc.),
 **error** = transport-level failure (Forgejo / workspace).
 
-The bot **does not auto-merge or auto-close**. Every suggestion is
-advisory.
+The bot **does not auto-merge or auto-close**. Repository branch protection
+controls whether its review is required for merge.
 
 ## Reading inline comments
 
-Each finding renders with a severity icon and label:
+The review body states the verdict and counts the final blocking and
+non-blocking findings. A blocking pre-merge metadata check is listed separately.
+The bot requests changes for problems the PR introduces or worsens, not
+problems already present on the base branch. Unchanged code can still help
+explain a regression caused by a PR edit.
+
+Only blocking findings open inline review threads. Warnings and notes are listed
+under **Non-blocking suggestions** in the review summary, so they do not
+create conversations that the repository requires you to resolve.
+
+Reply in a blocking thread with a technical explanation if the finding does
+not apply, or push a fix. On the next review, the bot checks its own open
+blocking threads against the current diff and replies. It resolves them only
+when it can confirm the concern is addressed and the forge confirms resolution.
+Unresolved or unconfirmed bot threads prevent approval. The bot does not resolve
+or count other reviewers' threads. On GitHub and in Forgejo webhook mode, a
+title or description edit, new top-level PR comment, or inline reply can
+trigger this check again at the same commit, subject to the normal review
+admission rules. In Forgejo CI mode, use the configured CI trigger or an
+explicit `@<bot> re-review` to run another review.
+
+Each finding renders with a severity icon, label, and blocking status:
 
 | Icon | Meaning |
 |------|---------|
@@ -39,16 +60,16 @@ Each finding renders with a severity icon and label:
 | 🟡 **Warning** | Likely issue. Worth addressing but doesn't block. |
 | 💡 **Note** | Stylistic or low-confidence observation. Take or leave. |
 
-When the finding has a title, it follows the severity label in bold, then an
+When a finding has a title, it follows the blocking status in bold, then an
 em dash and the comment:
 
 ```text
-🟡 **Warning:** **Unchecked index** — …
+🟡 **Warning:** (non-blocking) **Unchecked index** — …
 ```
 
 The title is a short headline kept on one line. When a finding has no title,
 the bold title and dash are omitted and the comment follows the label
-directly (`🟡 **Warning:** …`).
+and blocking status directly (`🟡 **Warning:** (non-blocking) …`).
 
 Multi-line ranges render as `**Lines N–M:**` (after the title, when present)
 because Forgejo's inline-comment schema doesn't carry an end line.
@@ -117,7 +138,10 @@ The bot's findings are advisory. If you think a finding is wrong:
 
 When the bot is **requesting changes** and you want it to approve anyway, tell
 it so in a comment (e.g. "this is acceptable for a release PR, please approve").
-For the bot to override its own outstanding findings, two conditions must hold:
+The bot must first confirm that none of its blocking threads are open. Reply
+with evidence or push a fix to address those findings. For a remaining block
+that does not have an open thread (such as a metadata check), two conditions
+must hold:
 
 1. **You must be authorized.** Your Forgejo login must be listed in the repo's
    `.auto_review.yaml` under `override_approvers`. This is opt-in — if the list
@@ -134,10 +158,10 @@ For the bot to override its own outstanding findings, two conditions must hold:
 There's no "this comment is wrong" button. The right escalation is
 a guideline (durable), an authorized override (per-PR, recorded), or a reply.
 
-Forgejo currently does not expose a PAT-authenticated REST endpoint
-that marks inline review conversations resolved. Even when a finding
-is fixed, the bot cannot press the UI's **Resolve conversation** button
-for you; that action remains manual for a signed-in Forgejo user.
+Forgejo versions before 18 do not provide the native API required by the
+bot to verify thread state. On those versions, resolving a conversation in
+the web UI does not enable automatic approval. See the
+[operations guide](OPERATIONS.md#91-forgejo-review-comment-resolution-gap).
 
 ## Skipping the bot
 

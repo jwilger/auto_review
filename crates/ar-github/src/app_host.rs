@@ -509,6 +509,40 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        thread: &ar_forge::OwnedReviewThread,
+    ) -> Result<(), ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        crate::review_threads::ThreadClient::new(&self.client)
+            .resolve_review_thread(
+                owner,
+                repo,
+                pr_number,
+                thread,
+                &token,
+                self.identity_timeout,
+            )
+            .await
+    }
+
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        crate::review_threads::ThreadClient::new(&self.client)
+            .owned_review_threads(owner, repo, pr_number, &token, self.identity_timeout)
+            .await
+    }
+
+    #[inline]
     async fn update_pull_request(
         &self,
         owner: &str,

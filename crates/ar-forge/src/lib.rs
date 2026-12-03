@@ -70,6 +70,34 @@ impl HostCapabilities {
     }
 }
 
+/// An unresolved blocking thread whose root belongs to the authenticated bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwnedReviewThread {
+    /// Original blocker text.
+    pub finding: String,
+    /// Host-specific resolution identifier.
+    pub id: String,
+    /// Repository-relative path of the original finding.
+    pub path: String,
+    /// Thread replies, oldest first.
+    pub replies: Vec<String>,
+}
+
+impl OwnedReviewThread {
+    /// Construct a thread after validating root ownership and resolution state.
+    #[inline]
+    #[must_use = "the validated thread must be added to the inventory"]
+    pub fn new(id: String, path: String, finding: String, replies: Vec<String>) -> Self {
+        Self {
+            finding,
+            id,
+            path,
+            replies,
+        }
+    }
+}
+
 #[async_trait]
 pub trait ReviewHost: Send + Sync {
     /// Login of the account this host acts as, used to find the bot's own
@@ -238,6 +266,34 @@ pub trait ReviewHost: Send + Sync {
         Err(HostError::new(format!(
             "issue comments not available for {owner}/{repo}#{issue_number}"
         )))
+    }
+
+    /// Resolve a previously inventoried bot-owned thread. Return an error
+    /// if the mutation or ownership cannot be confirmed.
+    #[inline]
+    async fn resolve_owned_review_thread(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+        _thread: &OwnedReviewThread,
+    ) -> Result<(), HostError> {
+        Err(HostError::new(
+            "bot review thread resolution is unavailable",
+        ))
+    }
+
+    /// List all unresolved bot-owned blocking threads, or report why the
+    /// inventory could not be established. Implementations must not use
+    /// the configured mention login as proof of ownership.
+    #[inline]
+    async fn unresolved_owned_review_threads(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+    ) -> Result<Vec<OwnedReviewThread>, HostError> {
+        Err(HostError::new("bot review thread inventory is unavailable"))
     }
 
     async fn update_pull_request(

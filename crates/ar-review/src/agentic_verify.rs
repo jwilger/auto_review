@@ -26,8 +26,9 @@
 use crate::agent_loop::{run_agent_loop, LoopEnd, Toolbox};
 use crate::diff::{cap_for_prompt, CHEAP_TIER_DIFF_CAP};
 use crate::error::ReviewError;
+use crate::verify::Verification;
 use ar_llm::{Message, ModelTier, Router};
-use ar_prompts::{ReviewFinding, ReviewOutput};
+use ar_prompts::{ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
 use serde_json::json;
 use std::path::Path;
@@ -37,15 +38,11 @@ use std::path::Path;
 const DEFAULT_MAX_TURNS: usize = 5;
 
 /// System prompt for the agentic verifier: tool catalog and verdict rules.
-#[expect(
-    clippy::non_ascii_literal,
-    reason = "the prompt sent to the model contains an em dash; a raw string cannot hold the \
-              \\u{2014} escape, and rewriting it as an escaped string would hide the prompt text"
-)]
 const SYSTEM_PROMPT: &str = r#"You are an agentic verifier of code-review findings. You will receive
 one finding at a time, plus the unified diff that produced it. Your job
-is to decide whether the finding is corroborated by the actual code in
-the workspace — drop spurious findings, keep real ones.
+is to decide whether a PR edit introduces or worsens the reported problem.
+Unchanged code in the workspace can corroborate a regression caused by a PR
+edit. Drop findings that only describe a pre-existing problem.
 
 You can issue these tool calls (one per turn):
 
@@ -73,8 +70,10 @@ than false negatives (dropping real bugs).
 enum Verdict {
     /// The investigation contradicted the finding; drop it.
     Drop,
-    /// The finding stands (also the fail-open default).
+    /// The verifier corroborated the finding.
     Keep,
+    /// The investigation could not reach a verdict.
+    Uncertain,
 }
 
 /// JSON schema each agent turn must satisfy: one tool call or a verdict.
@@ -113,8 +112,26 @@ pub async fn verify_findings_agentic(
     workspace_path: &Path,
     diff: &str,
 ) -> Result<ReviewOutput, ReviewError> {
+    Ok(
+        verify_agentic_with_evidence(router, output, workspace_path, diff)
+            .await
+            .output,
+    )
+}
+
+/// Preserve the distinction between confirmed and unverified findings.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) async fn verify_agentic_with_evidence(
+    router: &Router,
+    output: ReviewOutput,
+    workspace_path: &Path,
+    diff: &str,
+) -> Verification {
     if router.provider(ModelTier::Cheap).is_err() || output.findings.is_empty() {
-        return Ok(output);
+        return Verification::unavailable(output);
     }
 
     let ReviewOutput {
@@ -126,9 +143,16 @@ pub async fn verify_findings_agentic(
 
     let mut kept: Vec<ReviewFinding> = Vec::with_capacity(findings.len());
     let mut dropped: usize = 0;
+    let mut uncertain = Vec::new();
     for finding in findings {
         match verify_one(router, &finding, workspace_path, diff, DEFAULT_MAX_TURNS).await {
             Verdict::Keep => kept.push(finding),
+            Verdict::Uncertain => {
+                if finding.severity == ReviewSeverity::Error {
+                    uncertain.push(finding.clone());
+                }
+                kept.push(finding);
+            }
             Verdict::Drop => dropped = dropped.saturating_add(1),
         }
     }
@@ -140,12 +164,15 @@ pub async fn verify_findings_agentic(
         );
     }
 
-    Ok(ReviewOutput {
-        summary,
-        walkthrough,
-        mermaid,
-        findings: kept,
-    })
+    Verification {
+        output: ReviewOutput {
+            summary,
+            walkthrough,
+            mermaid,
+            findings: kept,
+        },
+        uncertain,
+    }
 }
 
 /// Run the tool loop for one finding and map its end state to a verdict.
@@ -166,7 +193,7 @@ async fn verify_one(
         agent_action_schema(),
         &toolbox,
         max_turns,
-        |action| (action.tool == "verdict").then(|| action.keep.unwrap_or(true)),
+        |action| (action.tool == "verdict").then_some(action.keep).flatten(),
     )
     .await;
 
@@ -179,11 +206,11 @@ async fn verify_one(
                 line = finding.line_start,
                 "agentic verifier exhausted turn budget; keeping finding"
             );
-            Verdict::Keep
+            Verdict::Uncertain
         }
         LoopEnd::Failed(error) => {
             tracing::warn!(%error, "agentic verifier failed; keeping finding");
-            Verdict::Keep
+            Verdict::Uncertain
         }
     }
 }
@@ -208,8 +235,8 @@ fn initial_user_prompt(finding: &ReviewFinding, diff: &str) -> String {
     )]
     let _ = writeln!(
         out,
-        "  path: {}\n  line_start: {}\n  severity: {:?}\n  message: {}",
-        finding.path, finding.line_start, finding.severity, finding.message
+        "  path: {}\n  line_start: {}\n  side: {:?}\n  severity: {:?}\n  message: {}",
+        finding.path, finding.line_start, finding.side, finding.severity, finding.message
     );
     out.push_str("\nUnified diff:\n```diff\n");
     out.push_str(&capped);
@@ -225,7 +252,7 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use ar_llm::testing::ScriptedProvider;
-    use ar_prompts::ReviewSeverity;
+    use ar_prompts::{FindingSide, ReviewSeverity};
     use std::io::Write as _;
 
     #[expect(
@@ -249,6 +276,7 @@ mod tests {
         ReviewFinding {
             path: path.into(),
             line_start: i,
+            side: FindingSide::New,
             line_end: None,
             severity: ReviewSeverity::Warning,
             message: msg.into(),

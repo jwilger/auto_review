@@ -11,8 +11,9 @@ const VERIFICATION_SCHEMA_JSON: &str = include_str!("../schemas/verification.jso
 /// System prompt for the verifier model.
 const VERIFICATION_SYSTEM_PROMPT: &str = "\
 You are a verifier for code-review findings. Each finding cites a \
-specific line in the diff. Your job, for each finding, is to decide \
-whether the diff actually shows the problem the finding describes.
+specific edit in the diff. Decide whether that edit introduces or \
+worsens the problem the finding describes. Unchanged code can corroborate \
+a regression caused by an edit, but a pre-existing problem is not a finding.
 
 Output ONLY a JSON object matching the provided schema, listing one \
 verdict per finding by index, with `keep: true` if the diff \

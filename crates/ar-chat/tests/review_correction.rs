@@ -11,7 +11,7 @@ use ar_llm::{
     Router,
 };
 use async_trait::async_trait;
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct ConstantEmbedder;
@@ -123,6 +123,23 @@ async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
         .await;
 }
 
+async fn mount_thread_inventory_identity(server: &MockServer) {
+    let bot_user_id: u64 = 42;
+    for (endpoint, body) in [
+        ("/api/v1/version", serde_json::json!({"version": "18.0.0"})),
+        (
+            "/api/v1/user",
+            serde_json::json!({"id": bot_user_id, "login": "auto-review"}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+}
+
 /// Mount the bot's latest review as `REQUEST_CHANGES` (the "blocked" state) with
 /// the given inline finding comments.
 #[expect(
@@ -130,10 +147,11 @@ async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
     reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
 )]
 async fn mount_blocking_bot_review(server: &MockServer, comments: serde_json::Value) {
+    let comments_count = comments.as_array().map_or(0, Vec::len);
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"id": 5, "state": "REQUEST_CHANGES", "user": {"login": "auto-review"}}
+            {"id": 5, "comments_count": comments_count, "state": "REQUEST_CHANGES", "user": {"login": "auto-review"}}
         ])))
         .mount(server)
         .await;
@@ -170,13 +188,56 @@ fn forgejo_quote_of_metadata_failure_with_user_correction_routes_to_review_corre
     reason = "a failed setup, request or decode step should fail this test at the named step; the asserted values stay as written"
 )]
 #[expect(
-    clippy::indexing_slicing,
-    reason = "an out-of-bounds index fails this test just as a failed assertion would; the indexed assertions stay as written"
-)]
-#[expect(
     clippy::tests_outside_test_module,
     reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
 )]
+async fn directed_approval_with_unconfirmed_thread_state_does_not_approve() {
+    let server = MockServer::start().await;
+    let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
+    let learnings = InMemoryLearningsStore::new();
+    let llm = Router::new().with(
+        ModelTier::Cheap,
+        Arc::new(ScriptedCheapProvider {
+            intent: "approval_request",
+            has_explanation: true,
+            explanation: "n/a",
+        }),
+    );
+    mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 99})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 99})))
+        .mount(&server)
+        .await;
+    ChatHandler {
+        host: &forgejo,
+        llm: &llm,
+        learnings: &learnings,
+        dispatcher: None,
+    }
+    .handle(
+        ctx(),
+        ChatCommand::ReviewCorrection("Please approve.".into()),
+    )
+    .await
+    .expect("ok");
+    server.verify().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "untyped JSON fixture numbers"
+)]
+#[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+#[expect(clippy::indexing_slicing, reason = "index follows a length assertion")]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 async fn directed_approval_with_nothing_outstanding_approves_and_stores_learning() {
     let server = MockServer::start().await;
     let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
@@ -191,6 +252,7 @@ async fn directed_approval_with_nothing_outstanding_approves_and_stores_learning
         .with(ModelTier::Cheap, cheap);
 
     mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+    mount_thread_inventory_identity(&server).await;
     // No blocking bot review -> nothing to override.
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
@@ -277,8 +339,16 @@ async fn metadata_override_by_authorized_user_with_reason_approves_and_stamps_ma
         .with(ModelTier::Cheap, cheap);
 
     mount_open_pr(&server, "chore(release): v0.8.1", "chore(release): v0.8.1").await;
+    mount_thread_inventory_identity(&server).await;
     // Metadata-only block: blocking review with no inline Error comments.
     mount_blocking_bot_review(&server, serde_json::json!([])).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
     // carol is on the allow-list.
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/alice/widgets/raw/.auto_review.yaml"))

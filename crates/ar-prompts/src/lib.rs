@@ -26,11 +26,11 @@ pub mod verification;
 pub use crate::{
     fence::{fence_nonce, fence_untrusted, process_nonce_salt, FENCE_MARKER_PREFIX},
     prompt::{
-        render_review_prompt, system_prompt, ReviewPromptInputs, PR_BODY_MAX_BYTES,
-        PR_TITLE_MAX_BYTES,
+        render_review_prompt, render_review_prompt_with_increment, system_prompt,
+        ReviewPromptInputs, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
     },
     schema::review_schema,
-    types::{FindingCategory, ReviewFinding, ReviewOutput, ReviewSeverity},
+    types::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity},
     validate::{validate_review_output, ValidationError},
     verification::{
         validate_verification_output, verification_schema, verification_system_prompt,

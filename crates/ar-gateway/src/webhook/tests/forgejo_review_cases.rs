@@ -112,9 +112,19 @@ impl Fixture {
         if action == "edited" {
             payload["changes"] = json!({"title": {"from": "custom-prefixed title"}});
         }
+        self.post_payload("pull_request", payload, delivery).await
+    }
+
+    async fn post_payload(&self, event_type: &str, payload: Value, delivery: &str) -> Response {
         let body = serde_json::to_vec(&payload).unwrap();
+        let event = match event_type {
+            "pull_request_comment" => "issue_comment",
+            "pull_request_review_comment" => "pull_request_comment",
+            other => other,
+        };
         let request = Request::post("/webhooks/forgejo")
-            .header(EVENT_HEADER, "pull_request")
+            .header(EVENT_HEADER, event)
+            .header(EVENT_TYPE_HEADER, event_type)
             .header(DELIVERY_HEADER, delivery)
             .header(SIG_HEADER, sign("s", &body))
             .body(Body::from(body))
@@ -170,6 +180,94 @@ where
     assert!(milestone.is_ok(), "expected Forgejo watch milestone");
 }
 
+fn comment_payload() -> Value {
+    let comment_id: u64 = 55;
+    json!({
+        "action": "created", "is_pull": true,
+        "issue": {"number": PR},
+        "pull_request": {"number": PR},
+        "comment": {"id": comment_id, "body": "One more detail", "user": {"login": "alice"}},
+        "repository": {"default_branch": "main", "full_name": "o/r", "name": "r", "owner": {"login": "o"}},
+        "sender": {"login": "alice", "is_bot": false},
+    })
+}
+
+#[tokio::test]
+async fn signed_forgejo_followups_force_live_same_head_reviews() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let mut edit: Value = serde_json::from_slice(&pr_payload("edited", false)).unwrap();
+    edit["changes"] = json!({"body": {"from": "old body"}});
+    for (index, (event, payload, delivery)) in [
+        ("pull_request", edit.clone(), "body"),
+        ("issue_comment", comment_payload(), "comment"),
+        // Forgejo sends immediate code-thread replies as PR comment deliveries.
+        ("pull_request_comment", comment_payload(), "reply"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+            assert_eq!(
+                fixture
+                    .post_payload(event, payload.clone(), delivery)
+                    .await
+                    .status(),
+                status
+            );
+            eventually(|| async { fixture.recorder.jobs().len() > index }).await;
+            fixture.idle().await;
+            let jobs = fixture.recorder.jobs();
+            assert_eq!(jobs.len(), index + 1);
+            assert!(jobs[index].force);
+            assert_eq!(jobs[index].head_sha, "deadbeef");
+            assert_eq!(jobs[index].pr_title, "live title");
+        }
+    }
+    edit["sender"]["is_bot"] = true.into();
+    assert_eq!(
+        fixture
+            .post_payload("pull_request", edit, "bot-edit")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let mention_id: u64 = 55;
+    for (key, value) in [
+        ("sender", json!({"login": "another-bot", "is_bot": true})),
+        ("action", json!("edited")),
+        (
+            "comment",
+            json!({"id": mention_id, "body": "@auto-review help", "user": {"login": "alice"}}),
+        ),
+    ] {
+        let mut payload = comment_payload();
+        payload[key] = value;
+        assert_eq!(
+            fixture
+                .post_payload("pull_request_comment", payload, &format!("ignored-{key}"))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    let mut submitted_review: Value =
+        serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    submitted_review["review"] = json!({"type": "comment", "content": "review summary"});
+    assert_eq!(
+        fixture
+            .post_payload(
+                "pull_request_review_comment",
+                submitted_review,
+                "review-summary"
+            )
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    fixture.idle().await;
+    assert_eq!(fixture.recorder.jobs().len(), 3);
+}
+
 #[tokio::test]
 async fn invalid_named_gate_does_not_reenable_legacy_callback() {
     let fixture = Fixture::new(
@@ -202,6 +300,7 @@ async fn signed_reopen_and_sync_each_start_review_on_their_own() {
         let jobs = fixture.recorder.jobs();
         assert_eq!(jobs.len(), 1, "{action} should start its own review");
         assert_eq!(jobs[0].pr_title, "live title");
+        assert!(!jobs[0].force, "{action} should keep same-head suppression");
     }
 }
 
@@ -251,7 +350,14 @@ async fn gates_require_exact_names_and_publish_pending_before_ci() {
     let finish = Arc::new(AtomicBool::new(false));
     fixture.waiting_status().await;
     fixture.jobs_api(Arc::clone(&finish)).await;
-    fixture.event("opened", false, "open").await;
+    fixture.event("opened", false, "initial-open").await;
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_comment", comment_payload(), "gated-reply")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
     eventually(|| async {
         fixture
             .requests()
@@ -279,7 +385,9 @@ async fn gates_require_exact_names_and_publish_pending_before_ci() {
     );
     finish.store(true, Ordering::SeqCst);
     fixture.idle().await;
-    assert_eq!(fixture.recorder.jobs().len(), 1);
+    let jobs = fixture.recorder.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].force);
     let requests = fixture.requests().await;
     let pending = requests
         .iter()

@@ -6,9 +6,9 @@ use ar_index::{LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
-    pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request, BaseRef, LocalDiff,
-    MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError, VerifyMode,
-    WorkspaceError,
+    pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_increment, BaseRef,
+    LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError,
+    VerifyMode, WorkspaceError,
 };
 use async_trait::async_trait;
 use core::future::{ready, Future};
@@ -599,7 +599,7 @@ struct WorkspacePrepOutput {
 /// 2. Fetch the pull request once to learn its base branch ([`BaseRef`]).
 /// 3. Load `.auto_review.yaml` from the base branch (never the head
 ///    checkout), clone the repo at the head SHA and prepare review context.
-/// 4. Call [`review_pull_request`].
+/// 4. Call [`review_pull_request_with_increment`].
 /// 5. Post the final success/error commit status.
 ///
 /// Errors are logged and swallowed; the gateway has already returned 202.
@@ -834,42 +834,38 @@ pub async fn run_review_job(
         observe(ReviewObservation::LocalDiffFallback { reason });
     }
 
-    let result = review_pull_request(ReviewArgs {
-        host: forgejo,
-        llm,
-        owner: &job.owner,
-        repo: &job.repo,
-        pr_number: job.pr_number,
-        head_sha: &job.head_sha,
-        base_ref: &base_ref,
-        pr_title: &job.pr_title,
-        pr_body: &job.pr_body,
-        ignored_paths: &ignored_paths,
-        min_severity: severity_floor_from_env(),
-        guidelines: &config.guidelines,
-        repo_context: &repo_context,
-        // The locally computed file list; the pipeline ignores it for
-        // incremental reviews, which list the incremental diff's files.
-        changed_files_override: local_changed_files.as_deref(),
-        // Reuse the diff workspace/context prep already has. For
-        // incremental reviews we override with the compare-diff
-        // (smaller, focused on new commits); otherwise use the full PR
-        // diff already in hand. A local diff is passed even when empty
-        // (the pull request changes nothing). An empty host diff means
-        // the fetch failed, and passing it as Some("") would suppress
-        // the pipeline's own get_pr_diff retry, so map it back to None.
-        diff_override: incremental_diff.as_deref().or(
-            if local_changed_files.is_none() && raw_diff.is_empty() {
+    let result = review_pull_request_with_increment(
+        ReviewArgs {
+            host: forgejo,
+            llm,
+            owner: &job.owner,
+            repo: &job.repo,
+            pr_number: job.pr_number,
+            head_sha: &job.head_sha,
+            base_ref: &base_ref,
+            pr_title: &job.pr_title,
+            pr_body: &job.pr_body,
+            ignored_paths: &ignored_paths,
+            min_severity: severity_floor_from_env(),
+            guidelines: &config.guidelines,
+            repo_context: &repo_context,
+            // The locally computed file list, when available.
+            changed_files_override: local_changed_files.as_deref(),
+            // Keep the full PR diff authoritative even when the review focuses
+            // on the increment. A known empty local diff is still authoritative;
+            // otherwise retry the host when context prep couldn't fetch it.
+            diff_override: if local_changed_files.is_none() && raw_diff.is_empty() {
                 None
             } else {
                 Some(raw_diff.as_str())
             },
-        ),
-        previous_review_sha: incremental_diff.as_ref().and(last_reviewed_sha.as_deref()),
-        verify_mode,
-        workspace_path,
-        pr_metadata_check: config.pr_metadata_check.clone(),
-    })
+            previous_review_sha: incremental_diff.as_ref().and(last_reviewed_sha.as_deref()),
+            verify_mode,
+            workspace_path,
+            pr_metadata_check: config.pr_metadata_check.clone(),
+        },
+        incremental_diff.as_deref(),
+    )
     .await;
 
     let final_status = match result.as_ref() {
@@ -1592,6 +1588,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// Clone URL of a local head repository; `None` serves an
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
+        owned_threads: Vec<ar_forge::OwnedReviewThread>,
         /// Base SHA `get_pull_request` reports; `None` serves `"base"`.
         pr_base_sha: Option<String>,
         /// When set, `get_pr_diff` fails with this error.
@@ -1600,8 +1597,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// When set, `get_pull_request` fails with this error.
         pr_fetch_error: Option<String>,
         pr_fetches: Mutex<usize>,
+        pr_head_sha: Option<String>,
+        resolved_threads: Mutex<Vec<String>>,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
         status_requests: Mutex<Vec<(String, String, String, CommitStatus)>>,
+        thread_inventory_unavailable: bool,
     }
 
     impl RecordingReviewHost {
@@ -1770,7 +1770,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 state: "open".to_owned(),
                 head: ar_forge::PullRequestRefSummary {
                     ref_name: "feature".to_owned(),
-                    sha: "head".to_owned(),
+                    sha: self
+                        .pr_head_sha
+                        .clone()
+                        .unwrap_or_else(|| "head".to_owned()),
                 },
                 base: ar_forge::PullRequestRefSummary {
                     ref_name: "trunk".to_owned(),
@@ -1846,6 +1849,38 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 status.clone(),
             ));
             Ok(())
+        }
+
+        async fn resolve_owned_review_thread(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+            thread: &ar_forge::OwnedReviewThread,
+        ) -> Result<(), ar_forge::HostError> {
+            self.resolved_threads
+                .lock()
+                .unwrap()
+                .push(thread.id.clone());
+            Ok(())
+        }
+
+        async fn unresolved_owned_review_threads(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+        ) -> Result<Vec<ar_forge::OwnedReviewThread>, ar_forge::HostError> {
+            if self.thread_inventory_unavailable {
+                return Err(ar_forge::HostError::new("thread inventory unavailable"));
+            }
+            let resolved = self.resolved_threads.lock().unwrap();
+            Ok(self
+                .owned_threads
+                .iter()
+                .filter(|thread| !resolved.contains(&thread.id))
+                .cloned()
+                .collect())
         }
 
         async fn update_pull_request(
@@ -2049,6 +2084,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pushes: &[&[(&str, &str)]],
         base_only: &[(&str, &str)],
     ) -> (PrRepo, Vec<String>) {
+        pr_repo_with_base_update(fork, pushes, base_only, false)
+    }
+
+    fn pr_repo_with_base_update(
+        fork: &[(&str, &str)],
+        pushes: &[&[(&str, &str)]],
+        base_only: &[(&str, &str)],
+        merge_base_into_topic: bool,
+    ) -> (PrRepo, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             // Same hook-safe environment as `head_repo_with`.
@@ -2094,9 +2138,15 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .iter()
             .map(|files| commit(files, "pull request push"))
             .collect();
-        let head_sha = push_shas.last().cloned().unwrap();
         git(&["checkout", "-q", "main"]);
         let base_sha = commit(base_only, "base moved on");
+        let head_sha = if merge_base_into_topic {
+            git(&["checkout", "-q", "topic"]);
+            git(&["merge", "-q", "--no-edit", "main"]);
+            git(&["rev-parse", "HEAD"]).trim().to_owned()
+        } else {
+            push_shas.last().cloned().unwrap()
+        };
         let url = format!("file://{}", dir.path().display());
         (
             PrRepo {
@@ -2157,15 +2207,386 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await;
 
         let prompt = provider.last_user_prompt().expect("LLM called");
-        assert!(prompt.contains("+pub fn SECOND_PUSH() {}"), "{prompt}");
+        let (walkthrough_context, full_diff) = prompt.split_once("\nUnified diff:").unwrap();
         assert!(
-            !prompt.contains("FIRST_PUSH"),
-            "an incremental review covers only the commits since the previous review: {prompt}"
+            walkthrough_context.contains("+pub fn SECOND_PUSH() {}"),
+            "{prompt}"
         );
+        assert!(!walkthrough_context.contains("FIRST_PUSH"), "{prompt}");
+        assert!(full_diff.contains("+pub fn FIRST_PUSH() {}"), "{prompt}");
+        assert!(full_diff.contains("+pub fn SECOND_PUSH() {}"), "{prompt}");
         assert!(
             host.compare_requests.lock().unwrap().is_empty(),
             "the host's compare diff must not be fetched when the local diff succeeds"
         );
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_approve_an_unfixed_blocker_after_an_unrelated_push() {
+        let (pr, pushes) = pr_repo_with_pushes(
+            &[("src/capacity.rs", "const CAPACITY: u32 = 1;\n")],
+            &[
+                &[("src/capacity.rs", "const CAPACITY: u32 = 0;\n")],
+                &[("src/topic.rs", "pub fn topic() {}\n")],
+            ],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Capacity is still zero.","findings":[{"path":"src/capacity.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."}]}"#,
+        ]));
+
+        run_incremental(&host, provider, &pushes[0], job_at(&pr.head_sha)).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
+        assert_eq!(reviews[0].3.comments[0].path, "src/capacity.rs");
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_approve_an_open_bot_thread() {
+        assert_unconfirmed_thread_blocks_approval(false).await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_approve_when_thread_inventory_is_unavailable() {
+        assert_unconfirmed_thread_blocks_approval(true).await;
+    }
+
+    #[tokio::test]
+    async fn posted_review_resolves_addressed_bot_thread() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
+            &[("src/lib.rs", "const CAPACITY: u32 = 2;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost {
+            owned_threads: vec![ar_forge::OwnedReviewThread::new(
+                "thread-1".into(),
+                "src/lib.rs".into(),
+                "Capacity must be nonzero.".into(),
+                Vec::new(),
+            )],
+            pr_head_sha: Some(pr.head_sha.clone()),
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&pr.url)
+        .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"addressed":true,"evidence":"+const CAPACITY: u32 = 2;","source":"diff"}"#,
+            r#"{"summary":"ok","findings":[]}"#,
+        ]));
+        run_with(&host, provider, None, &pr.head_sha).await;
+        assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
+        assert_eq!(
+            host.review_requests.lock().unwrap()[0].3.event,
+            ar_forge::ReviewEvent::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn posted_review_resolves_bot_thread_after_technical_reply() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
+            &[("src/lib.rs", "const CAPACITY: u32 = 0;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost {
+            owned_threads: vec![ar_forge::OwnedReviewThread::new(
+                "thread-1".into(),
+                "src/lib.rs".into(),
+                "Capacity must be nonzero.".into(),
+                vec!["Zero selects the dynamic allocator, not a zero-length buffer.".into()],
+            )],
+            pr_head_sha: Some(pr.head_sha.clone()),
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&pr.url)
+        .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"addressed":true,"evidence":"Zero selects the dynamic allocator","source":"reply"}"#,
+            r#"{"summary":"ok","findings":[]}"#,
+        ]));
+        run_with(&host, provider, None, &pr.head_sha).await;
+        assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
+        assert_eq!(
+            host.review_requests.lock().unwrap()[0].3.event,
+            ar_forge::ReviewEvent::Approved
+        );
+    }
+
+    async fn assert_unconfirmed_thread_blocks_approval(unavailable: bool) {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const CAPACITY: u32 = 1;\n")],
+            &[("src/lib.rs", "const CAPACITY: u32 = 0;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost {
+            thread_inventory_unavailable: unavailable,
+            owned_threads: vec![ar_forge::OwnedReviewThread::new(
+                "thread-1".into(),
+                "src/lib.rs".into(),
+                "Capacity must be nonzero.".into(),
+                Vec::new(),
+            )],
+            ..RecordingReviewHost::default()
+        }
+        .with_head_clone_url(&pr.url)
+        .with_pr_base_sha(&pr.base_sha);
+
+        run_with(
+            &host,
+            Arc::new(CannedProvider::new(vec![])),
+            None,
+            &pr.head_sha,
+        )
+        .await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
+        assert!(
+            reviews[0].3.comments.is_empty(),
+            "do not duplicate the thread"
+        );
+        assert!(host.resolved_threads.lock().unwrap().is_empty());
+        let reason = if unavailable {
+            "could not confirm"
+        } else {
+            "unresolved"
+        };
+        assert!(reviews[0].3.body.contains(reason), "{}", reviews[0].3.body);
+    }
+
+    #[tokio::test]
+    async fn posted_verdict_agrees_with_blocker_and_marks_advice_non_blocking() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const COUNT: u32 = 1;\n")],
+            &[(
+                "src/lib.rs",
+                "const COUNT: u32 = 0;\nconst NAME: &str = \"a\";\n",
+            )],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary":"Approved, nothing must be fixed.",
+            "findings":[
+                {"path":"src/lib.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."},
+                {"path":"src/lib.rs","line_start":2,"severity":"warning","message":"Consider a more descriptive name."}
+            ]
+        }"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
+        assert!(posted.body.contains("Changes requested"), "{}", posted.body);
+        assert!(!posted.body.contains("Approved, nothing must be fixed"));
+        assert_eq!(posted.comments.len(), 1, "only blockers open threads");
+        assert!(posted.body.contains("Non-blocking suggestions"));
+        assert!(posted.body.contains("Consider a more descriptive name."));
+        assert!(posted.body.contains("src/lib.rs:2"));
+    }
+
+    #[tokio::test]
+    async fn posted_review_requests_clarification_for_an_unverified_blocker() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "const LIMIT: u32 = 1;\n")],
+            &[("src/lib.rs", "const LIMIT: u32 = 0;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        // run_with configures no independent verifier provider.
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Possible regression","findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","message":"A zero limit may prevent progress."}]}"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
+        assert_eq!(posted.comments.len(), 1);
+        assert!(posted.comments[0]
+            .body
+            .contains("not independently verified"));
+        assert!(posted.comments[0].body.contains("Reply"));
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_block_on_a_change_imported_from_base() {
+        let (pr, pushes) = pr_repo_with_base_update(
+            &[("src/lib.rs", "const COUNT: u32 = 1;\n")],
+            &[&[("src/topic.rs", "pub fn topic() {}\n")]],
+            &[("src/lib.rs", "const COUNT: u32 = 0;\n")],
+            true,
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary":"Changes requested: Base branch capacity is zero.",
+            "findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","message":"Base branch capacity is zero."}]
+        }"#,
+        ]));
+
+        run_incremental(&host, provider, &pushes[0], job_at(&pr.head_sha)).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert!(posted.comments.is_empty(), "{:?}", posted.comments);
+        assert!(!posted.body.contains("Base branch capacity is zero"));
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_block_on_unchanged_code_in_a_touched_file() {
+        let pr = pr_repo_with(
+            &[(
+                "src/lib.rs",
+                "const COUNT: u32 = 0;\nconst NAME: &str = \"old\";\n",
+            )],
+            &[(
+                "src/lib.rs",
+                "const COUNT: u32 = 0;\nconst NAME: &str = \"new\";\n",
+            )],
+            &[("src/base.rs", "pub fn base_only() {}\n")],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary":"Changes requested because capacity is zero.",
+            "findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."}]
+        }"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert!(posted.comments.is_empty(), "{:?}", posted.comments);
+        assert!(!posted.body.contains("capacity is zero"));
+    }
+
+    #[tokio::test]
+    async fn posted_review_still_blocks_a_pr_regression_using_unchanged_evidence() {
+        let pr = pr_repo_with(
+            &[("src/lib.rs", "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(2) }\n")],
+            &[("src/lib.rs", "fn divide(count: u32) -> u32 { 100 / count }\npub fn capacity() -> u32 { divide(0) }\n")],
+            &[("src/base.rs", "pub fn base_only() {}\n")],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{
+            "summary":"The new argument causes a division by zero.",
+            "findings":[{"path":"src/lib.rs","line_start":2,"severity":"error","message":"The unchanged divide helper divides by its argument, which the changed caller now sets to zero."}]
+        }"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
+        assert_eq!(posted.comments.len(), 1);
+        assert!(posted.comments[0].body.contains("unchanged divide helper"));
+    }
+
+    #[tokio::test]
+    async fn posted_review_does_not_treat_unchanged_line_as_deletion_anchor() {
+        let pr = pr_repo_with(
+            &[(
+                "src/lib.rs",
+                "// introductory comment\nconst BROKEN: u32 = 0;\n",
+            )],
+            &[("src/lib.rs", "const BROKEN: u32 = 0;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Already broken","findings":[{"path":"src/lib.rs","line_start":1,"severity":"error","message":"BROKEN must be nonzero."}]}"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+    }
+
+    #[tokio::test]
+    async fn posted_review_anchors_deleted_guard_on_the_old_side() {
+        let pr = pr_repo_with(
+            &[(
+                "src/lib.rs",
+                "fn write() {\n    check_capacity();\n    store();\n}\n",
+            )],
+            &[("src/lib.rs", "fn write() {\n    store();\n}\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Guard removed","findings":[{"path":"src/lib.rs","line_start":2,"side":"old","severity":"error","message":"Keep the capacity check before storing."}]}"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = &reviews[0].3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::RequestChanges);
+        assert_eq!(posted.comments.len(), 1);
+        assert_eq!(posted.comments[0].old_position, Some(2));
+        assert_eq!(posted.comments[0].new_position, None);
+    }
+
+    #[tokio::test]
+    async fn posted_review_blocks_regression_in_git_quoted_path() {
+        let path = "src/caf\u{e9}.rs";
+        let pr = pr_repo_with(
+            &[(path, "const CAPACITY: u32 = 1;\n")],
+            &[(path, "const CAPACITY: u32 = 0;\n")],
+            &[],
+        );
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Now broken","findings":[{"path":"src/caf\u00e9.rs","line_start":1,"severity":"error","message":"Capacity must be nonzero."}]}"#,
+        ]));
+
+        run_with(&host, provider, None, &pr.head_sha).await;
+
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
+        assert_eq!(reviews[0].3.comments[0].path, path);
     }
 
     #[tokio::test]
@@ -3130,6 +3551,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     )]
     async fn run_review_job_passes_previous_sha_to_incremental_review_prompt() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn old() {}\n+pub fn added() {}\n",
+            ))
+            .mount(&server)
+            .await;
+
         let previous_sha = "8f3c2d1e9a0b4c5d6e7f8a9b0c1d2e3f4a5b6c7d";
         let head_sha = "deadbeef";
 
@@ -3226,6 +3655,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     )]
     async fn run_review_job_records_review_outcome_cost_in_sqlite_history() {
         let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7.diff"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1 +1,2 @@\n pub fn old() {}\n+pub fn added() {}\n",
+            ))
+            .mount(&server)
+            .await;
+
         let previous_sha = "8f3c2d1e9a0b4c5d6e7f8a9b0c1d2e3f4a5b6c7d";
         let head_sha = "deadbeef";
 

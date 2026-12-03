@@ -689,16 +689,14 @@ table size).
 
 Safe to run while the gateway is up — SQLite handles
 concurrent access. A row dropped here just means the next
-review on that PR (if it ever happens) will be a fresh full
-review instead of an incremental compare-diff, which is the
-right behaviour for a stale row anyway.
+review on that PR (if it ever happens) will have no previous push to
+compare for the walkthrough. Findings always use the full PR diff.
 
 ### 7.1.5 Force a fresh full review on a specific PR
 
 After a guideline / model change, or to recover from a botched
 review, clear the orchestrator's "last reviewed SHA" record so
-the next CI-triggered or explicit forced review runs as a full review (not an
-incremental `compare` against a stale baseline):
+the next review runs without walkthrough context from a stale baseline:
 
 ```bash
 auto-review history reset-pr \
@@ -896,12 +894,13 @@ Forgejo that route currently returns `405 Method Not Allowed` with
 `/{owner}/{repo}/issues/resolve_conversation`, which is protected by
 CSRF and requires a browser session cookie.
 
-Operationally, keep `auto_review` on PAT-based API auth only and treat
-conversation resolution as a manual reviewer action in the Forgejo UI.
-Do not plan automations that auto-resolve comments after a fix unless a
-future Forgejo release exposes an API endpoint that works with the bot's
-token. Re-check this during Forgejo upgrades by probing the REST route
-against a test PR before depending on it.
+Automatic review-thread reconciliation requires Forgejo 18 or newer and
+uses PAT-based API authentication. If the native API cannot establish which
+of the bot's blocking threads are still open or confirm a resolution,
+`auto_review` requests changes rather than approving. Updating a comment's
+text or resolving it in the web UI is not a substitute for API confirmation.
+On older instances, use the web UI for manual resolution and upgrade Forgejo
+to enable automatic approval with thread verification.
 
 ---
 
