@@ -125,10 +125,12 @@ impl ReviewThreadAnchor {
 pub struct OwnedReviewThread {
     /// Additional independent blockers in the same native conversation.
     pub additional_findings: Vec<String>,
-    /// Verified diff anchor, when the forge provides enough evidence.
+    /// Verified current diff anchor for deduplication.
     pub anchor: Option<ReviewThreadAnchor>,
     /// Original blocker text.
     pub finding: String,
+    /// Original root-comment anchor, when the forge supplies historical coordinates.
+    pub historical_anchor: Option<ReviewThreadAnchor>,
     /// Host-specific resolution identifier.
     pub id: String,
     /// Repository-relative path of the original finding.
@@ -152,6 +154,7 @@ impl OwnedReviewThread {
             additional_findings: Vec::new(),
             anchor: None,
             finding,
+            historical_anchor: None,
             id,
             path,
             replies,

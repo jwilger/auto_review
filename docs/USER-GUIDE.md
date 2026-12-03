@@ -43,13 +43,18 @@ create conversations that the repository requires you to resolve.
 
 Reply in a blocking thread with a technical explanation if the finding does
 not apply, or push a fix. On the next review, the bot checks its own open
-blocking threads against the current diff and replies. It resolves them only
-when it can confirm the concern is addressed and the forge confirms resolution.
+blocking threads against the current diff and replies. When a push reverts the
+edit that caused a finding, the bot can also use the restored code as evidence
+if it can verify the original location, both revisions, and the comparison base
+recorded on the original finding. Findings without that record can still be
+resolved using the current diff or a technical reply. The bot resolves threads
+only when it can confirm the concern is addressed and the forge confirms resolution.
 Unresolved or unconfirmed bot threads prevent approval. The bot does not resolve
 or count other reviewers' threads. On GitHub and in Forgejo webhook mode, a
 title or description edit, new top-level PR comment, or inline reply can
 trigger this check again at the same commit, subject to the normal review
-admission rules. In Forgejo CI mode, use the configured CI trigger or an
+admission rules. Mentioning the bot does not bypass this check, even when chat
+is disabled. In Forgejo CI mode, use the configured CI trigger or an
 explicit `@<bot> re-review` to run another review.
 
 Each finding renders with a severity icon, label, and blocking status:

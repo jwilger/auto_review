@@ -263,6 +263,114 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
     reason = "integration tests use assertions for detailed failures and Result for setup"
 )]
 #[tokio::test]
+async fn inventory_keeps_original_root_coordinates_separate_from_current_dedup() -> TestResult {
+    const ORIGINAL: &str = "1234567890abcdef1234567890abcdef12345678";
+    const ORIGINAL_LINE: u32 = 21;
+    const BOT_ID: u64 = 77;
+
+    let server = MockServer::start().await;
+    identity(&server, header("authorization", "Bearer app-jwt")).await;
+    let historical_comment = |id: &str, parent: Option<&str>, line: Option<u32>, file: &str| {
+        json!({"id": id, "body": BLOCKER, "author": {"__typename": "Bot", "databaseId": BOT_ID},
+            "replyTo": parent.map(|parent_id| json!({"id": parent_id})),
+            "originalCommit": {"oid": ORIGINAL}, "originalLine": line, "path": file})
+    };
+    let root = historical_comment("root", None, Some(ORIGINAL_LINE), "src/lib.rs");
+    let comments = connection(vec![root], 1, None);
+    let mut outdated = at_current_line(thread("outdated", false, &comments), "RIGHT");
+    outdated
+        .as_object_mut()
+        .ok_or("outdated thread fixture")?
+        .extend([
+            ("isOutdated".to_owned(), json!(true)),
+            ("line".to_owned(), Value::Null),
+        ]);
+
+    let reply = historical_comment("reply", Some("root"), Some(ORIGINAL_LINE), "src/lib.rs");
+    let missing = connection(
+        vec![historical_comment("root", None, None, "src/lib.rs")],
+        2,
+        Some("next"),
+    );
+    graphql(
+        &server,
+        "query ThreadComments",
+        json!({"id": "missing", "after": "next"}),
+        json!({"data": {"node": thread("missing", false, &connection(vec![reply], 2, None))}}),
+        1,
+    )
+    .await;
+    let mismatched = connection(
+        vec![historical_comment(
+            "root",
+            None,
+            Some(ORIGINAL_LINE),
+            "src/renamed.rs",
+        )],
+        1,
+        None,
+    );
+    inventory(
+        &server,
+        None,
+        threads(
+            vec![
+                outdated,
+                at_current_line(thread("current", false, &comments), "RIGHT"),
+                at_current_line(thread("left", false, &comments), "LEFT"),
+                at_current_line(thread("missing", false, &missing), "RIGHT"),
+                at_current_line(thread("mismatched", false, &mismatched), "RIGHT"),
+            ],
+            5,
+            None,
+        ),
+        1,
+    )
+    .await;
+
+    let owned = installation_host(&server)?
+        .unresolved_owned_review_threads("o", "r", 5)
+        .await?;
+    let current = ReviewThreadAnchor::new_side("head".to_owned(), 8);
+    let left = ReviewThreadAnchor::old_side("head".into(), "base".into(), 8);
+    let historical = ReviewThreadAnchor::new_side(ORIGINAL.to_owned(), ORIGINAL_LINE);
+    assert_eq!(
+        owned
+            .iter()
+            .map(|thread| (
+                thread.id.as_str(),
+                thread.anchor.as_ref(),
+                thread.historical_anchor.as_ref()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("outdated", None, Some(&historical)),
+            ("current", Some(&current), Some(&historical)),
+            ("left", Some(&left), None),
+            ("missing", Some(&current), None),
+            ("mismatched", Some(&current), None),
+        ]
+    );
+    let requests = server.received_requests().await.ok_or("request log")?;
+    let body = requests
+        .iter()
+        .filter_map(|request| request.body_json::<Value>().ok())
+        .find(|body| body.get("operationName").and_then(Value::as_str) == Some("ReviewThreads"))
+        .ok_or("inventory GraphQL request")?;
+    let query = body
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or("inventory query text")?;
+    assert!(query.contains("originalCommit { oid } originalLine path"));
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration tests use assertions for detailed failures and Result for setup"
+)]
+#[tokio::test]
 async fn partial_graphql_data_cannot_be_a_complete_inventory() -> TestResult {
     let server = MockServer::start().await;
     identity(&server, header("authorization", "Bearer app-jwt")).await;

@@ -136,11 +136,14 @@ mod tests {
         assert_eq!(threads.len(), 3);
         assert!(threads.iter().any(|thread| thread.id == "10"
             && thread.replies == ["Human reply to bot root"]
-            && thread.anchor == Some(ReviewThreadAnchor::new_side("head".to_owned(), 8))));
+            && thread.anchor == Some(ReviewThreadAnchor::new_side("head".to_owned(), 8))
+            && thread.historical_anchor
+                == Some(ReviewThreadAnchor::new_side("head".to_owned(), 8))));
         for id in ["13", "20"] {
             assert!(threads.iter().any(|thread| thread.id == id
                 && thread.replies.is_empty()
-                && thread.anchor.is_none()));
+                && thread.anchor.is_none()
+                && thread.historical_anchor.is_none()));
         }
     }
 

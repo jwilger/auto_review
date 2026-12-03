@@ -31,7 +31,7 @@ struct CommentEvent<'event> {
     action: &'event str,
     /// Comment text.
     body: &'event str,
-    /// Whether an unmentioned comment is eligible for an automatic follow-up.
+    /// Whether this comment is on the automatic follow-up surface.
     follow_up: bool,
     /// GitHub App installation supplied with the event.
     installation: Option<InstallationRef>,
@@ -252,7 +252,7 @@ async fn handle_pull_request(
     candidate_response(result, retry_on_full)
 }
 
-/// Routes new human comments to automatic admission or the existing mention handler.
+/// Schedules automatic follow-ups unless chat owns the explicit re-review.
 async fn handle_comment(
     state: &AppState,
     github: &GitHubDeps,
@@ -264,21 +264,25 @@ async fn handle_comment(
         && !evt.sender.is_bot()
         && !evt.sender.login.eq_ignore_ascii_case(&github.bot_login);
     let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
-    if let (true, true, Some(installation)) = (
-        matches!(parsed, Some(ChatCommand::NotMentioned)),
-        evt.follow_up,
-        evt.installation,
-    ) {
-        // A failed reservation must leave the delivery ID available to a retry.
-        let Some(permit) = github.review_candidates.reserve_comment() else {
-            return reject(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "follow-up head lookup queue is full",
-            );
-        };
-        if is_duplicate(state, headers).await {
-            return (StatusCode::OK, "duplicate").into_response();
+    // Chat dispatches explicit re-reviews itself, bypassing the automatic watcher.
+    let automatic_follow_up = evt.follow_up && parsed != Some(ChatCommand::ReReview);
+    let follow_up = match (human_creation, automatic_follow_up, evt.installation) {
+        (true, true, Some(installation)) => {
+            // A failed reservation must leave the delivery ID available to a retry.
+            let Some(permit) = github.review_candidates.reserve_comment() else {
+                return reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "follow-up head lookup queue is full",
+                );
+            };
+            Some((installation, permit))
         }
+        _ => None,
+    };
+    if is_duplicate(state, headers).await {
+        return (StatusCode::OK, "duplicate").into_response();
+    }
+    if let Some((installation, permit)) = follow_up {
         schedule_comment(
             state,
             github.clone(),
@@ -287,10 +291,6 @@ async fn handle_comment(
             installation,
             permit,
         );
-        return accepted();
-    }
-    if is_duplicate(state, headers).await {
-        return (StatusCode::OK, "duplicate").into_response();
     }
     let Some(command) = parsed.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
         return accepted();
@@ -900,6 +900,15 @@ mod tests {
         let mut payload: serde_json::Value =
             serde_json::from_slice(&issue_comment_payload("Please check this", "alice", "User"))
                 .unwrap();
+        match kind {
+            "mention" | "mention-reply" => {
+                payload["comment"]["body"] = "@auto-review help".into();
+            }
+            "re-review" | "re-review-reply" => {
+                payload["comment"]["body"] = "@auto-review re-review".into();
+            }
+            _ => {}
+        }
         let event = match kind {
             "title" | "body" | "base" | "bot-edit" => {
                 payload["action"] = "edited".into();
@@ -912,9 +921,9 @@ mod tests {
                 }
                 "pull_request"
             }
-            "reply" | "root" => {
+            "reply" | "mention-reply" | "re-review-reply" | "root" => {
                 payload["pull_request"] = serde_json::json!({"number": PR_NUMBER});
-                if kind == "reply" {
+                if kind != "root" {
                     payload["comment"]["in_reply_to_id"] = parent.into();
                 }
                 "pull_request_review_comment"
@@ -923,7 +932,6 @@ mod tests {
                 match kind {
                     "bot-comment" => payload["sender"]["type"] = "Bot".into(),
                     "edited-comment" => payload["action"] = "edited".into(),
-                    "mention" => payload["comment"]["body"] = "@auto-review help".into(),
                     "issue" => payload["issue"]["pull_request"] = serde_json::Value::Null,
                     _ => {}
                 }
@@ -954,9 +962,16 @@ mod tests {
                 .with_webhook_dedup(Arc::new(RecentDeliveries::new(16)))
                 .with_github(deps.clone()),
         );
-        for (index, kind) in ["title", "body", "comment", "reply"]
-            .into_iter()
-            .enumerate()
+        for (index, kind) in [
+            "title",
+            "body",
+            "comment",
+            "reply",
+            "mention",
+            "mention-reply",
+        ]
+        .into_iter()
+        .enumerate()
         {
             for status in [StatusCode::ACCEPTED, StatusCode::OK] {
                 let request = followup_request(&deps.webhook_secret, kind, kind);
@@ -985,7 +1000,6 @@ mod tests {
             "bot-edit",
             "bot-comment",
             "edited-comment",
-            "mention",
             "issue",
             "root",
         ] {
@@ -996,7 +1010,7 @@ mod tests {
             );
         }
         wait_for_watch_exit(&deps).await;
-        assert_eq!(dispatcher.jobs().len(), 4);
+        assert_eq!(dispatcher.jobs().len(), 6);
     }
 
     #[tokio::test]
@@ -1049,13 +1063,13 @@ mod tests {
                 .with_github(deps.clone()),
         );
         let full = deps.review_candidates.fill_lookup_pool().unwrap();
-        let request = followup_request(&deps.webhook_secret, "comment", "retry-full");
+        let request = followup_request(&deps.webhook_secret, "mention-reply", "retry-full");
         assert_eq!(
             app.clone().oneshot(request).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         drop(full);
-        let retry = followup_request(&deps.webhook_secret, "comment", "retry-full");
+        let retry = followup_request(&deps.webhook_secret, "mention-reply", "retry-full");
         assert_eq!(
             app.oneshot(retry).await.unwrap().status(),
             StatusCode::ACCEPTED
@@ -1648,47 +1662,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_webhook_handles_pr_comment_command_with_webhook_installation() {
+    async fn github_webhook_admits_followup_and_chat_from_one_delivery() {
+        assert_chat_comment_jobs("mention", "help reply").await;
+    }
+
+    #[tokio::test]
+    async fn signed_github_re_review_dispatches_exactly_one_job() {
+        for kind in ["re-review", "re-review-reply"] {
+            assert_chat_comment_jobs(kind, "forced review acknowledgement").await;
+        }
+    }
+
+    async fn assert_chat_comment_jobs(kind: &str, reply: &str) {
         let github = MockServer::start().await;
         // No /repos/o/r/installation mock: the webhook's installation id
         // must be used directly.
-        mount_installation_token(&github, 42).await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pull_request(&github, "deadbeef").await;
         Mock::given(method("POST"))
             .and(path("/repos/o/r/issues/42/comments"))
             .and(header("authorization", "Bearer ghs_installation"))
             .respond_with(
                 ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": COMMENT_ID})),
             )
+            .expect(1)
             .mount(&github)
             .await;
-        let deps =
-            github_deps(&github.uri(), Arc::new(NoOpDispatcher)).with_chat(crate::GitHubChatDeps {
-                llm: Arc::new(ar_llm::Router::new()),
-                learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
-            });
-        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(deps);
+        let dispatcher = RecordingDispatcher::new();
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        )
+        .with_chat(crate::GitHubChatDeps {
+            llm: Arc::new(ar_llm::Router::new()),
+            learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+        });
+        let state = AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
+            .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+            .with_github(deps.clone());
         let metrics = Arc::clone(&state.metrics);
         let app = build_router(state);
-        let body = issue_comment_payload("@auto-review help", "alice", "User");
-
-        let resp = app
-            .oneshot(github_request(
-                "issue_comment",
-                &body,
-                Some(&sign("github-secret", &body)),
-            ))
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let request = followup_request(&deps.webhook_secret, kind, "chat-comment");
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        let posted = wait_for_request(&github, "/repos/o/r/issues/42/comments").await;
+        assert!(posted, "expected {reply} as a PR conversation comment");
+        wait_for_watch_exit(&deps).await;
+        let jobs = dispatcher.jobs();
+        assert_eq!(jobs.len(), 1, "{kind} should dispatch exactly one review");
+        assert!(jobs.first().unwrap().force);
         assert!(metrics
             .render()
             .contains("auto_review_chat_commands_received_total 1\n"));
-        let posted = wait_for_request(&github, "/repos/o/r/issues/42/comments").await;
-        assert!(
-            posted,
-            "help reply should be posted as a PR conversation comment"
-        );
     }
 
     #[tokio::test]

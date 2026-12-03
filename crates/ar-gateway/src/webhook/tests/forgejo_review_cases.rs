@@ -212,6 +212,13 @@ fn comment_payload() -> Value {
     })
 }
 
+fn mention_payload(id: u64) -> Value {
+    let mut payload = comment_payload();
+    payload["comment"]["id"] = id.into();
+    payload["comment"]["body"] = "@auto-review help".into();
+    payload
+}
+
 #[tokio::test]
 async fn signed_forgejo_followups_force_live_same_head_reviews() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
@@ -225,6 +232,8 @@ async fn signed_forgejo_followups_force_live_same_head_reviews() {
         ("issue_comment", comment_payload(), "comment"),
         // Forgejo sends immediate code-thread replies as PR comment deliveries.
         ("pull_request_comment", reply, "reply"),
+        ("issue_comment", mention_payload(57), "mention"),
+        ("pull_request_comment", mention_payload(58), "mention-reply"),
     ]
     .into_iter()
     .enumerate()
@@ -254,27 +263,126 @@ async fn signed_forgejo_followups_force_live_same_head_reviews() {
             .status(),
         StatusCode::ACCEPTED
     );
-    let mention_id: u64 = 55;
-    for (key, value) in [
-        ("sender", json!({"login": "another-bot", "is_bot": true})),
-        ("action", json!("edited")),
+    for (delivery, key, value) in [
         (
-            "comment",
-            json!({"id": mention_id, "body": "@auto-review help", "user": {"login": "alice"}}),
+            "other-bot",
+            "sender",
+            json!({"login": "another-bot", "is_bot": true}),
+        ),
+        ("edited", "action", json!("edited")),
+        (
+            "self-bot",
+            "sender",
+            json!({"login": "auto-review", "is_bot": false}),
         ),
     ] {
-        let mut payload = comment_payload();
+        let mut payload = mention_payload(59);
         payload[key] = value;
         assert_eq!(
             fixture
-                .post_payload("pull_request_comment", payload, &format!("ignored-{key}"))
+                .post_payload("pull_request_comment", payload, delivery)
                 .await
                 .status(),
             StatusCode::ACCEPTED
         );
     }
     fixture.idle().await;
-    assert_eq!(fixture.recorder.jobs().len(), 3);
+    assert_eq!(fixture.recorder.jobs().len(), 5);
+}
+
+#[tokio::test]
+async fn forgejo_webhook_admits_followup_independently_of_chat_claim() {
+    let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let comments = "/api/v1/repos/o/r/issues/7/comments";
+    let reply_id: u64 = 99;
+    Mock::given(method("POST"))
+        .and(path(comments))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": reply_id})))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    let cursors = Arc::default();
+    let key = PrKey {
+        owner: "o".into(),
+        repo: "r".into(),
+        pr_number: PR,
+    };
+    let comment_id: u64 = 57;
+    assert!(claim_chat_comment(&cursors, key, comment_id).await);
+    fixture.app = build_router(
+        fixture
+            .state
+            .clone()
+            .with_chat(crate::ChatDeps {
+                forgejo: Arc::new(Client::new(&fixture.server.uri(), "forgejo-token").unwrap()),
+                llm: Arc::new(ar_llm::Router::new()),
+                learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+            })
+            .with_chat_comment_cursors(cursors),
+    );
+    for (id, delivery, status) in [
+        (comment_id, "poller-first", StatusCode::ACCEPTED),
+        (comment_id, "poller-first-replay", StatusCode::OK),
+        (comment_id + 1, "webhook-first", StatusCode::ACCEPTED),
+        (comment_id + 1, "webhook-first-replay", StatusCode::OK),
+    ] {
+        let response = fixture
+            .post_payload("pull_request_comment", mention_payload(id), delivery)
+            .await;
+        assert_eq!(response.status(), status);
+        fixture.idle().await;
+    }
+    let jobs = fixture.recorder.jobs();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.force));
+    eventually(|| async {
+        fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.method.as_str() == "POST" && request.url.path() == comments)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn signed_forgejo_re_review_dispatches_exactly_one_job() {
+    for policy in [POLICY, "automatic_review:\n  forgejo_trigger: ci\n"] {
+        let mut fixture = Fixture::new(policy, "deadbeef", Arc::default()).await;
+        let comments = "/api/v1/repos/o/r/issues/7/comments";
+        let reply_id: u64 = 99;
+        Mock::given(method("POST"))
+            .and(path(comments))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": reply_id})))
+            .expect(1)
+            .mount(&fixture.server)
+            .await;
+        fixture.app = build_router(fixture.state.clone().with_chat(crate::ChatDeps {
+            forgejo: Arc::clone(&fixture.state.forgejo.as_ref().unwrap().host),
+            llm: Arc::new(ar_llm::Router::new()),
+            learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+        }));
+        let mut payload = comment_payload();
+        payload["comment"]["body"] = "@auto-review re-review".into();
+        for (delivery, status) in [("first", StatusCode::ACCEPTED), ("replay", StatusCode::OK)] {
+            let response = fixture
+                .post_payload("issue_comment", payload.clone(), delivery)
+                .await;
+            assert_eq!(response.status(), status);
+        }
+        eventually(|| async {
+            fixture
+                .requests()
+                .await
+                .iter()
+                .any(|request| request.method.as_str() == "POST" && request.url.path() == comments)
+        })
+        .await;
+        fixture.idle().await;
+        let jobs = fixture.recorder.jobs();
+        assert_eq!(jobs.len(), 1, "{policy} should dispatch exactly one review");
+        assert!(jobs.first().unwrap().force);
+    }
 }
 
 #[tokio::test]
@@ -345,7 +453,7 @@ async fn forgejo_comment_can_be_redelivered_after_lookup_saturation() {
         .review_candidates
         .fill_lookup_pool()
         .unwrap();
-    let post = || fixture.post_payload("issue_comment", comment_payload(), "retry-full");
+    let post = || fixture.post_payload("issue_comment", mention_payload(57), "retry-full");
     assert_eq!(post().await.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(full);
     assert_eq!(post().await.status(), StatusCode::ACCEPTED);

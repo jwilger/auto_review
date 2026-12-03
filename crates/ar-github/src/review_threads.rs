@@ -15,7 +15,13 @@ const THREAD_QUERIES: &str = "
             pullRequest(number: $number) {
                 baseRefOid headRefOid
                 reviewThreads(first: 100, after: $after) {
-                    nodes { id isResolved isOutdated path line diffSide comments(first: 1) { ...CommentPage } }
+                    nodes {
+                        id isResolved isOutdated path line diffSide
+                        comments(first: 1) {
+                            ...CommentPage
+                            nodes { originalCommit { oid } originalLine path }
+                        }
+                    }
                     pageInfo { hasNextPage endCursor }
                     totalCount
                 }
@@ -61,6 +67,7 @@ struct BotAccount {
 
 /// GraphQL review comment and its relationship to the thread root.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Comment {
     /// Actor who posted the comment, if still visible.
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -69,9 +76,38 @@ struct Comment {
     body: String,
     /// Opaque GraphQL comment ID.
     id: String,
+    /// Commit associated with the comment at creation.
+    original_commit: Option<CommentCommit>,
+    /// File line at creation, not the current line or a diff offset.
+    original_line: Option<u32>,
+    /// File path returned for the root comment.
+    path: Option<String>,
     /// Parent comment when this is a reply.
-    #[serde(rename = "replyTo", deserialize_with = "Deserialize::deserialize")]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     reply_to: Option<NodeId>,
+}
+
+impl Comment {
+    /// Use only matching root coordinates on the head side. GitHub supplies
+    /// the side on the thread, but no historical comparison base for LEFT.
+    fn historical_anchor(&self, path: &str, side: Option<&str>) -> Option<ReviewThreadAnchor> {
+        if side != Some("RIGHT") || self.path.as_deref() != Some(path) {
+            return None;
+        }
+        let oid = &self.original_commit.as_ref()?.oid;
+        if oid.len() != 40 || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let line = self.original_line.filter(|line| *line > 0)?;
+        Some(ReviewThreadAnchor::new_side(oid.clone(), line))
+    }
+}
+
+/// GraphQL original commit referenced by a root comment.
+#[derive(Deserialize)]
+struct CommentCommit {
+    /// Full original commit object ID returned by GitHub.
+    oid: String,
 }
 
 /// GraphQL actor identity used to distinguish bots from other authors.
@@ -378,6 +414,7 @@ impl<'client> ThreadClient<'client> {
             .ok_or_else(|| incomplete("missing review thread root"))?;
         let author = root
             .author
+            .as_ref()
             .ok_or_else(|| incomplete("missing root author"))?;
         if author.kind.is_empty() {
             return Err(incomplete("missing root author type"));
@@ -395,6 +432,7 @@ impl<'client> ThreadClient<'client> {
         if thread.path.is_empty() {
             return Err(incomplete("missing blocking thread path"));
         }
+        let historical_anchor = root.historical_anchor(&thread.path, thread.diff_side.as_deref());
         let mut ids = HashSet::from([root.id]);
         let mut replies = Vec::new();
         loop {
@@ -427,6 +465,7 @@ impl<'client> ThreadClient<'client> {
         }
         let mut owned = OwnedReviewThread::new(thread.state.id, thread.path, root.body, replies);
         owned.anchor = anchor;
+        owned.historical_anchor = historical_anchor;
         Ok(Some(owned))
     }
 

@@ -295,14 +295,23 @@ async fn handle_submitted_review(
     (StatusCode::ACCEPTED, "").into_response()
 }
 
-/// Claim and schedule an automatic follow-up without blocking the webhook on host API calls.
-async fn admit_follow_up(state: &AppState, forgejo: &ForgejoDeps, evt: CommentEvent) -> Response {
+/// Claim the comment and, if eligible, schedule a follow-up off the HTTP path.
+async fn admit_pr_comment(
+    state: &AppState,
+    forgejo: &ForgejoDeps,
+    evt: &CommentEvent,
+    automatic_follow_up: bool,
+) -> Result<(), CandidateRejection> {
     // Reserve queue capacity before recording any key so rejected comments can be retried.
-    let Some(permit) = forgejo.review_candidates.reserve_comment() else {
-        return reject(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "follow-up head lookup queue is full",
-        );
+    let follow_up_permit = if automatic_follow_up {
+        Some(
+            forgejo
+                .review_candidates
+                .reserve_comment()
+                .ok_or(CandidateRejection::Full)?,
+        )
+    } else {
+        None
     };
     // Native Forgejo replay uses a new delivery UUID. The comment identity
     // is the same for both a retry with the same UUID and a native replay.
@@ -313,18 +322,18 @@ async fn admit_follow_up(state: &AppState, forgejo: &ForgejoDeps, evt: CommentEv
         evt.issue.number,
         evt.comment.id
     );
-    if is_duplicate(state, Some(&comment_key)).await {
-        return (StatusCode::OK, "duplicate").into_response();
+    CandidateRejection::check_duplicate(is_duplicate(state, Some(&comment_key))).await?;
+    if let Some(permit) = follow_up_permit {
+        forgejo_review::schedule_comment(
+            state,
+            forgejo.clone(),
+            evt.repository.owner.login.clone(),
+            evt.repository.name.clone(),
+            evt.issue.number,
+            permit,
+        );
     }
-    forgejo_review::schedule_comment(
-        state,
-        forgejo.clone(),
-        evt.repository.owner.login,
-        evt.repository.name,
-        evt.issue.number,
-        permit,
-    );
-    (StatusCode::ACCEPTED, "").into_response()
+    Ok(())
 }
 
 /// Claim a delivery or a stable comment identity, using the configured backing.
@@ -346,7 +355,7 @@ async fn is_duplicate(state: &AppState, identity: Option<&str>) -> bool {
     }
 }
 
-/// Filters comment events and hands recognized mentions off to the chat handler.
+/// Schedules automatic follow-ups unless chat owns the explicit re-review.
 async fn handle_issue_comment(
     state: &AppState,
     body: &[u8],
@@ -365,14 +374,16 @@ async fn handle_issue_comment(
         && !evt.sender.is_bot
         && !is_bot_self(&evt.sender.login, &state.bot_login);
     let command = human_pr_creation.then(|| parse_chat_command(&evt.comment.body, &state.bot_name));
-    if let (true, Some(forgejo)) = (
-        matches!(command, Some(ChatCommand::NotMentioned)),
-        state.forgejo.as_ref(),
-    ) {
-        return admit_follow_up(state, forgejo, evt).await;
-    }
-    if is_duplicate(state, delivery_id).await {
-        return (StatusCode::OK, "duplicate").into_response();
+    // Chat dispatches explicit re-reviews itself, including on CI-only repositories.
+    let automatic_follow_up = command != Some(ChatCommand::ReReview);
+    let admission = match (human_pr_creation, state.forgejo.as_ref()) {
+        // Use one claim for both paths. A replay can have a new delivery UUID,
+        // and a chat cursor claim must never suppress automatic admission.
+        (true, Some(forgejo)) => admit_pr_comment(state, forgejo, &evt, automatic_follow_up).await,
+        _ => CandidateRejection::check_duplicate(is_duplicate(state, delivery_id)).await,
+    };
+    if admission.is_err() {
+        return candidate_response(admission, true);
     }
     let Some(cmd) = command.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
         return (StatusCode::ACCEPTED, "").into_response();
