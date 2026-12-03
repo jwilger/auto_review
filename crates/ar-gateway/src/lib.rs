@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod config;
 pub mod dedup;
 mod forgejo_review;
+mod forgejo_submissions;
 mod github_review;
 pub mod github_webhook;
 pub mod hmac;
@@ -44,7 +45,7 @@ use ratelimit::TokenBucket;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 #[expect(
     clippy::arbitrary_source_item_ordering,
@@ -109,6 +110,8 @@ pub struct ForgejoDeps {
     host: Arc<ForgejoClient>,
     /// Concurrent watches shared across router state clones.
     review_candidates: Arc<forgejo_review::Candidates>,
+    /// Native submissions have inventory progress, not a stable delivery key.
+    submissions: Arc<OnceCell<forgejo_submissions::Submissions>>,
 }
 
 #[expect(
@@ -517,6 +520,7 @@ impl AppState {
         self.forgejo = Some(ForgejoDeps {
             host,
             review_candidates: Arc::new(forgejo_review::Candidates::default()),
+            submissions: Arc::default(),
         });
         self
     }

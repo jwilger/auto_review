@@ -57,6 +57,12 @@ admission rules. Mentioning the bot does not bypass this check, even when chat
 is disabled. In Forgejo CI mode, use the configured CI trigger or an
 explicit `@<bot> re-review` to run another review.
 
+Forgejo's submitted-review webhook does not identify the native review. The
+first delivery for a PR establishes a baseline rather than risking a duplicate
+review of old activity. Later deliveries reconcile newly visible submissions
+and can combine them into one follow-up. This limitation does not apply to
+published comments or inline replies carrying a comment ID.
+
 Each finding renders with a severity icon, label, and blocking status:
 
 | Icon | Meaning |
@@ -170,10 +176,10 @@ the web UI does not enable automatic approval. See the
 
 ## Skipping the bot
 
-For a single PR: open it as a **draft**. Draft PRs are not reviewable. Convert to
-ready-for-review when you want the PR to become eligible; your project's CI
-workflow still triggers the normal semantic review after its configured
-prerequisites pass.
+For a single PR: open it as a **draft**. Automatic review skips drafts by
+default unless the repository enables `allow_drafts` in its automatic-review
+policy. Otherwise, convert to ready-for-review when you want the PR to become
+eligible; the configured review prerequisites still apply.
 
 For specific files: the repo's `.auto_review.yaml` `ignored_paths:`
 list filters them out of the review entirely.

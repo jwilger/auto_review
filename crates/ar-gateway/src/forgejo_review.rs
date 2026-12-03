@@ -10,7 +10,7 @@ use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
 use ar_forgejo::{ActionJobProgress, Client, PullRequestEvent, ReviewWaitEnd};
-use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::dispatcher::{PreparedReview, ReviewPreparation};
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
 use ar_review::config::{AutomaticReview, CheckRequirement, ForgejoTrigger};
@@ -46,6 +46,10 @@ pub(crate) struct Candidates {
     active: Mutex<HashMap<Revision, Pending>>,
     /// Bound concurrent comment-to-head lookups.
     lookups: Arc<Semaphore>,
+    /// Bound inventory reads separately from ordinary comment lookups.
+    submission_scans: Arc<Semaphore>,
+    /// PRs whose durable submission wakeups are currently being processed.
+    submissions: Mutex<HashSet<PrKey>>,
 }
 
 /// Follow-ups can upgrade an in-flight lifecycle watch, without bypassing admission.
@@ -61,17 +65,20 @@ impl Default for Candidates {
         Self {
             active: Mutex::default(),
             lookups: Arc::new(Semaphore::new(MAX_CANDIDATES)),
+            submission_scans: Arc::new(Semaphore::new(MAX_CANDIDATES)),
+            submissions: Mutex::default(),
         }
     }
 }
 
 /// Why a signed event should enter the automatic watcher.
-#[derive(Clone, Copy)]
 pub(crate) enum Trigger {
     /// New discussion or edited PR context on an existing head.
     FollowUp,
     /// Opening or pushing to a PR.
     Push,
+    /// Hand back the completion receipt for an admitted durable wakeup.
+    Submission(oneshot::Sender<oneshot::Receiver<()>>),
     /// Reopening or marking a PR ready.
     Transition,
 }
@@ -80,6 +87,11 @@ impl Candidates {
     /// Reserve bounded background capacity before claiming a signed comment.
     pub(crate) fn reserve_comment(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.lookups).try_acquire_owned().ok()
+    }
+
+    /// Bound concurrent scans without charging the ordinary comment queue.
+    pub(crate) fn reserve_submission_scan(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.submission_scans).try_acquire_owned().ok()
     }
 }
 
@@ -93,7 +105,9 @@ impl Candidates {
 
     /// Whether all scheduled work has exited.
     pub(crate) async fn is_empty(&self) -> bool {
-        self.lookups.available_permits() == MAX_CANDIDATES && self.active.lock().await.is_empty()
+        self.lookups.available_permits() == MAX_CANDIDATES
+            && self.active.lock().await.is_empty()
+            && self.submissions.lock().await.is_empty()
     }
 
     /// Fill or drain the candidate queue independently of the watcher tasks.
@@ -245,7 +259,9 @@ impl TriggerOptIns {
             } else if self.branches.len() < MAX_TRIGGER_OPT_INS {
                 let _prior = self.branches.insert(target, OptIn { observed, primary });
             } else if !mem::replace(&mut self.warned_at_capacity, true) {
-                tracing::warn!("Forgejo trigger history full; additional opt-ins will not be remembered during config outages");
+                tracing::warn!(
+                    "Forgejo trigger history full; additional opt-ins will not be remembered during config outages"
+                );
             } else {
                 // The current readable opt-in still suppresses this callback.
             }
@@ -386,6 +402,119 @@ pub(crate) fn schedule_comment(
     });
 }
 
+/// Recover persisted wakeups on startup and retry when in-process queues were full.
+pub(crate) async fn recover_submissions(state: &AppState, after: i64) -> i64 {
+    let Some(deps) = state.forgejo.as_ref() else {
+        return 0;
+    };
+    let Some(store) = deps.submissions.get() else {
+        return 0;
+    };
+    match store.pending(after, MAX_CANDIDATES).await {
+        Ok(keys) => {
+            let next = if keys.len() == MAX_CANDIDATES {
+                keys.last().map_or(0, |entry| entry.0)
+            } else {
+                0
+            };
+            for (_, key) in keys {
+                start_submission(state, deps, key).await;
+            }
+            next
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not recover Forgejo submission wakeups");
+            after
+        }
+    }
+}
+
+/// Start at most one in-process drain for a PR. Failure to start leaves it pending.
+pub(crate) async fn start_submission(state: &AppState, deps: &ForgejoDeps, key: PrKey) {
+    {
+        let mut submissions = deps.review_candidates.submissions.lock().await;
+        if submissions.len() >= MAX_CANDIDATES || !submissions.insert(key.clone()) {
+            return;
+        }
+    }
+    let app = state.clone();
+    let forgejo = deps.clone();
+    tokio::spawn(async move {
+        let drain = async {
+            let store = forgejo
+                .submissions
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("Forgejo submission storage is not initialized"))?;
+            while let Some(generation) = store.generation(&key).await? {
+                if !run_submission(&app, &forgejo, &key).await {
+                    break;
+                }
+                store.complete(&key, generation).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(error) = drain.await {
+            tracing::warn!(%error, pr = key.pr_number, "could not drain Forgejo submission wakeup");
+        }
+        forgejo
+            .review_candidates
+            .submissions
+            .lock()
+            .await
+            .remove(&key);
+    });
+}
+
+/// Resolve the live revision and wait for a terminal review outcome.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "only the HTTP status determines retryability"
+)]
+async fn run_submission(state: &AppState, deps: &ForgejoDeps, key: &PrKey) -> bool {
+    let lookup = deps
+        .host
+        .get_pull_request(&key.owner, &key.repo, key.pr_number);
+    let pr = match timeout(API_TIMEOUT, lookup).await {
+        Ok(Ok(pr)) if pr.state.eq_ignore_ascii_case("open") => pr,
+        Ok(Ok(_)) => return true,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, pr = key.pr_number, "Forgejo submission lookup unavailable");
+            return matches!(
+                error,
+                ar_forgejo::Error::Api {
+                    status: 404 | 410,
+                    ..
+                }
+            );
+        }
+        Err(_) => return false,
+    };
+    let revision = Revision {
+        number: key.pr_number,
+        owner: key.owner.clone(),
+        repo: key.repo.clone(),
+        sha: pr.head.sha,
+    };
+    let (admitted, receipt) = oneshot::channel();
+    if enqueue(
+        state,
+        deps.clone(),
+        revision,
+        Trigger::Submission(admitted),
+        Instant::now(),
+        ready(false),
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    let Ok(completion) = receipt.await else {
+        return false;
+    };
+    completion.await.is_ok()
+}
+
 /// Retry transport failures, throttling and server errors, not missing PRs.
 #[expect(
     clippy::rest_pattern_accessible_field,
@@ -419,7 +548,7 @@ async fn enqueue(
     {
         return CandidateRejection::check_duplicate(duplicate).await;
     }
-    let force = matches!(trigger, Trigger::FollowUp);
+    let force = matches!(trigger, Trigger::FollowUp | Trigger::Submission(_));
     let pending_force = {
         let mut active = deps.review_candidates.active.lock().await;
         if active.len() >= MAX_CANDIDATES && !active.contains_key(&revision) {
@@ -428,6 +557,11 @@ async fn enqueue(
         // Keep the slot (or coalescing target) available until the delivery is claimed.
         CandidateRejection::check_duplicate(duplicate).await?;
         if let Some(pending) = active.get_mut(&revision) {
+            // A running watch may already have passed its final snapshot. Leave
+            // the durable wakeup queued rather than acknowledge ambiguous coverage.
+            if matches!(trigger, Trigger::Submission(_)) {
+                return Err(CandidateRejection::Full);
+            }
             if force {
                 pending.force.store(true, Ordering::Relaxed);
             }
@@ -445,12 +579,28 @@ async fn enqueue(
         pending_force
     };
     let watch_state = state.clone();
+    let mut submission = match trigger {
+        Trigger::Submission(admitted) => Some(admitted),
+        Trigger::FollowUp | Trigger::Push | Trigger::Transition => None,
+    };
     tokio::spawn(async move {
         let mut started = first_attempt;
         loop {
-            let dispatched =
-                watch(&watch_state, &deps.host, &revision, &pending_force, started).await;
+            let (dispatched, receipt) = watch(
+                &watch_state,
+                &deps.host,
+                &revision,
+                &pending_force,
+                started,
+                submission.is_some(),
+            )
+            .await;
             let mut active = deps.review_candidates.active.lock().await;
+            // Leave execution to the dispatcher and the durable drain; the
+            // watcher still releases or retries its slot at admission.
+            if let (Some(admitted), Some(completion_receipt)) = (submission.take(), receipt) {
+                let _closed = admitted.send(completion_receipt);
+            }
             let retry = active
                 .get_mut(&revision)
                 .is_some_and(|pending| mem::take(&mut pending.retry));
@@ -575,7 +725,8 @@ async fn admit(
     policy: &Policy,
     deadline: Instant,
     follow_up: &Arc<AtomicBool>,
-) -> Readiness {
+    track_completion: bool,
+) -> (Readiness, Option<oneshot::Receiver<()>>) {
     let worker_host = Arc::clone(host);
     let worker_triggers = Arc::clone(&state.forgejo_triggers);
     let worker_revision = revision.clone();
@@ -587,54 +738,59 @@ async fn admit(
         pr_number: revision.number,
         repo: revision.repo.clone(),
     };
-    state
-        .dispatcher
-        .dispatch_when_ready(
-            key,
-            Box::pin(async move {
-                if notify.is_closed() || Instant::now() >= deadline {
-                    return None;
-                }
-                // Later edits may not be in the final snapshot; keep them pending.
-                let force = pending_force.swap(false, Ordering::Relaxed);
-                let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
-                    // A switch back to CI (or any changed policy) invalidates an old watch.
-                    if load_policy(&worker_host, &worker_triggers, &worker_revision)
-                        .await?
-                        .as_ref()
-                        != Some(&worker_policy)
-                    {
-                        return Ok(Readiness::Obsolete);
-                    }
-                    reconcile(&worker_host, &worker_revision, &worker_policy).await
-                })
-                .await;
-                let outcome = match checked {
-                    Ok(Ok(readiness)) => readiness,
-                    _ => Readiness::Waiting,
-                };
-                match outcome {
-                    Readiness::Ready(mut review) => {
-                        review.job.force = force;
-                        notify
-                            .send(Readiness::Ready(review.clone()))
-                            .ok()
-                            .map(|()| review)
-                    }
-                    Readiness::Obsolete | Readiness::Waiting => {
-                        if force {
-                            pending_force.store(true, Ordering::Relaxed);
-                        }
-                        let _closed = notify.send(outcome);
-                        None
-                    }
-                }
-            }),
-        )
+    let prepare: ReviewPreparation = Box::pin(async move {
+        if notify.is_closed() || Instant::now() >= deadline {
+            return None;
+        }
+        // Later edits may not be in the final snapshot; keep them pending.
+        let force = pending_force.swap(false, Ordering::Relaxed);
+        let checked = timeout(remaining(deadline).min(API_TIMEOUT), async {
+            // A switch back to CI (or any changed policy) invalidates an old watch.
+            if load_policy(&worker_host, &worker_triggers, &worker_revision)
+                .await?
+                .as_ref()
+                != Some(&worker_policy)
+            {
+                return Ok(Readiness::Obsolete);
+            }
+            reconcile(&worker_host, &worker_revision, &worker_policy).await
+        })
         .await;
+        let outcome = match checked {
+            Ok(Ok(readiness)) => readiness,
+            _ => Readiness::Waiting,
+        };
+        match outcome {
+            Readiness::Ready(mut review) => {
+                review.job.force = force;
+                notify
+                    .send(Readiness::Ready(review.clone()))
+                    .ok()
+                    .map(|()| review)
+            }
+            Readiness::Obsolete | Readiness::Waiting => {
+                if force {
+                    pending_force.store(true, Ordering::Relaxed);
+                }
+                let _closed = notify.send(outcome);
+                None
+            }
+        }
+    });
+    let receipt = if track_completion {
+        let (complete, receipt) = oneshot::channel();
+        state
+            .dispatcher
+            .dispatch_when_ready_with_completion(key, prepare, complete)
+            .await;
+        Some(receipt)
+    } else {
+        state.dispatcher.dispatch_when_ready(key, prepare).await;
+        None
+    };
     match timeout(remaining(deadline), result).await {
-        Ok(Ok(outcome)) => outcome,
-        _ => Readiness::Waiting,
+        Ok(Ok(outcome)) => (outcome, receipt),
+        _ => (Readiness::Waiting, None),
     }
 }
 
@@ -678,13 +834,14 @@ async fn watch(
     revision: &Revision,
     pending_force: &Arc<AtomicBool>,
     started: Instant,
-) -> bool {
+    track_completion: bool,
+) -> (bool, Option<oneshot::Receiver<()>>) {
     let Some(deadline) = started.checked_add(WATCH_WINDOW) else {
-        return false;
+        return (false, None);
     };
     let Some(policy) = wait_for_policy(host, &state.forgejo_triggers, revision, deadline).await
     else {
-        return false;
+        return (false, None);
     };
     let mut delay = Duration::ZERO;
     let pending_id = if policy.config.required_checks.is_empty() {
@@ -703,17 +860,26 @@ async fn watch(
             reconcile(host, revision, &policy),
         )
         .await;
-        let outcome = match checked {
+        let (outcome, receipt) = match checked {
             Ok(Ok(Readiness::Ready(_))) => {
-                admit(state, host, revision, &policy, deadline, pending_force).await
+                admit(
+                    state,
+                    host,
+                    revision,
+                    &policy,
+                    deadline,
+                    pending_force,
+                    track_completion,
+                )
+                .await
             }
-            Ok(Ok(readiness)) => readiness,
-            _ => Readiness::Waiting,
+            Ok(Ok(readiness)) => (readiness, None),
+            _ => (Readiness::Waiting, None),
         };
         match outcome {
             Readiness::Ready(_) => {
                 state.metrics.record_job_dispatched();
-                return true;
+                return (true, receipt);
             }
             Readiness::Obsolete => break ReviewWaitEnd::Canceled,
             Readiness::Waiting => delay = backoff(delay),
@@ -722,7 +888,7 @@ async fn watch(
     if let Some(id) = pending_id {
         update_wait_status(host, revision, Some((id, reason))).await;
     }
-    false
+    (false, None)
 }
 
 /// Publish an advisory status without blocking the watch on a failed write.
