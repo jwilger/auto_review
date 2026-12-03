@@ -805,7 +805,7 @@ async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once(
                     .await
                     .status(),
                 status,
-                "unexpected status for {event}, delivery {uuid}"
+                "unexpected delivery status for {event}"
             );
             fixture.idle().await;
             assert_eq!(fixture.recorder.jobs().len(), count);
