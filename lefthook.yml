@@ -1,4 +1,12 @@
+assert_lefthook_installed: true
+no_auto_install: true
+
+pre-commit:
+  jobs:
+    - name: development-system-format-check
+      run: "'just' 'fmt'"
+
 pre-push:
-  commands:
-    full-verification:
-      run: just ci
+  jobs:
+    - name: development-system-full-verification
+      run: "'just' 'ci'"

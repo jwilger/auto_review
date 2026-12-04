@@ -13,6 +13,9 @@ __pycache__/
 /.remember/
 /.codex/state/
 /.worktrees/
+# Pi local goal state
+/.pi/.goals-pool-snapshot.json
+/.pi/goals/
 # Claude Code local (personal) settings
 /.claude/settings.local.json
 # Nix dev environment

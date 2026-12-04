@@ -1,0 +1,65 @@
+schema_version = 3
+
+[delivery]
+mode = "pull_request"
+trunk_branch = "main"
+merge_method = "squash"
+
+[forge]
+provider = "git_hub"
+repository = "jwilger/auto_review"
+
+[signing]
+commit = true
+tag = true
+
+[features]
+tiber = false
+agentic_systems = true
+eval_case_reporting = false
+
+# Inline Rust test modules share their production file's scope.
+[scopes.rust-and-schemas]
+category = "source"
+include = ["crates/*/src/**/*.rs", "crates/ar-prompts/schemas/*.json"]
+exclude = ["crates/*/src/**/tests/**/*.rs", "crates/*/src/**/tests.rs", "crates/ar-llm/src/testing.rs"]
+
+[scopes.deployment]
+category = "source"
+include = ["deploy/*-action/action.yml", "deploy/agentcore/Containerfile", "deploy/agentcore/*.{yml,json}", "deploy/grafana/*.json", "deploy/helm/**/*.{yaml,tpl}", "deploy/prometheus/*.yaml", "deploy/systemd/*.service", "deploy/systemd/*.env.example", ".auto_review.example.yaml"]
+exclude = ["deploy/prometheus/*.test.yaml"]
+
+[scopes.behavior-tests]
+category = "tests"
+include = ["crates/*/tests/**/*.{rs,json,toml,yaml,yml,txt,patch,diff,snap}", "crates/*/src/**/tests/**/*.rs", "crates/*/src/**/tests.rs", "crates/ar-llm/src/testing.rs", "tests/**/*.feature", "bench/fixtures/*.json", "deploy/prometheus/*.test.yaml", ".pi/packages/*/tests/**/*.{py,ts}"]
+
+[scopes.documentation]
+category = "documentation"
+include = ["docs/**/*.md", "README.md", "CONTRIBUTING.md", "CHANGELOG.md", "SECURITY.md", "CLA.md", "deploy/**/*.md", ".pi/packages/*/README.md"]
+
+[scopes.toolchain-and-maintenance]
+category = "developer_environment"
+include = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml", "rust-toolchain.toml", "flake.nix", "flake.lock", "bacon.toml", ".dockerignore", ".gitignore", "scripts/release", "scripts/**/*.py", ".pi/packages/*/package.json", ".pi/packages/*/**/*.ts"]
+exclude = [".pi/packages/*/tests/**"]
+
+[scopes.local-builds]
+category = "build_output"
+include = ["target/**", ".dependencies/**", ".direnv/**", "result", "result-*/**"]
+
+[commands.format-check]
+argv = ["just", "fmt"]
+capability = "verification"
+network = "denied"
+
+[commands.full-verification]
+argv = ["just", "ci"]
+capability = "verification"
+output_scopes = ["local-builds"]
+# Locked Cargo commands can fetch missing dependencies on a cold cache.
+network = "allowed"
+
+[commands.test]
+argv = ["just", "test"]
+capability = "tests"
+output_scopes = ["local-builds"]
+network = "allowed"
