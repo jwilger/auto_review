@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.8.2] - 2026-12-04
+
+### Other
+
+- share Development System configuration (#304)
+
 ## [1.8.1] - 2026-12-04
 
 ### Other
