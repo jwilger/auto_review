@@ -20,7 +20,7 @@ use std::env;
 use std::path::Path;
 use std::sync::{Mutex as BlockingMutex, PoisonError};
 use std::time::Instant;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 /// Fallback label for a review whose workspace could not be cloned at all
 /// (clone URL lookup or clone failed), so no local diff could be attempted.
@@ -208,6 +208,19 @@ pub trait JobDispatcher: Send + Sync {
         if let Some(review) = prepare.await {
             self.dispatch(review.job).await;
         }
+    }
+
+    /// Prepare a job at admission and signal after its terminal outcome.
+    /// Dropping the sender without signaling means completion is unconfirmed
+    /// (including when preparation yields no job or tracking is unsupported).
+    #[inline]
+    async fn dispatch_when_ready_with_completion(
+        &self,
+        key: PrKey,
+        prepare: ReviewPreparation,
+        _complete: oneshot::Sender<()>,
+    ) {
+        self.dispatch_when_ready(key, prepare).await;
     }
 }
 
@@ -431,6 +444,7 @@ impl SpawningDispatcher {
         &self,
         key: PrKey,
         prepare: impl Future<Output = Option<ReviewInput>> + Send + 'static,
+        complete: Option<oneshot::Sender<()>>,
     ) {
         let forgejo = Arc::clone(&self.host);
         let llm = Arc::clone(&self.llm);
@@ -527,6 +541,12 @@ impl SpawningDispatcher {
                 {
                     tracing::warn!(error = %post_err, "failed to post crash status");
                 }
+                if err.is_cancelled() {
+                    return;
+                }
+            }
+            if let Some(notify) = complete {
+                let _closed = notify.send(());
             }
         });
     }
@@ -625,16 +645,22 @@ impl SpawningDispatcher {
 impl JobDispatcher for SpawningDispatcher {
     #[inline]
     async fn dispatch(&self, job: ReviewJob) {
-        self.enqueue(job.pr_key(), ready(Some((job, None))));
+        self.enqueue(job.pr_key(), ready(Some((job, None))), None);
     }
 
     #[inline]
     async fn dispatch_when_ready(&self, key: PrKey, prepare: ReviewPreparation) {
-        self.enqueue(key, async move {
-            prepare
-                .await
-                .map(|review| (review.job, Some(review.snapshot)))
-        });
+        self.enqueue(key, review_input_from(prepare), None);
+    }
+
+    #[inline]
+    async fn dispatch_when_ready_with_completion(
+        &self,
+        key: PrKey,
+        prepare: ReviewPreparation,
+        complete: oneshot::Sender<()>,
+    ) {
+        self.enqueue(key, review_input_from(prepare), Some(complete));
     }
 }
 
@@ -729,6 +755,13 @@ pub async fn run_review_job(
         (job, None),
     )
     .await;
+}
+
+/// Convert a prepared review into the input shared by both dispatch paths.
+async fn review_input_from(prepare: ReviewPreparation) -> Option<ReviewInput> {
+    prepare
+        .await
+        .map(|review| (review.job, Some(review.snapshot)))
 }
 
 /// Run the dispatched job, rejecting any drift from its admitted PR state.

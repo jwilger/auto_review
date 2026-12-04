@@ -1,5 +1,7 @@
 use crate::config::{compose_state_path, resolve_db_backing, DbBacking};
 use crate::dedup::{DeliveryDedup, RecentDeliveries, SqliteDeliveries};
+use crate::forgejo_review::recover_submissions;
+use crate::forgejo_submissions::Submissions;
 use crate::metrics::{Metrics, MetricsObserver};
 use crate::poller::{ChatPoller, SharedCommentCursors, DEFAULT_POLL_INTERVAL};
 use crate::ratelimit::TokenBucket;
@@ -35,7 +37,13 @@ use std::{
 };
 #[cfg(unix)]
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
-use tokio::{net::TcpListener, process::Command as AsyncCommand, signal, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    process::Command as AsyncCommand,
+    signal,
+    sync::{Mutex, OnceCell},
+    time::sleep,
+};
 
 /// The default API root for GitHub App requests.
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -1651,6 +1659,30 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         env::var("AR_DEDUP_DB").ok().as_deref(),
         &default_state_path("dedup.db"),
     );
+    // Native review inventory progress shares the backing path but cannot be
+    // disabled or evicted with the transport-delivery dedup cache.
+    let submission_store = if forgejo_host.is_some() {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow the database path without consuming the backing"
+        )]
+        let path = match &dedup_backing {
+            DbBacking::Sqlite(path) => {
+                ensure_parent_dir(path).with_context(|| {
+                    format!("create parent dir for dedup db at {}", path.display())
+                })?;
+                Some(path.as_path())
+            }
+            DbBacking::InMemory => None,
+        };
+        Some(
+            Submissions::open(path)
+                .await
+                .context("open Forgejo submission progress")?,
+        )
+    } else {
+        None
+    };
     let (dedup_store, dedup_info): (Option<Arc<dyn DeliveryDedup>>, String) = if dedup_capacity == 0
     {
         tracing::info!("webhook delivery dedup: disabled (AR_DEDUP_CAPACITY=0)");
@@ -1726,12 +1758,11 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     let poll_interval_secs =
         parse_env::<u64>("AR_POLL_INTERVAL_SECS").unwrap_or(DEFAULT_POLL_INTERVAL.as_secs());
     let chat_comment_cursors: SharedCommentCursors = Arc::new(Mutex::new(HashMap::new()));
-    let mut poller_enabled = false;
-    match (forgejo_host.as_ref(), forgejo_dispatcher.as_ref()) {
+    let chat_poller = match (forgejo_host.as_ref(), forgejo_dispatcher.as_ref()) {
         (Some(forgejo), Some(dispatcher)) if poll_interval_secs > 0 => {
             let dispatcher_dyn: Arc<dyn ar_orchestrator::JobDispatcher> =
                 Arc::<SpawningDispatcher>::clone(dispatcher);
-            ChatPoller::new(
+            let poller = ChatPoller::new(
                 Arc::clone(forgejo),
                 Arc::clone(&llm_router),
                 Arc::clone(&learnings),
@@ -1741,19 +1772,25 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
                 bot_name.clone(),
             )
             .with_cursors(Arc::clone(&chat_comment_cursors))
-            .with_metrics(Arc::clone(&metrics))
-            .spawn(Duration::from_secs(poll_interval_secs));
-            poller_enabled = true;
+            .with_metrics(Arc::clone(&metrics));
             tracing::info!(
                 interval_secs = poll_interval_secs,
                 bot_login = %bot_login,
                 bot_name = %bot_name,
-                "chat poller running"
+                "chat poller configured"
             );
+            Some(poller)
         }
-        (Some(_), _) => tracing::info!("AR_POLL_INTERVAL_SECS=0; chat poller disabled"),
-        (None, _) => tracing::info!("Forgejo not configured; chat poller disabled"),
-    }
+        (Some(_), _) => {
+            tracing::info!("AR_POLL_INTERVAL_SECS=0; chat poller disabled");
+            None
+        }
+        (None, _) => {
+            tracing::info!("Forgejo not configured; chat poller disabled");
+            None
+        }
+    };
+    let poller_enabled = chat_poller.is_some();
 
     let github_deps = match github_config.as_ref() {
         Some(config) => {
@@ -1896,6 +1933,9 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
             learnings: Arc::clone(&learnings),
         });
     }
+    if let (Some(forgejo), Some(submissions)) = (state.forgejo.as_mut(), submission_store) {
+        forgejo.submissions = Arc::new(OnceCell::new_with(Some(submissions)));
+    }
     if let Some(readiness) = readiness_probe {
         state = state.with_readiness(readiness);
     }
@@ -1963,16 +2003,34 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         (None, None) => {} // intentional: no rate limit
     }
 
-    let app = build_router(state);
-
     let listener = TcpListener::bind(&startup_config.bind)
         .await
         .with_context(|| format!("bind {}", startup_config.bind))?;
+    let submission_recovery = state.forgejo.as_ref().map(|_| {
+        let app = state.clone();
+        tokio::spawn(async move {
+            let mut after = 0;
+            loop {
+                after = recover_submissions(&app, after).await;
+                sleep(Duration::from_secs(30)).await;
+            }
+        })
+    });
+    if let Some(poller) = chat_poller {
+        poller
+            .with_automatic_admission(state.clone())
+            .spawn(Duration::from_secs(poll_interval_secs));
+    }
+    let app = build_router(state);
     let bind = startup_config.bind;
     tracing::info!(%bind, "ar-gateway listening");
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    if let Some(task) = submission_recovery {
+        task.abort();
+    }
+    served?;
     tracing::info!("graceful shutdown complete");
     Ok(())
 }

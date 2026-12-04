@@ -252,6 +252,14 @@ async fn handle_pull_request(
     candidate_response(result, retry_on_full)
 }
 
+/// Whether a chat command can resolve to a re-review.
+fn may_request_re_review(command: &ChatCommand) -> bool {
+    matches!(
+        *command,
+        ChatCommand::ReReview | ChatCommand::Freeform(_) | ChatCommand::ReviewCorrection(_)
+    )
+}
+
 /// Schedules automatic follow-ups unless chat owns the re-review.
 async fn handle_comment(
     state: &AppState,
@@ -264,9 +272,14 @@ async fn handle_comment(
         && !evt.sender.is_bot()
         && !evt.sender.login.eq_ignore_ascii_case(&github.bot_login);
     let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
-    // Chat dispatches explicit re-reviews itself, bypassing the automatic watcher.
-    let automatic_follow_up = evt.follow_up && parsed != Some(ChatCommand::ReReview);
-    let reservation = match (human_creation, automatic_follow_up, evt.installation) {
+    // Top-level inline comments keep their chat surface. Only an actual
+    // re-review route can use the extra capacity reserved here for them.
+    let may_re_review = github.chat.is_some() && parsed.as_ref().is_some_and(may_request_re_review);
+    let reservation = match (
+        human_creation,
+        evt.follow_up || may_re_review,
+        evt.installation,
+    ) {
         (true, true, Some(installation)) => {
             // A failed reservation must leave the delivery ID available to a retry.
             let Some(permit) = github.review_candidates.reserve_comment() else {
@@ -319,6 +332,7 @@ async fn handle_comment(
         return accepted();
     };
 
+    let ordinary_follow_up = evt.follow_up;
     let issue_number = evt.pr_number;
     let commenter_login = evt.sender.login.clone();
     let host = Arc::clone(&github.host);
@@ -339,11 +353,13 @@ async fn handle_comment(
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
-        let intent = handler.resolve_intent(&command).await;
-        if let Some(schedule) = follow_up.filter(|_| !intent.is_re_review()) {
+        let route = handler.resolve_route(&ctx, &command).await;
+        if let Some(schedule) = follow_up.filter(|_| {
+            route.needs_automatic_admission() || (ordinary_follow_up && !route.is_re_review())
+        }) {
             schedule();
         }
-        if let Err(error) = handler.handle_resolved(ctx, command, intent).await {
+        if let Err(error) = handler.handle_resolved(ctx, command, &route).await {
             tracing::error!(
                 %owner, %repo, pr = issue_number, %error,
                 "github chat handler failed"
@@ -912,7 +928,7 @@ mod tests {
             "mention" | "mention-reply" => {
                 payload["comment"]["body"] = "@auto-review help".into();
             }
-            "re-review" | "re-review-reply" => {
+            "re-review" | "re-review-reply" | "re-review-root" => {
                 payload["comment"]["body"] = "@auto-review re-review".into();
             }
             "classified" | "classified-reply" => {
@@ -935,9 +951,10 @@ mod tests {
                 }
                 "pull_request"
             }
-            "reply" | "mention-reply" | "re-review-reply" | "classified-reply" | "root" => {
+            "reply" | "mention-reply" | "re-review-reply" | "classified-reply" | "root"
+            | "re-review-root" => {
                 payload["pull_request"] = serde_json::json!({"number": PR_NUMBER});
-                if kind != "root" {
+                if !kind.ends_with("root") {
                     payload["comment"]["in_reply_to_id"] = parent.into();
                 }
                 "pull_request_review_comment"
@@ -1705,12 +1722,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn signed_github_draft_re_reviews_obey_trusted_admission() {
+        for (kind, script) in [
+            ("re-review-root", [].as_slice()),
+            ("re-review", [].as_slice()),
+            ("classified-reply", [r#"{"intent":"re_review"}"#].as_slice()),
+        ] {
+            for allow in [true, false] {
+                assert_chat_comment_jobs_with_draft(kind, script, "review", Some(allow)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_github_re_review_honors_initial_route() {
+        for kind in ["draft-to-ready", "ready-to-draft", "unavailable-to-ready"] {
+            assert_chat_comment_jobs(kind, &[], "review").await;
+        }
+    }
+
     async fn assert_chat_comment_jobs(kind: &str, script: &[&str], reply: &str) {
+        assert_chat_comment_jobs_with_draft(kind, script, reply, None).await;
+    }
+
+    async fn mount_chat_comment_pr(github: &MockServer, kind: &str, draft_allowed: Option<bool>) {
+        let first = match kind {
+            "draft-to-ready" => Some(pr_response("deadbeef", true)),
+            "ready-to-draft" => Some(pr_response("deadbeef", false)),
+            "unavailable-to-ready" => Some(ResponseTemplate::new(503)),
+            _ => None,
+        };
+        if let Some(response) = first {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/42"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(github)
+                .await;
+        }
+        mount_pr(
+            github,
+            "deadbeef",
+            draft_allowed.is_some() || kind == "ready-to-draft",
+        )
+        .await;
+        if let Some(allow) = draft_allowed {
+            mount_policy(
+                github,
+                &format!("automatic_review:\n  allow_drafts: {allow}\n"),
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/contents/.auto_review.yaml"))
+                .and(query_param("ref", "topic"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("automatic_review:\n  allow_drafts: true\n"),
+                )
+                .expect(0)
+                .mount(github)
+                .await;
+        }
+    }
+
+    async fn assert_chat_comment_jobs_with_draft(
+        kind: &str,
+        script: &[&str],
+        reply: &str,
+        draft_allowed: Option<bool>,
+    ) {
         let github = MockServer::start().await;
         // No /repos/o/r/installation mock: the webhook's installation id
         // must be used directly.
         mount_installation_token(&github, INSTALLATION_ID).await;
-        mount_pull_request(&github, "deadbeef").await;
+        mount_chat_comment_pr(&github, kind, draft_allowed).await;
         Mock::given(method("POST"))
             .and(path("/repos/o/r/issues/42/comments"))
             .and(header("authorization", "Bearer ghs_installation"))
@@ -1739,15 +1826,33 @@ mod tests {
         let metrics = Arc::clone(&state.metrics);
         let app = build_router(state);
         for status in [StatusCode::ACCEPTED, StatusCode::OK] {
-            let request = followup_request(&deps.webhook_secret, kind, "chat-comment");
+            let event = if kind.contains("-to-") {
+                "re-review"
+            } else {
+                kind
+            };
+            let request = followup_request(&deps.webhook_secret, event, "chat-comment");
             assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
         }
         let posted = wait_for_request(&github, "/repos/o/r/issues/42/comments").await;
-        assert!(posted, "expected {reply} as a PR conversation comment");
+        assert!(posted, "expected a PR conversation comment");
         wait_for_watch_exit(&deps).await;
+        let expected_jobs = usize::from(draft_allowed != Some(false));
         let jobs = dispatcher.jobs();
-        assert_eq!(jobs.len(), 1, "{kind} should dispatch exactly one review");
-        assert!(jobs.first().unwrap().force);
+        assert_eq!(
+            jobs.len(),
+            expected_jobs,
+            "{kind}, draft admission: {draft_allowed:?}"
+        );
+        assert!(jobs
+            .iter()
+            .all(|job| job.force && job.head_sha == "deadbeef"));
+        if kind.contains("-to-") {
+            // Automatic admission captures the base SHA; only direct chat
+            // can submit a job without it.
+            let job = jobs.first().unwrap();
+            assert_eq!(job.base_sha.is_none(), kind == "ready-to-draft", "{kind}");
+        }
         assert_eq!(provider.call_count(), script.len());
         assert!(
             github

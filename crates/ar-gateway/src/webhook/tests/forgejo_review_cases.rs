@@ -2,13 +2,19 @@
 
 use super::*;
 use crate::dedup::RecentDeliveries;
+use crate::forgejo_review::recover_submissions;
+use crate::forgejo_submissions::Submissions;
 use crate::poller::{claim_chat_comment, ChatPoller, CommentCursor, SharedCommentCursors};
 use ar_forgejo::Client;
 use ar_llm::testing::ScriptedProvider;
-use core::future::Future;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::future::{ready, Future};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Mutex;
+use tokio::runtime::Builder;
+use tokio::sync::OnceCell;
 use tokio::time::{advance, pause, resume, sleep, timeout};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
@@ -19,6 +25,9 @@ const STATUSES: &str = "/api/v1/repos/o/r/statuses/deadbeef";
 const RUNS: &str = "/api/v1/repos/o/r/actions/runs";
 const JOBS: &str = "/api/v1/repos/o/r/actions/runs/56/jobs";
 const PR: u64 = 7;
+const ONE: u64 = 1;
+const PAGE_LIMIT: u64 = 50;
+const LATE_REVIEW: u64 = 43;
 const RUN: u64 = 56;
 const WAIT: u64 = 17;
 
@@ -111,18 +120,31 @@ impl Fixture {
         self.server.received_requests().await.unwrap()
     }
 
+    async fn status_writes(&self) -> Vec<Value> {
+        self.requests()
+            .await
+            .iter()
+            .filter(|request| request.method.as_str() == "POST" && request.url.path() == STATUSES)
+            .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap())
+            .collect()
+    }
+
+    async fn use_submission_db(&mut self, path: &Path) {
+        let store = Submissions::open(Some(path)).await.unwrap();
+        self.state.forgejo.as_mut().unwrap().submissions =
+            Arc::new(OnceCell::new_with(Some(store)));
+        self.app = build_router(self.state.clone());
+    }
+
     async fn waiting_status(&self) {
-        let pending = Arc::new(AtomicBool::new(false));
-        let posted = Arc::clone(&pending);
+        let latest = Arc::new(Mutex::new(None::<Value>));
+        let posted = Arc::clone(&latest);
         Mock::given(method("GET"))
             .and(path(STATUSES))
             .and(query_param("page", "1"))
             .respond_with(move |_: &MockRequest| {
-                let rows = if posted.load(Ordering::SeqCst) {
-                    json!([{"id":WAIT,"context":"auto_review","status":"pending"}])
-                } else {
-                    json!([])
-                };
+                let row = posted.lock().unwrap();
+                let rows: Vec<_> = row.iter().collect();
                 ResponseTemplate::new(200).set_body_json(rows)
             })
             .mount(&self.server)
@@ -131,11 +153,17 @@ impl Fixture {
             .and(path(STATUSES))
             .respond_with(move |request: &MockRequest| {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                if body["state"] == "pending" {
-                    pending.store(true, Ordering::SeqCst);
-                }
+                *latest.lock().unwrap() = Some(json!({
+                    "id": WAIT, "context": "auto_review", "status": body["state"],
+                    "description": body["description"], "creator": {"login": "bot"},
+                }));
                 ResponseTemplate::new(201).set_body_json(json!({"id":WAIT}))
             })
+            .mount(&self.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login":"bot"})))
             .mount(&self.server)
             .await;
     }
@@ -401,6 +429,112 @@ async fn signed_forgejo_question_keeps_automatic_followup() {
     }
 }
 
+#[tokio::test]
+async fn signed_forgejo_draft_re_reviews_obey_trusted_admission() {
+    for (body, script) in [
+        ("@auto-review re-review", [].as_slice()),
+        (
+            "@auto-review take another look",
+            [r#"{"intent":"re_review"}"#].as_slice(),
+        ),
+    ] {
+        for poller_first in [false, true] {
+            for allow in [true, false] {
+                let policy = format!("{POLICY}  allow_drafts: {allow}\n");
+                assert_forgejo_chat_comment_jobs_with_draft(
+                    &policy,
+                    body,
+                    script,
+                    "review",
+                    poller_first.then_some(false),
+                    Some(allow),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn forgejo_poller_only_draft_re_review_obeys_trusted_admission() {
+    for allow in [true, false] {
+        let policy = format!("{POLICY}  allow_drafts: {allow}\n");
+        assert_forgejo_chat_comment_jobs_with_draft(
+            &policy,
+            "@auto-review re-review",
+            &[],
+            "review",
+            Some(true),
+            Some(allow),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn signed_forgejo_and_poller_share_an_in_flight_re_review_route() {
+    let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let pr_path = "/api/v1/repos/o/r/pulls/7";
+    Mock::given(method("GET"))
+        .and(path(pr_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "number": PR, "title": "live title", "state": "open", "draft": true,
+                    "head": {"ref": "topic", "sha": "deadbeef"},
+                    "base": {"ref": "main", "sha": "cafef00d"}
+                }))
+                .set_delay(Duration::from_secs(1)),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    let comments = "/api/v1/repos/o/r/issues/7/comments";
+    Mock::given(method("POST"))
+        .and(path(comments))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": PR})))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    let chat = crate::ChatDeps {
+        forgejo: Arc::clone(&fixture.state.forgejo.as_ref().unwrap().host),
+        llm: Arc::new(ar_llm::Router::new()),
+        learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+    };
+    let cursors = SharedCommentCursors::default();
+    fixture.app = build_router(
+        fixture
+            .state
+            .clone()
+            .with_chat(chat.clone())
+            .with_chat_comment_cursors(Arc::clone(&cursors)),
+    );
+    let mut payload = comment_payload();
+    payload["comment"]["body"] = "@auto-review re-review".into();
+    let comment = &payload["comment"];
+    tokio::join!(
+        poll_comment(&fixture, &chat, &cursors, comment, false),
+        async {
+            eventually(|| async {
+                fixture.requests().await.iter().any(|request| {
+                    request.method.as_str() == "GET" && request.url.path() == pr_path
+                })
+            })
+            .await;
+            let response = fixture
+                .post_payload("issue_comment", payload.clone(), "overlap")
+                .await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+    );
+    fixture.idle().await;
+    let jobs = fixture.recorder.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs.first().unwrap().base_sha.is_some());
+}
+
 async fn assert_forgejo_chat_comment_jobs(
     policy: &str,
     body: &str,
@@ -408,7 +542,43 @@ async fn assert_forgejo_chat_comment_jobs(
     reply: &str,
     poller_first: bool,
 ) {
-    let mut fixture = Fixture::new(policy, "deadbeef", Arc::default()).await;
+    assert_forgejo_chat_comment_jobs_with_draft(
+        policy,
+        body,
+        script,
+        reply,
+        poller_first.then_some(false),
+        None,
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "shared signed webhook and poller integration fixture"
+)]
+async fn assert_forgejo_chat_comment_jobs_with_draft(
+    policy: &str,
+    body: &str,
+    script: &[&str],
+    reply: &str,
+    poller_only: Option<bool>,
+    draft_allowed: Option<bool>,
+) {
+    let draft = Arc::new(AtomicBool::new(draft_allowed.is_some()));
+    let mut fixture = Fixture::new(policy, "deadbeef", draft).await;
+    if draft_allowed.is_some() {
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
+            .and(query_param("ref", "topic"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{POLICY}  allow_drafts: true\n")),
+            )
+            .expect(0)
+            .mount(&fixture.server)
+            .await;
+    }
     let comments = "/api/v1/repos/o/r/issues/7/comments";
     let reply_id: u64 = 99;
     Mock::given(method("POST"))
@@ -429,33 +599,25 @@ async fn assert_forgejo_chat_comment_jobs(
     let mut payload = comment_payload();
     payload["comment"]["body"] = body.into();
     let cursors = SharedCommentCursors::default();
-    if poller_first {
+    if poller_only.is_some() {
         let comment = &payload["comment"];
-        poll_comment(&fixture, &chat, &cursors, comment).await;
+        poll_comment(
+            &fixture,
+            &chat,
+            &cursors,
+            comment,
+            poller_only == Some(true),
+        )
+        .await;
         let key = PrKey {
             owner: "o".into(),
             repo: "r".into(),
             pr_number: PR,
         };
         let id = comment["id"].as_u64().unwrap();
-        let handler = ChatHandler {
-            host: chat.forgejo.as_ref(),
-            llm: &chat.llm,
-            learnings: chat.learnings.as_ref(),
-            dispatcher: None,
-        };
-        let ordinary = handler.resolve_intent(&ChatCommand::Help).await;
         // Delay the signed webhook past the old 1,024-route retention limit.
         for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
-            let claim = claim_chat_route(&cursors, key.clone(), newer_id).await;
-            assert!(
-                matches!(claim, ChatClaim::Owned(_)),
-                "expected to claim {newer_id}"
-            );
-            let ChatClaim::Owned(route) = claim else {
-                return;
-            };
-            finish_chat_route(&cursors, &key, newer_id, &route, ordinary).await;
+            assert!(claim_chat_comment(&cursors, key.clone(), newer_id).await);
         }
     }
     fixture.app = build_router(
@@ -465,7 +627,10 @@ async fn assert_forgejo_chat_comment_jobs(
             .with_chat(chat)
             .with_chat_comment_cursors(cursors),
     );
-    for (delivery, status) in [("first", StatusCode::ACCEPTED), ("replay", StatusCode::OK)] {
+    for (delivery, status) in [("first", StatusCode::ACCEPTED), ("replay", StatusCode::OK)]
+        .into_iter()
+        .filter(|_| poller_only != Some(true))
+    {
         let response = fixture
             .post_payload("issue_comment", payload.clone(), delivery)
             .await;
@@ -480,13 +645,16 @@ async fn assert_forgejo_chat_comment_jobs(
     })
     .await;
     fixture.idle().await;
+    let expected_jobs = usize::from(draft_allowed != Some(false));
     let jobs = fixture.recorder.jobs();
     assert_eq!(
         jobs.len(),
-        1,
-        "{body} with {policy} should dispatch exactly one review"
+        expected_jobs,
+        "{body}, draft admission: {draft_allowed:?}"
     );
-    assert!(jobs.first().unwrap().force);
+    assert!(jobs
+        .iter()
+        .all(|job| job.force && job.head_sha == "deadbeef"));
     assert_eq!(provider.call_count(), script.len());
     assert!(
         fixture
@@ -508,6 +676,7 @@ async fn poll_comment(
     chat: &crate::ChatDeps,
     cursors: &SharedCommentCursors,
     comment: &Value,
+    inline: bool,
 ) {
     use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory as _};
     let history = Arc::new(InMemoryReviewHistory::new());
@@ -518,9 +687,19 @@ async fn poll_comment(
     };
     history.record(&key, "deadbeef").await.unwrap();
     cursors.lock().await.insert(key, CommentCursor::at(0));
+    let (conversation, reviews, thread) = if inline {
+        (
+            json!([]),
+            json!([{"id": RUN, "state": "COMMENT", "comments_count": ONE}]),
+            json!([comment]),
+        )
+    } else {
+        (json!([comment]), json!([]), json!([]))
+    };
     for (endpoint, response) in [
-        ("/api/v1/repos/o/r/issues/7/comments", json!([comment])),
-        ("/api/v1/repos/o/r/pulls/7/reviews", json!([])),
+        ("/api/v1/repos/o/r/issues/7/comments", conversation),
+        ("/api/v1/repos/o/r/pulls/7/reviews", reviews),
+        ("/api/v1/repos/o/r/pulls/7/reviews/56/comments", thread),
     ] {
         Mock::given(method("GET"))
             .and(path(endpoint))
@@ -538,6 +717,7 @@ async fn poll_comment(
         "auto-review",
     )
     .with_cursors(Arc::clone(cursors))
+    .with_automatic_admission(fixture.state.clone())
     .poll_once()
     .await
     .unwrap();
@@ -546,30 +726,94 @@ async fn poll_comment(
 #[tokio::test]
 async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
-    for (index, event) in [
-        "pull_request_review_comment",
-        "pull_request_review_approved",
-        "pull_request_review_rejected",
+    let reviews_path = "/api/v1/repos/o/r/pulls/7/reviews";
+    Mock::given(method("GET"))
+        .and(path("/api/v1/settings/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"max_response_items": ONE})))
+        .mount(&fixture.server)
+        .await;
+    // A server can clamp the requested page size and hide drafts after paging.
+    // Page 1 is empty but still contributes to the raw total count.
+    let reviews = Arc::new(Mutex::new(vec![None]));
+    let snapshot = Arc::clone(&reviews);
+    Mock::given(method("GET"))
+        .and(path(reviews_path))
+        .respond_with(move |request: &MockRequest| {
+            let page: usize = request
+                .url
+                .query_pairs()
+                .find(|entry| entry.0 == "page")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            let rows = snapshot.lock().unwrap();
+            let visible: Vec<_> = rows
+                .get(page - 1)
+                .and_then(Option::as_ref)
+                .into_iter()
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", rows.len().to_string())
+                .set_body_json(visible)
+        })
+        .mount(&fixture.server)
+        .await;
+    let mut baseline: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    baseline["review"] = json!({"type": "comment", "content": "review summary"});
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", baseline, "baseline")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for (index, (event, review_type, review_state)) in [
+        ("pull_request_review_comment", "comment", "COMMENT"),
+        ("pull_request_review_approved", "approved", "APPROVED"),
+        (
+            "pull_request_review_rejected",
+            "rejected",
+            "REQUEST_CHANGES",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
-        payload["review"] = json!({"type": "comment", "content": "review summary"});
-        for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+        payload["review"] = json!({"type": review_type, "content": "review summary"});
+        let delivery = format!("00000000-0000-4000-8000-0000000000{index}0");
+        let replay = format!("00000000-0000-4000-8000-0000000000{index}1");
+        let next = format!("00000000-0000-4000-8000-0000000000{index}2");
+        let previous = index * 2;
+        let reviewer_id: u64 = 1;
+        let row = |id| json!({"id": id, "state": review_state, "user": {"id": reviewer_id, "login": "u"}});
+        reviews.lock().unwrap().push(Some(row(previous + 1)));
+        for (uuid, status, count) in [
+            (&delivery, StatusCode::ACCEPTED, previous + 1),
+            (&delivery, StatusCode::OK, previous + 1),
+            (&replay, StatusCode::OK, previous + 1),
+            (&next, StatusCode::ACCEPTED, previous + 2),
+        ] {
+            if uuid == &next {
+                // This distinct submission is invisible in the signed payload.
+                reviews.lock().unwrap().push(Some(row(previous + 2)));
+            }
             assert_eq!(
                 fixture
-                    .post_payload(event, payload.clone(), event)
+                    .post_payload(event, payload.clone(), uuid)
                     .await
                     .status(),
-                status
+                status,
+                "unexpected delivery status for {event}"
             );
+            fixture.idle().await;
+            assert_eq!(fixture.recorder.jobs().len(), count);
         }
-        fixture.idle().await;
         let jobs = fixture.recorder.jobs();
-        assert_eq!(jobs.len(), index + 1);
-        assert!(jobs[index].force);
-        assert_eq!(jobs[index].head_sha, "deadbeef");
+        assert!(jobs[previous..]
+            .iter()
+            .all(|job| job.force && job.head_sha == "deadbeef"));
         payload["sender"]["is_bot"] = true.into();
         assert_eq!(
             fixture
@@ -579,8 +823,361 @@ async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once(
             StatusCode::ACCEPTED
         );
         fixture.idle().await;
-        assert_eq!(fixture.recorder.jobs().len(), index + 1);
+        assert_eq!(fixture.recorder.jobs().len(), previous + 2);
     }
+}
+
+#[tokio::test]
+async fn forgejo_submission_reconciles_new_inventory_without_replaying_history() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let total = Arc::new(AtomicUsize::new(12));
+    let snapshot = Arc::clone(&total);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+        .respond_with(move |request: &MockRequest| {
+            let count = snapshot.load(Ordering::SeqCst);
+            let page = request
+                .url
+                .query_pairs()
+                .find(|pair| pair.0 == "page")
+                .unwrap()
+                .1;
+            assert_eq!(page, "1");
+            let rows: Vec<_> = (1..=count)
+                .map(|id| json!({"id": id, "state": "COMMENT", "user": {"id": ONE, "login": "u"}}))
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", count.to_string())
+                .set_body_json(rows)
+        })
+        .mount(&fixture.server)
+        .await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    let post =
+        |delivery| fixture.post_payload("pull_request_review_comment", payload.clone(), delivery);
+    assert_eq!(post("historical-replay").await.status(), StatusCode::OK);
+    fixture.idle().await;
+    assert!(
+        fixture.recorder.jobs().is_empty(),
+        "the initial inventory is a baseline, not work"
+    );
+    total.store(14, Ordering::SeqCst);
+    let mut other_actor = payload.clone();
+    other_actor["sender"]["login"] = "other-reviewer".into();
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", other_actor, "other-sender")
+            .await
+            .status(),
+        StatusCode::OK,
+        "rows from a different actor must not advance progress"
+    );
+    assert_eq!(post("new-one").await.status(), StatusCode::ACCEPTED);
+    fixture.idle().await;
+    assert_eq!(post("new-two").await.status(), StatusCode::OK);
+    assert_eq!(post("native-replay").await.status(), StatusCode::OK);
+    fixture.idle().await;
+    assert_eq!(
+        fixture.recorder.jobs().len(),
+        1,
+        "two visible submissions coalesce and reviewing an inventory larger than the delivery LRU must not cause replay"
+    );
+}
+
+#[tokio::test]
+async fn forgejo_submission_rejects_an_ambiguous_empty_page() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&fixture.server)
+        .await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", payload, "no-pagination")
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn forgejo_submission_recovers_pending_wakeup_and_checkpoint_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dedup.sqlite");
+    let mut fixture =
+        Fixture::with_initial_lookup_failure(POLICY, "deadbeef", Arc::default(), true).await;
+    fixture.use_submission_db(&db).await;
+    // A Link response can have an empty first page. Do not follow its URL;
+    // fetch only the next page on the configured Forgejo origin.
+    let newest = Arc::new(AtomicU64::new(4));
+    let inventory = |latest: Arc<AtomicU64>| {
+        Mock::given(method("GET")).and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+            .respond_with(move |request: &MockRequest| {
+                let page = request.url.query_pairs().find(|pair| pair.0 == "page").unwrap().1;
+                if page == "1" {
+                    ResponseTemplate::new(200).insert_header("link", "<https://unrelated.invalid/api/v1/repos/o/r/pulls/7/reviews?page=2>; rel=\"next\", <https://unrelated.invalid/api/v1/repos/o/r/pulls/7/reviews?page=2>; rel=\"last\"").set_body_json(json!([]))
+                } else {
+                    assert_eq!(page, "2");
+                    let rows: Vec<_> = (4..=latest.load(Ordering::SeqCst))
+                        .map(|id| json!({"id": id, "state": "COMMENT", "user": {"login": "u"}})).collect();
+                    ResponseTemplate::new(200).set_body_json(rows)
+                }
+            })
+    };
+    inventory(Arc::clone(&newest)).mount(&fixture.server).await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", payload.clone(), "baseline")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    newest.store(5, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", payload.clone(), "submit")
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    fixture.idle().await;
+    assert!(fixture.recorder.jobs().is_empty());
+    drop(fixture);
+
+    let mut restarted = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    restarted.use_submission_db(&db).await;
+    inventory(newest).mount(&restarted.server).await;
+    assert_eq!(recover_submissions(&restarted.state, 0).await, 0);
+    restarted.idle().await;
+    assert_eq!(restarted.recorder.jobs().len(), 1);
+    assert_eq!(
+        restarted
+            .post_payload("pull_request_review_comment", payload, "native-replay")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    restarted.idle().await;
+    assert_eq!(restarted.recorder.jobs().len(), 1);
+}
+
+#[test]
+fn forgejo_submission_recovers_review_interrupted_after_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dedup.sqlite");
+    let runtime = || Builder::new_current_thread().enable_all().build().unwrap();
+    let total = Arc::new(AtomicU64::new(ONE));
+    let inventory = || {
+        let observed_total = Arc::clone(&total);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+            .respond_with(move |_: &MockRequest| {
+                let count = observed_total.load(Ordering::SeqCst);
+                let rows: Vec<_> = (1..=count)
+                    .map(|id| json!({"id": id, "state": "COMMENT", "user": {"login": "u"}}))
+                    .collect();
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", count.to_string())
+                    .set_body_json(rows)
+            })
+    };
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    let first = runtime();
+    let _interrupted = first.block_on(async {
+        let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+        let host = Arc::clone(&fixture.state.forgejo.as_ref().unwrap().host);
+        fixture.state.dispatcher = Arc::new(ar_orchestrator::SpawningDispatcher::new(
+            host,
+            Arc::new(ar_llm::Router::new()),
+            fixture.server.uri(),
+            "forgejo-token",
+        ));
+        fixture.use_submission_db(&db).await;
+        inventory().mount(&fixture.server).await;
+        let running = Arc::new(AtomicBool::new(false));
+        let started = Arc::clone(&running);
+        let stalled = Mock::given(method("POST"))
+            .and(path(STATUSES))
+            .respond_with(move |request: &MockRequest| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["state"], "pending");
+                started.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(201).set_delay(Duration::from_secs(60))
+            })
+            .mount_as_scoped(&fixture.server)
+            .await;
+        assert_eq!(
+            fixture
+                .post_payload("pull_request_review_comment", payload.clone(), "baseline")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        total.fetch_add(ONE, Ordering::SeqCst);
+        assert_eq!(
+            fixture
+                .post_payload("pull_request_review_comment", payload.clone(), "submit")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        eventually(|| ready(running.load(Ordering::SeqCst))).await;
+        // Allow an admission-time acknowledgement to reach SQLite while the
+        // actual review is blocked in its first status request.
+        let deps = fixture.state.forgejo.as_ref().unwrap();
+        let _admission_result = timeout(Duration::from_secs(1), async {
+            while !deps.review_candidates.is_empty().await {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        (fixture, stalled)
+    });
+    drop(first);
+
+    runtime().block_on(async {
+        let mut restarted = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+        restarted.use_submission_db(&db).await;
+        inventory().mount(&restarted.server).await;
+        assert_eq!(recover_submissions(&restarted.state, 0).await, 0);
+        restarted.idle().await;
+        assert_eq!(
+            restarted.recorder.jobs().len(),
+            1,
+            "startup must recover the admitted but unfinished review"
+        );
+        assert!(restarted.recorder.jobs()[0].force);
+        assert_eq!(recover_submissions(&restarted.state, 0).await, 0);
+        assert_eq!(
+            restarted
+                .post_payload("pull_request_review_comment", payload, "native-replay")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        restarted.idle().await;
+        assert_eq!(restarted.recorder.jobs().len(), 1);
+    });
+}
+
+#[tokio::test]
+async fn forgejo_submission_recovery_leaves_expired_watch_status_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
+    fixture
+        .use_submission_db(&dir.path().join("dedup.sqlite"))
+        .await;
+    fixture.waiting_status().await;
+    fixture.jobs_api(Arc::default()).await;
+    let total = Arc::new(AtomicU64::new(ONE));
+    let observed_total = Arc::clone(&total);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+        .respond_with(move |_: &MockRequest| {
+            let count = observed_total.load(Ordering::SeqCst);
+            let rows: Vec<_> = (1..=count)
+                .map(|id| json!({"id": id, "state": "COMMENT", "user": {"login": "u"}}))
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", count.to_string())
+                .set_body_json(rows)
+        })
+        .mount(&fixture.server)
+        .await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    let post =
+        |delivery| fixture.post_payload("pull_request_review_comment", payload.clone(), delivery);
+    assert_eq!(post("baseline").await.status(), StatusCode::OK);
+    total.fetch_add(ONE, Ordering::SeqCst);
+    assert_eq!(post("submit").await.status(), StatusCode::ACCEPTED);
+    eventually(|| async {
+        fixture
+            .requests()
+            .await
+            .iter()
+            .any(|request| request.url.path() == JOBS)
+    })
+    .await;
+
+    pause();
+    advance(Duration::from_hours(2)).await;
+    resume();
+    fixture.idle().await;
+    let statuses = fixture.status_writes().await;
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["state"], "pending");
+    assert_eq!(statuses[1]["state"], "error");
+    let description = statuses[1]["description"].as_str().unwrap();
+    assert!(description.contains("timed out") && description.contains("re-review"));
+
+    assert_eq!(recover_submissions(&fixture.state, 0).await, 0);
+    let deps = fixture.state.forgejo.as_ref().unwrap();
+    eventually(|| async {
+        deps.review_candidates.is_empty().await
+            || fixture.status_writes().await.len() > statuses.len()
+    })
+    .await;
+    assert_eq!(
+        fixture.status_writes().await,
+        statuses,
+        "recovery must not replace the timeout status"
+    );
+    assert!(fixture.recorder.jobs().is_empty());
+}
+
+#[tokio::test]
+async fn forgejo_submission_uses_raw_page_width_for_sparse_legacy_inventory() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/settings/api"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"max_response_items": PAGE_LIMIT})),
+        )
+        .mount(&fixture.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/o/r/pulls/7/reviews"))
+        .respond_with(|request: &MockRequest| {
+            let page = request
+                .url
+                .query_pairs()
+                .find(|pair| pair.0 == "page")
+                .unwrap()
+                .1;
+            let rows = if page == "3" {
+                json!([{"id": LATE_REVIEW, "state": "COMMENT", "user": {"login": "u"}}])
+            } else {
+                assert!(
+                    matches!(page.as_ref(), "1" | "2"),
+                    "unexpected inventory page: {page}"
+                );
+                json!([])
+            };
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", "101")
+                .set_body_json(rows)
+        })
+        .expect(3)
+        .mount(&fixture.server)
+        .await;
+    let mut payload: Value = serde_json::from_slice(&pr_payload("reviewed", false)).unwrap();
+    payload["review"] = json!({"type": "comment", "content": "review summary"});
+    assert_eq!(
+        fixture
+            .post_payload("pull_request_review_comment", payload, "sparse")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(fixture.recorder.jobs().is_empty());
 }
 
 #[tokio::test]

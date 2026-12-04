@@ -1,5 +1,6 @@
 use crate::dedup::CheckResult;
 use crate::forgejo_review;
+use crate::forgejo_submissions::{Progress, Submissions};
 use crate::hmac::{verify, HmacError};
 use crate::poller::{claim_chat_route, finish_chat_route, ChatClaim};
 use crate::{AppState, ForgejoDeps};
@@ -16,9 +17,11 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use core::future::Future;
+use core::time::Duration;
 use serde::{de::IgnoredAny, Deserialize};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 
 /// Forgejo's HMAC signature header.
 const SIG_HEADER: &str = "x-forgejo-signature";
@@ -230,7 +233,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 Some("pull_request_review_rejected")
             )
     ) {
-        return handle_submitted_review(&state, &body, delivery_id).await;
+        return process_forgejo_review(&state, &body).await;
     }
     if matches!(event, "issue_comment" | "pull_request_comment") {
         return handle_issue_comment(&state, &body, delivery_id).await;
@@ -253,11 +256,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
 
 /// A submitted review can publish pending replies. Treat it as a wakeup only:
 /// reconciliation independently fetches and evaluates the actual owned threads.
-async fn handle_submitted_review(
-    state: &AppState,
-    body: &[u8],
-    delivery_id: Option<&str>,
-) -> Response {
+async fn process_forgejo_review(state: &AppState, body: &[u8]) -> Response {
     #[derive(Deserialize)]
     struct Submission {
         action: String,
@@ -276,24 +275,60 @@ async fn handle_submitted_review(
     {
         return (StatusCode::ACCEPTED, "").into_response();
     }
-    let Some(permit) = forgejo.review_candidates.reserve_comment() else {
+    let owner = pr.repository.owner.login;
+    let repo = pr.repository.name;
+    if !is_safe_repo_path_segment(&owner) || !is_safe_repo_path_segment(&repo) {
+        return (StatusCode::ACCEPTED, "").into_response();
+    }
+    let Some(_permit) = forgejo.review_candidates.reserve_submission_scan() else {
         return reject(
             StatusCode::SERVICE_UNAVAILABLE,
-            "follow-up head lookup queue is full",
+            "Forgejo review inventory queue is full",
         );
     };
-    if is_duplicate(state, delivery_id).await {
-        return (StatusCode::OK, "duplicate").into_response();
+    let inventory = forgejo
+        .host
+        .review_submission_inventory(&owner, &repo, pr.number);
+    let Ok(Ok(reviews)) = timeout(Duration::from_secs(5), inventory).await else {
+        return reject(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Forgejo review inventory unavailable",
+        );
+    };
+    let key = PrKey {
+        owner: owner.to_ascii_lowercase(),
+        repo: repo.to_ascii_lowercase(),
+        pr_number: pr.number,
+    };
+    // Forgejo replays change UUIDs and the signed body has no review ID.
+    // Checkpoint a complete inventory without matching a row to this delivery.
+    let progress = async {
+        let store = forgejo
+            .submissions
+            .get_or_try_init(|| Submissions::open(None))
+            .await?;
+        store.observe(&key, &submission.sender.login, reviews).await
     }
-    forgejo_review::schedule_comment(
-        state,
-        forgejo.clone(),
-        pr.repository.owner.login,
-        pr.repository.name,
-        pr.number,
-        permit,
-    );
-    (StatusCode::ACCEPTED, "").into_response()
+    .await;
+    match progress {
+        Ok(Progress::Baseline) => (StatusCode::OK, "review inventory initialized").into_response(),
+        Ok(Progress::New | Progress::Unchanged) => {
+            // An unchanged replay may still be useful if an earlier wakeup is pending.
+            forgejo_review::start_submission(state, forgejo, key).await;
+            if matches!(progress, Ok(Progress::New)) {
+                (StatusCode::ACCEPTED, "").into_response()
+            } else {
+                (StatusCode::OK, "no new reviews").into_response()
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not checkpoint Forgejo review inventory");
+            reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Forgejo review checkpoint unavailable",
+            )
+        }
+    }
 }
 
 /// Claim the delivery and reserve a follow-up slot before resolving chat intent.
@@ -365,10 +400,8 @@ async fn handle_issue_comment(
         && !evt.sender.is_bot
         && !is_bot_self(&evt.sender.login, &state.bot_login);
     let command = human_pr_creation.then(|| parse_chat_command(&evt.comment.body, &state.bot_name));
-    // Chat dispatches explicit re-reviews itself, including on CI-only repositories.
-    let automatic_follow_up = command != Some(ChatCommand::ReReview);
     let admission = match (human_pr_creation, state.forgejo.as_ref()) {
-        (true, Some(forgejo)) => admit_pr_comment(state, forgejo, &evt, automatic_follow_up).await,
+        (true, Some(forgejo)) => admit_pr_comment(state, forgejo, &evt, true).await,
         _ => CandidateRejection::check_duplicate(is_duplicate(state, delivery_id))
             .await
             .map(|()| None),
@@ -464,21 +497,6 @@ async fn route_comment_chat(
             learnings: chat.learnings.as_ref(),
             dispatcher: Some(dispatcher),
         };
-        let intent = if let Some(cell) = route {
-            let intent = *cell.get_or_init(|| handler.resolve_intent(&command)).await;
-            if let Some(shared) = cursors.as_ref() {
-                finish_chat_route(shared, &key, comment_id, &cell, intent).await;
-            }
-            intent
-        } else {
-            handler.resolve_intent(&command).await
-        };
-        if let Some(schedule) = follow_up.filter(|_| !intent.is_re_review()) {
-            schedule();
-        }
-        if !owns_chat {
-            return;
-        }
         let ctx = ChatContext {
             owner: &key.owner,
             repo: &key.repo,
@@ -487,7 +505,27 @@ async fn route_comment_chat(
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
-        if let Err(error) = handler.handle_resolved(ctx, command, intent).await {
+        let local;
+        let selected = if let Some(cell) = route.as_ref() {
+            cell.get_or_init(|| handler.resolve_route(&ctx, &command))
+                .await
+        } else {
+            local = handler.resolve_route(&ctx, &command).await;
+            &local
+        };
+        let schedule_follow_up =
+            if let (Some(shared), Some(cell)) = (cursors.as_ref(), route.as_ref()) {
+                finish_chat_route(shared, &key, comment_id, cell, follow_up.is_some()).await
+            } else {
+                !selected.is_re_review() || selected.needs_automatic_admission()
+            };
+        if let Some(schedule) = follow_up.filter(|_| schedule_follow_up) {
+            schedule();
+        }
+        if !owns_chat {
+            return;
+        }
+        if let Err(error) = handler.handle_resolved(ctx, command, selected).await {
             tracing::error!(
                 owner = %key.owner, repo = %key.repo, issue = key.pr_number, %error,
                 command = %cmd_for_log,
@@ -800,6 +838,7 @@ mod tests {
     use crate::build_router;
     use ::hmac::{Hmac, KeyInit as _, Mac as _};
     use alloc::sync::Arc;
+    use ar_orchestrator::dispatcher::ReviewPreparation;
     use ar_orchestrator::{JobDispatcher, NoOpDispatcher};
     use async_trait::async_trait;
     use axum::body::{to_bytes, Body};
@@ -808,6 +847,7 @@ mod tests {
     use http_body_util::BodyExt as _;
     use sha2::Sha256;
     use std::sync::Mutex;
+    use tokio::sync::oneshot;
     use tower::ServiceExt as _;
 
     const PR_NUMBER: u64 = 42;
@@ -834,6 +874,18 @@ mod tests {
     impl JobDispatcher for RecordingDispatcher {
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
+        }
+
+        async fn dispatch_when_ready_with_completion(
+            &self,
+            _key: PrKey,
+            prepare: ReviewPreparation,
+            complete: oneshot::Sender<()>,
+        ) {
+            if let Some(review) = prepare.await {
+                self.dispatch(review.job).await;
+                let _closed = complete.send(());
+            }
         }
     }
 

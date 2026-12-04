@@ -29,10 +29,13 @@ use alloc::sync::Arc;
 use ar_forge::{CreateReviewRequest, PullRequestSummary, ReviewComment, ReviewEvent, ReviewHost};
 use ar_index::{LearningSource, LearningsStore, RepoScope};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
+use ar_orchestrator::dispatcher::PreparedReview;
+use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
 use ar_review::config::RepoConfig;
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
+use core::future::ready;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
@@ -145,16 +148,44 @@ enum DirectedIntent {
     ReReview,
 }
 
-/// Resolved intent of a parsed command, shared by admission and chat execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommandIntent(Option<DirectedIntent>);
+/// Resolved route for a parsed command, shared by admission and chat execution.
+#[derive(Debug)]
+pub struct CommandRoute(Route);
 
-impl CommandIntent {
-    /// Whether the command owns a forced re-review rather than an automatic follow-up.
+/// Execution choices for chat and trusted automatic admission.
+#[derive(Debug)]
+enum Route {
+    /// Delegate to automatic admission and tell the user why.
+    Automatic(&'static str),
+    /// Skip a re-review because the PR is no longer open.
+    Closed,
+    /// Queue a manual re-review bound to the verified ready PR snapshot.
+    Direct(Box<PullRequestSummary>),
+    /// A command that does not request a fresh review.
+    Ordinary {
+        /// Whether freeform text asks for approval rather than an answer.
+        approval: bool,
+    },
+    /// Skip a re-review because chat has no dispatcher.
+    Unconfigured,
+}
+
+impl CommandRoute {
+    /// Whether the command explicitly or implicitly requested a fresh review.
     #[inline]
-    #[must_use = "the intent determines which path may dispatch a review"]
-    pub fn is_re_review(self) -> bool {
-        self.0 == Some(DirectedIntent::ReReview)
+    #[must_use = "the route determines which path may dispatch a review"]
+    pub const fn is_re_review(&self) -> bool {
+        matches!(
+            self.0,
+            Route::Automatic(_) | Route::Closed | Route::Direct(_) | Route::Unconfigured
+        )
+    }
+
+    /// Whether the command may only proceed through trusted automatic admission.
+    #[inline]
+    #[must_use = "only trusted admission can dispatch this re-review"]
+    pub const fn needs_automatic_admission(&self) -> bool {
+        matches!(self.0, Route::Automatic(_))
     }
 }
 
@@ -343,8 +374,8 @@ impl ChatHandler<'_> {
         ctx: ChatContext<'_>,
         command: ChatCommand,
     ) -> Result<(), ChatError> {
-        let intent = self.resolve_intent(&command).await;
-        self.handle_resolved(ctx, command, intent).await
+        let route = self.resolve_route(&ctx, &command).await;
+        self.handle_resolved(ctx, command, &route).await
     }
 
     /// `forget <id>`: remove the learning when it belongs to this PR's
@@ -541,56 +572,37 @@ impl ChatHandler<'_> {
     }
 
     /// `re-review`: queue a forced review of the PR's current head.
-    async fn handle_re_review(&self, ctx: ChatContext<'_>) -> Result<(), ChatError> {
+    async fn handle_re_review(
+        &self,
+        ctx: ChatContext<'_>,
+        pr: &PullRequestSummary,
+    ) -> Result<(), ChatError> {
         let Some(dispatcher) = self.dispatcher.as_ref() else {
-            self.post(
-                ctx,
-                "Re-review isn't wired up here (no dispatcher configured). The \
-                 next review on this PR will run when the next webhook fires.",
-            )
-            .await?;
-            return Ok(());
+            return self.post(ctx, "Re-review isn't wired up here (no dispatcher configured). The next review on this PR will run when the next webhook fires.").await;
         };
-        // Fetch the PR's current head SHA + metadata to build a job.
-        let pr = self
-            .host
-            .get_pull_request(ctx.owner, ctx.repo, ctx.issue_number)
-            .await?;
-        if pr.draft {
-            self.post(
-                ctx,
-                "Skipping re-review: this PR is a draft. Mark it ready first.",
-            )
-            .await?;
-            return Ok(());
-        }
-        // Skip closed/merged PRs. The user can still see prior
-        // reviews, but running a fresh review against an immutable
-        // PR is wasted work — they can't act on findings without
-        // reopening, and Forgejo's review endpoint may even reject
-        // posts on a closed PR.
-        if pr.state != "open" {
-            self.post(
-                ctx,
-                "Skipping re-review: this PR is closed/merged. Reopen it first \
-                 if you want a fresh review.",
-            )
-            .await?;
-            return Ok(());
-        }
         let job = ReviewJob {
             owner: ctx.owner.to_owned(),
             repo: ctx.repo.to_owned(),
             pr_number: pr.number,
             head_sha: pr.head.sha.clone(),
-            pr_title: pr.title,
-            pr_body: pr.body,
+            pr_title: pr.title.clone(),
+            pr_body: pr.body.clone(),
             // force=true bypasses the per-PR review-history dedup so
             // the user gets a fresh review even at the same SHA.
             base_sha: None,
             force: true,
         };
-        dispatcher.dispatch(job).await;
+        let key = PrKey {
+            owner: job.owner.clone(),
+            repo: job.repo.clone(),
+            pr_number: job.pr_number,
+        };
+        // Keep the manual CI bypass, but let the worker reject a changed PR
+        // rather than applying it to a new head or a newly drafted PR.
+        let prepared = PreparedReview::new(job, pr.clone());
+        dispatcher
+            .dispatch_when_ready(key, Box::pin(ready(Some(prepared))))
+            .await;
         let reply = format!(
             "Queued a forced review at {}. This intentionally bypasses CI gating; watch the commit-status badge for progress.",
             pr.head.sha
@@ -639,18 +651,29 @@ impl ChatHandler<'_> {
         self.post(ctx, &reply).await
     }
 
-    /// Run a command using the intent previously resolved for it.
+    /// Run a command without changing its previously selected route.
     ///
     /// # Errors
     ///
     /// Returns a chat error if the selected action fails.
     #[inline]
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow the captured PR from the chosen route"
+    )]
     pub async fn handle_resolved(
         &self,
         ctx: ChatContext<'_>,
         command: ChatCommand,
-        intent: CommandIntent,
+        route: &CommandRoute,
     ) -> Result<(), ChatError> {
+        let approval = match &route.0 {
+            &Route::Automatic(reply) => return self.post(ctx, reply).await,
+            &Route::Closed => return self.post(ctx, "Skipping re-review: this PR is closed/merged. Reopen it first if you want a fresh review.").await,
+            Route::Direct(pr) => return self.handle_re_review(ctx, pr).await,
+            &Route::Ordinary { approval } => approval,
+            &Route::Unconfigured => return self.post(ctx, "Re-review isn't wired up here (no dispatcher configured). The next review on this PR will run when the next webhook fires.").await,
+        };
         match command {
             ChatCommand::Help => {
                 self.post(ctx, HELP_TEXT).await?;
@@ -661,16 +684,11 @@ impl ChatHandler<'_> {
             ChatCommand::Forget(id) => {
                 self.handle_forget(ctx, id).await?;
             }
-            ChatCommand::ReReview => {
-                self.handle_re_review(ctx).await?;
-            }
             ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
-                match intent.0.unwrap_or(DirectedIntent::Question) {
-                    DirectedIntent::ReReview => self.handle_re_review(ctx).await?,
-                    DirectedIntent::ApprovalRequest => {
-                        self.handle_override_approval(ctx, &text).await?;
-                    }
-                    DirectedIntent::Question => self.handle_freeform(ctx, &text).await?,
+                if approval {
+                    self.handle_override_approval(ctx, &text).await?;
+                } else {
+                    self.handle_freeform(ctx, &text).await?;
                 }
             }
             ChatCommand::Autofix => {
@@ -682,7 +700,7 @@ impl ChatHandler<'_> {
             ChatCommand::TestScaffolds => {
                 self.handle_test_scaffolds(ctx).await?;
             }
-            ChatCommand::NotMentioned => {}
+            ChatCommand::NotMentioned | ChatCommand::ReReview => {}
         }
         Ok(())
     }
@@ -1072,14 +1090,19 @@ impl ChatHandler<'_> {
             .await?;
         Ok(())
     }
-    /// Resolve a command's intent without performing any of its actions.
+
+    /// Resolve intent and select a route once, without performing the action.
     #[inline]
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "classify a borrowed command without cloning the text"
     )]
-    pub async fn resolve_intent(&self, command: &ChatCommand) -> CommandIntent {
-        CommandIntent(match command {
+    pub async fn resolve_route(
+        &self,
+        ctx: &ChatContext<'_>,
+        command: &ChatCommand,
+    ) -> CommandRoute {
+        let intent = match command {
             ChatCommand::ReviewCorrection(text) | ChatCommand::Freeform(text) => {
                 Some(self.classify_intent(text).await)
             }
@@ -1091,7 +1114,25 @@ impl ChatHandler<'_> {
             | &ChatCommand::NotMentioned
             | &ChatCommand::Remember(_)
             | &ChatCommand::TestScaffolds => None,
-        })
+        };
+        let route = if intent != Some(DirectedIntent::ReReview) {
+            Route::Ordinary {
+                approval: intent == Some(DirectedIntent::ApprovalRequest),
+            }
+        } else if self.dispatcher.is_none() {
+            Route::Unconfigured
+        } else {
+            match self.host.get_pull_request(ctx.owner, ctx.repo, ctx.issue_number).await {
+                Ok(pr) if !pr.state.eq_ignore_ascii_case("open") => Route::Closed,
+                Ok(pr) if pr.draft => Route::Automatic("Chat cannot bypass review policy for this draft; automatic review may still run if enabled."),
+                Ok(pr) => Route::Direct(Box::new(pr)),
+                Err(error) => {
+                    tracing::warn!(%error, pr = ctx.issue_number, "could not resolve PR state for chat re-review");
+                    Route::Automatic("Chat could not verify the PR state; automatic review may still run if enabled.")
+                }
+            }
+        };
+        CommandRoute(route)
     }
 }
 
