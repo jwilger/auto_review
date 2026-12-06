@@ -44,6 +44,13 @@ After creating the App, note its **App ID** and generate a **private key**
 
 ### Enable thread resolution on an existing App
 
+If the App already has **Contents: Read & write** and the installation has
+accepted that grant, no permissions change is needed. Upgrade auto_review to
+use the grant for thread resolution; older versions used a **Contents: read**
+token even when the App had write access.
+
+If the grant is missing or has not been accepted:
+
 1. As the App owner, open **Settings → Developer settings → GitHub Apps**,
    select **Edit** for the existing App, then open **Permissions & events**.
    Under **Repository permissions**, set **Contents** to **Read & write**
