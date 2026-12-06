@@ -27,7 +27,7 @@ GitHub Apps → New GitHub App**) or under your user account.
 
   | Permission | Access | Used for |
   |---|---|---|
-  | Contents | Read | clone at the PR head, read `.auto_review.yaml` |
+  | Contents | Read & write | read for clone and `.auto_review.yaml`; write for resolving addressed bot-owned blocking threads |
   | Pull requests | Read & write | PR metadata, diffs, reviews, inline comments |
   | Issues | Read & write | PR conversation comments (chat replies) |
   | Checks | Read | read GitHub check runs when a repository enables CI gating |
@@ -41,6 +41,36 @@ GitHub Apps → New GitHub App**) or under your user account.
 
 After creating the App, note its **App ID** and generate a **private key**
 (`.pem`). Install the App on the repositories it should review.
+
+### Enable thread resolution on an existing App
+
+1. As the App owner, open **Settings → Developer settings → GitHub Apps**,
+   select **Edit** for the existing App, then open **Permissions & events**.
+   Under **Repository permissions**, set **Contents** to **Read & write**
+   and save. Keep **Pull requests** at **Read & write**.
+2. Have an owner of each account or organization where the App is installed
+   review and accept the updated permissions. Changing the App registration
+   alone does not give existing installations the new access. See
+   [GitHub's guide to modifying an App's permissions][app-permissions].
+
+[GitHub treats resolving a review thread as a merge-level operation][resolve-permission].
+The App-level grant is broader than thread resolution: **Contents: write** can
+also modify repository contents. Limit the installation to repositories you
+intend to grant that access to. auto_review still requests **Contents: read**
+for normal review and uses a separate, single-repository **Contents: write**
+token only for the native `resolveReviewThread` mutation. Inventory and
+verification after resolution still use the normal token.
+
+If a review says it could not confirm thread resolution, check the service logs
+for `could not confirm bot thread resolution`. If the token request was denied
+or `ResolveThread` returned `FORBIDDEN`, verify the installation accepted the
+permissions above before asking for another review. The logs distinguish those
+failures from `could not inventory bot review threads` and `could not recheck
+bot review threads before approval`. auto_review does not approve while
+resolution remains unverified.
+
+[app-permissions]: https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration#changing-the-permissions-of-a-github-app
+[resolve-permission]: https://github.com/github/gh-aw/issues/35726
 
 The bot's GitHub login is `<app-slug>[bot]`. Users mention it as
 `@<app-slug>`. Name the App `auto-review` to keep the familiar

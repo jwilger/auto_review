@@ -1,9 +1,10 @@
 //! Strict GitHub thread inventory, separate from best-effort REST review context.
 
 use crate::{host_error, Client, Error, MAX_LIST_PAGES, STATUS_REQUEST_TIMEOUT};
-use ar_forge::{HostError, OwnedReviewThread, ReviewThreadAnchor};
+use ar_forge::{HostError, OwnedReviewThread, ReviewThreadAnchor, ReviewThreadRevision};
 use core::time::Duration;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use tokio::time::timeout;
@@ -13,7 +14,7 @@ const THREAD_QUERIES: &str = "
     query ReviewThreads($owner: String!, $repo: String!, $number: Int!, $after: String) {
         repository(owner: $owner, name: $repo) {
             pullRequest(number: $number) {
-                baseRefOid headRefOid
+                baseRefOid headRefOid state
                 reviewThreads(first: 100, after: $after) {
                     nodes {
                         id isResolved isOutdated path line diffSide
@@ -135,9 +136,9 @@ struct Connection<T> {
 
 /// GraphQL response envelope; errors invalidate even usable-looking data.
 #[derive(Deserialize)]
-struct GraphQlResponse<T> {
-    /// Operation-specific data returned by GitHub.
-    data: T,
+struct GraphQlResponse {
+    /// Leave data untyped until GraphQL errors have been checked.
+    data: Option<Box<RawValue>>,
     /// Reported GraphQL errors, if any.
     #[serde(default)]
     errors: Vec<Value>,
@@ -282,6 +283,8 @@ struct PullRequestThreadInventory {
     head_ref_oid: Option<String>,
     /// Connection scoped to the requested PR.
     review_threads: Connection<ReviewThread>,
+    /// GitHub's PR state (OPEN, CLOSED or MERGED).
+    state: String,
 }
 
 /// Follow-up page of comments, with thread state for validation.
@@ -376,19 +379,41 @@ impl<'client> ThreadClient<'client> {
         };
         let url = self.client.url(route).map_err(|error| host_error(&error))?;
         let body = json!({"query": query, "operationName": operation, "variables": variables});
-        let response: GraphQlResponse<T> = timeout(
+        let response: GraphQlResponse = timeout(
             STATUS_REQUEST_TIMEOUT,
             self.client.post_with_installation_token(url, &body, token),
         )
         .await
         .unwrap_or(Err(Error::Timeout(STATUS_REQUEST_TIMEOUT)))
-        .map_err(|error| HostError::new(format!("GitHub GraphQL {operation}: {error}")))?;
+        .map_err(|error| graphql_transport_error(operation, &error))?;
         if !response.errors.is_empty() {
-            return Err(HostError::new(format!(
-                "GitHub GraphQL {operation} returned errors"
-            )));
+            // Do not log arbitrary server messages or partial data.
+            let forbidden = response
+                .errors
+                .iter()
+                .any(|error| error.get("type").and_then(Value::as_str) == Some("FORBIDDEN"));
+            return Err(if operation == "ResolveThread" && forbidden {
+                HostError::new(
+                    "GitHub GraphQL ResolveThread returned FORBIDDEN; check that the App \
+                     installation has accepted Contents: write and Pull requests: write",
+                )
+            } else {
+                HostError::new(format!("GitHub GraphQL {operation} returned errors"))
+            });
         }
-        Ok(response.data)
+        let data = response.data.ok_or_else(|| {
+            HostError::new(format!("GitHub GraphQL {operation} returned no data"))
+        })?;
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "the decode error can include raw response data"
+        )]
+        let decoded = serde_json::from_str(data.get()).map_err(|_| {
+            HostError::new(format!(
+                "GitHub GraphQL {operation} returned malformed data"
+            ))
+        });
+        decoded
     }
 
     /// Use the existing GitHub transport and App credentials.
@@ -482,6 +507,7 @@ impl<'client> ThreadClient<'client> {
         let mut after = None::<String>;
         let mut pagination = Pagination::default();
         let mut ids = HashSet::new();
+        let mut revision = None;
         let mut blockers = Vec::new();
         loop {
             let data: RepositoryData = self
@@ -496,7 +522,18 @@ impl<'client> ThreadClient<'client> {
                 base_ref_oid,
                 head_ref_oid,
                 review_threads: page,
+                state,
             } = data.repository.pull_request;
+            let (Some(base), Some(head)) = (base_ref_oid.as_ref(), head_ref_oid.as_ref()) else {
+                return Err(incomplete("missing PR revisions"));
+            };
+            if base.is_empty() || head.is_empty() || state != "OPEN" {
+                return Err(incomplete("PR is not open with known revisions"));
+            }
+            let page_revision = ReviewThreadRevision::new(base.clone(), head.clone());
+            if revision.get_or_insert_with(|| page_revision.clone()) != &page_revision {
+                return Err(incomplete("PR revision changed while paging"));
+            }
             after = pagination.advance(&page)?;
             for thread in page.nodes {
                 if thread.state.id.is_empty() || !ids.insert(thread.state.id.clone()) {
@@ -506,7 +543,9 @@ impl<'client> ThreadClient<'client> {
                     continue;
                 }
                 let anchor = thread.anchor(head_ref_oid.as_deref(), base_ref_oid.as_deref());
-                if let Some(blocker) = self.owned_blocker(thread, anchor, bot_id, token).await? {
+                if let Some(mut blocker) = self.owned_blocker(thread, anchor, bot_id, token).await?
+                {
+                    blocker.revision = Some(page_revision.clone());
                     blockers.push(blocker);
                 }
             }
@@ -516,20 +555,25 @@ impl<'client> ThreadClient<'client> {
         }
     }
 
-    /// Recheck the assessed thread before requesting native resolution.
-    pub(super) async fn resolve_review_thread(
+    /// Recheck the assessed thread with the review token before using the resolution token.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keep the PR identity, evidence and two distinct token scopes explicit"
+    )]
+    pub(super) async fn resolve_owned_review_thread(
         &self,
         owner: &str,
         repo: &str,
         number: u64,
         thread: &OwnedReviewThread,
-        token: &str,
+        review_token: &str,
+        resolution_token: &str,
         identity_limit: Duration,
     ) -> Result<(), HostError> {
         // IDs supplied by the caller are not authorization. Re-inventory the
         // specified PR and require the exact finding and replies assessed.
         let current = self
-            .owned_review_threads(owner, repo, number, token, identity_limit)
+            .owned_review_threads(owner, repo, number, review_token, identity_limit)
             .await?;
         if !current.contains(thread) {
             return Err(HostError::new(
@@ -541,7 +585,7 @@ impl<'client> ThreadClient<'client> {
                 RESOLVE_THREAD,
                 "ResolveThread",
                 json!({"id": thread.id}),
-                token,
+                resolution_token,
             )
             .await?;
         let confirmed = data.resolve_review_thread.thread;
@@ -552,6 +596,22 @@ impl<'client> ThreadClient<'client> {
         }
         Ok(())
     }
+}
+
+/// Report the GraphQL transport failure without exposing a raw response body.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "never read the response body when reporting GraphQL transport failures"
+)]
+fn graphql_transport_error(operation: &str, error: &Error) -> HostError {
+    let detail = if let &Error::Api { status, .. } = error {
+        format!("HTTP {status}")
+    } else if matches!(error, &Error::Json(_)) {
+        "malformed JSON response".to_owned()
+    } else {
+        error.to_string()
+    };
+    HostError::new(format!("GitHub GraphQL {operation}: {detail}"))
 }
 
 /// Describe why a complete, trustworthy inventory could not be established.

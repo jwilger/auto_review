@@ -119,6 +119,25 @@ impl ReviewThreadAnchor {
     }
 }
 
+/// Revisions of an open PR observed when inventorying a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReviewThreadRevision {
+    /// Base revision of the comparison.
+    pub base_sha: String,
+    /// Head revision of the comparison.
+    pub head_sha: String,
+}
+
+impl ReviewThreadRevision {
+    /// Record the revisions independently of any current diff anchor.
+    #[inline]
+    #[must_use = "constructing a revision has no side effect"]
+    pub fn new(base_sha: String, head_sha: String) -> Self {
+        Self { base_sha, head_sha }
+    }
+}
+
 /// An unresolved blocking thread whose root belongs to the authenticated bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -137,6 +156,8 @@ pub struct OwnedReviewThread {
     pub path: String,
     /// Thread replies, oldest first.
     pub replies: Vec<String>,
+    /// PR revisions observed by hosts that report them independently of the anchor.
+    pub revision: Option<ReviewThreadRevision>,
 }
 
 impl OwnedReviewThread {
@@ -158,6 +179,7 @@ impl OwnedReviewThread {
             id,
             path,
             replies,
+            revision: None,
         }
     }
 }
