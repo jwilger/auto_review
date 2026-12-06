@@ -1,6 +1,6 @@
 //! Bot-owned blocking review threads through both GitHub review hosts.
 
-use ar_forge::{OwnedReviewThread, ReviewHost, ReviewThreadAnchor};
+use ar_forge::{OwnedReviewThread, ReviewHost, ReviewThreadAnchor, ReviewThreadRevision};
 use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
@@ -94,7 +94,8 @@ fn at_current_line(mut thread: Value, side: &str) -> Value {
 
 fn threads(nodes: Vec<Value>, count: usize, next: Option<&str>) -> Value {
     json!({"data": {"repository": {"pullRequest": {
-        "headRefOid": "head", "baseRefOid": "base", "reviewThreads": connection(nodes, count, next)
+        "headRefOid": "head", "baseRefOid": "base", "state": "OPEN",
+        "reviewThreads": connection(nodes, count, next)
     }}}})
 }
 
@@ -149,6 +150,22 @@ async fn app_host(server: &MockServer) -> TestResult<AppReviewHost> {
     )
 }
 
+async fn review_host(server: &MockServer, per_repository: bool) -> TestResult<Box<dyn ReviewHost>> {
+    if per_repository {
+        identity(server, |req: &Request| {
+            req.headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("Bearer ey"))
+        })
+        .await;
+        Ok(Box::new(app_host(server).await?))
+    } else {
+        identity(server, header("authorization", "Bearer app-jwt")).await;
+        Ok(Box::new(installation_host(server)?))
+    }
+}
+
 #[expect(
     clippy::panic_in_result_fn,
     clippy::tests_outside_test_module,
@@ -158,19 +175,7 @@ async fn app_host(server: &MockServer) -> TestResult<AppReviewHost> {
 async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> TestResult {
     for per_repository in [false, true] {
         let server = MockServer::start().await;
-        let host: Box<dyn ReviewHost> = if per_repository {
-            identity(&server, |req: &Request| {
-                req.headers
-                    .get("authorization")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.starts_with("Bearer ey"))
-            })
-            .await;
-            Box::new(app_host(&server).await?)
-        } else {
-            identity(&server, header("authorization", "Bearer app-jwt")).await;
-            Box::new(installation_host(&server)?)
-        };
+        let host = review_host(&server, per_repository).await?;
         let human = thread(
             "human",
             false,
@@ -249,6 +254,7 @@ async fn both_hosts_inventory_and_resolve_only_the_owned_blocking_root() -> Test
         } else {
             ReviewThreadAnchor::new_side("head".to_owned(), 8)
         });
+        expected.revision = Some(ReviewThreadRevision::new("base".into(), "head".into()));
         assert_eq!(owned, from_ref(&expected));
         host.resolve_owned_review_thread("o", "r", 5, &expected)
             .await?;
@@ -455,6 +461,51 @@ async fn pagination_cannot_finish_with_missing_replies_or_a_stalled_cursor() -> 
     reason = "integration tests use assertions for detailed failures and Result for setup"
 )]
 #[tokio::test]
+async fn denied_resolution_preserves_permission_diagnostic_with_null_payload() -> TestResult {
+    let server = MockServer::start().await;
+    identity(&server, header("authorization", "Bearer app-jwt")).await;
+    let root = thread(
+        "target",
+        false,
+        &connection(vec![comment("root", "Bot", 77, BLOCKER, None)], 1, None),
+    );
+    inventory(&server, None, threads(vec![root], 1, None), 2).await;
+    graphql(
+        &server,
+        "mutation ResolveThread",
+        json!({"id": "target"}),
+        json!({"data": {"resolveReviewThread": null}, "errors": [
+            {"type": "FORBIDDEN", "message": "Resource not accessible by integration"},
+            {"message": "arbitrary server text must not be logged"}
+        ]}),
+        1,
+    )
+    .await;
+    let host = installation_host(&server)?;
+    let owned = host.unresolved_owned_review_threads("o", "r", 5).await?;
+    let target = owned.first().ok_or("expected the owned blocker")?;
+    let error = host
+        .resolve_owned_review_thread("o", "r", 5, target)
+        .await
+        .err()
+        .ok_or("GitHub denial must not confirm resolution")?;
+    assert!(error.message().contains("ResolveThread"), "{error}");
+    assert!(error.message().contains("FORBIDDEN"), "{error}");
+    assert!(error.message().contains("Contents: write"), "{error}");
+    assert!(
+        !error.message().contains("arbitrary server text"),
+        "{error}"
+    );
+    server.verify().await;
+    Ok(())
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration tests use assertions for detailed failures and Result for setup"
+)]
+#[tokio::test]
 async fn resolve_refuses_unowned_roots_and_requires_positive_confirmation() -> TestResult {
     for still_owned in [false, true] {
         let server = MockServer::start().await;
@@ -468,8 +519,9 @@ async fn resolve_refuses_unowned_roots_and_requires_positive_confirmation() -> T
         inventory(&server, None, threads(vec![root], 1, None), 1).await;
         graphql(&server, "mutation ResolveThread", json!({"id": "target"}),
             json!({"data": {"resolveReviewThread": {"thread": {"id": "target", "isResolved": false}}}}), u64::from(still_owned)).await;
-        let asserted =
+        let mut asserted =
             OwnedReviewThread::new("target".into(), "src/lib.rs".into(), BLOCKER.into(), vec![]);
+        asserted.revision = Some(ReviewThreadRevision::new("base".into(), "head".into()));
         assert!(installation_host(&server)?
             .resolve_owned_review_thread("o", "r", 5, &asserted)
             .await

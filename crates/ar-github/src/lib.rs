@@ -90,6 +90,8 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("incomplete GitHub check or status listing")]
     IncompleteChecks,
+    #[error("repository does not match the invocation's GitHub App installation scope")]
+    InstallationRepositoryMismatch,
     #[error("invalid base URL: {0}")]
     InvalidBaseUrl(String),
     #[error("invalid expires_at timestamp: {0}")]
@@ -441,11 +443,12 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
         thread: &ar_forge::OwnedReviewThread,
     ) -> Result<(), ar_forge::HostError> {
         crate::review_threads::ThreadClient::new(&self.client)
-            .resolve_review_thread(
+            .resolve_owned_review_thread(
                 owner,
                 repo,
                 pr_number,
                 thread,
+                &self.installation_token,
                 &self.installation_token,
                 self.identity_timeout,
             )

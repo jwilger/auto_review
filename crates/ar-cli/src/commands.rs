@@ -17,7 +17,7 @@ use ar_forge::ReviewHost;
 use ar_forgejo::{
     Client, CreateAccessTokenRequest, CreateWebhookRequest, InitClient, WebhookConfig,
 };
-use ar_github::{GitHubAppJwt, InstallationTokenRequest, Permission};
+use ar_github::{AppReviewHost, GitHubAppJwt};
 use ar_index::{LearningRecord, LearningsStore};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::{
@@ -429,8 +429,7 @@ impl GitHubAgentcoreSemanticReviewHandler {
         })
     }
 
-    /// Repository host authenticated with an installation token scoped
-    /// to the payload's repository.
+    /// Repository host that mints scoped tokens for the payload's installation.
     async fn host_for_payload(
         &self,
         payload: &InvocationPayload,
@@ -439,31 +438,22 @@ impl GitHubAgentcoreSemanticReviewHandler {
             kind: InvocationErrorKind::InvalidPayload,
             message: "github invocations require installation_id".to_owned(),
         })?;
-        let app_jwt = self.signer.jwt_now().map_err(|error| InvocationError {
-            kind: InvocationErrorKind::ExecutionFailed,
-            message: format!("sign GitHub App JWT: {error}"),
-        })?;
-        let github =
-            ar_github::Client::new(&self.api_url, &app_jwt).map_err(|error| InvocationError {
+        let github = ar_github::Client::with_app_signer(&self.api_url, self.signer.clone())
+            .map_err(|error| InvocationError {
                 kind: InvocationErrorKind::ExecutionFailed,
                 message: format!("build GitHub client: {error}"),
             })?;
-        let request = InstallationTokenRequest::for_repository(&payload.repo)
-            .with_permission("contents", Permission::Read)
-            .with_permission("issues", Permission::Write)
-            .with_permission("pull_requests", Permission::Write)
-            .with_permission("statuses", Permission::Write);
-        let token = github
-            .installation_token(installation_id, request)
+        let host =
+            AppReviewHost::for_installation(github, &payload.owner, &payload.repo, installation_id);
+        // Fail the invocation if ordinary access can't be established, even
+        // when dispatch would otherwise return without a result.
+        host.installation_token_for(&payload.owner, &payload.repo)
             .await
             .map_err(|error| InvocationError {
                 kind: InvocationErrorKind::ExecutionFailed,
                 message: format!("create GitHub installation token: {error}"),
             })?;
-        Ok(Arc::new(ar_github::InstallationReviewHost::new(
-            github,
-            token.token,
-        )))
+        Ok(Arc::new(host))
     }
 }
 
@@ -2199,9 +2189,15 @@ mod tests {
     )]
     #[tokio::test]
     async fn github_agentcore_chat_command_posts_help_comment() {
+        use wiremock::matchers::{body_json, header};
+
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/app/installations/42/access_tokens"))
+            .and(body_json(serde_json::json!({
+                "repositories": ["widgets"],
+                "permissions": {"contents": "read", "issues": "write", "pull_requests": "write", "statuses": "write"}
+            })))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "token": "installation-token",
                 "expires_at": "2099-01-01T00:00:00Z"
@@ -2210,6 +2206,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/repos/alice/widgets/issues/42/comments"))
+            .and(header("authorization", "Bearer installation-token"))
             .and(body_string_contains("auto_review chat commands"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
             .mount(&server)

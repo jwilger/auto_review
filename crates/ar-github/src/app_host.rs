@@ -62,8 +62,10 @@ pub struct AppReviewHost {
     client: Client,
     /// Bound on the `GET /app` identity request.
     identity_timeout: Duration,
-    /// Installation id per lowercased `owner/repo`.
+    /// Installation id per lowercased `owner/repo` for the gateway.
     installations: Mutex<HashMap<String, u64>>,
+    /// Fixed repository and installation for a single invocation, if any.
+    invocation: Option<(String, u64)>,
     /// Serialize a watch's status lookup and write against this host's worker writes.
     status_writes: [Mutex<()>; STATUS_WRITE_STRIPES],
 }
@@ -76,9 +78,26 @@ impl AppReviewHost {
         &self.client
     }
 
-    /// The installation covering `owner/repo`, from the cache or a lookup.
+    /// Bind a single invocation to its repository and installation.
+    /// No request on this host can fall back to repository installation discovery.
+    #[inline]
+    pub fn for_installation(client: Client, owner: &str, repo: &str, id: u64) -> Self {
+        Self {
+            invocation: Some((installation_key(owner, repo), id)),
+            ..Self::new(client)
+        }
+    }
+
+    /// The installation covering `owner/repo`, from the invocation, cache or a lookup.
     async fn installation_id(&self, owner: &str, repo: &str) -> Result<u64, Error> {
         let key = installation_key(owner, repo);
+        if let Some(invocation) = self.invocation.as_ref() {
+            return if invocation.0 == key {
+                Ok(invocation.1)
+            } else {
+                Err(Error::InstallationRepositoryMismatch)
+            };
+        }
         if let Some(id) = self.installations.lock().await.get(&key).copied() {
             return Ok(id);
         }
@@ -100,37 +119,8 @@ impl AppReviewHost {
     #[inline]
     pub async fn installation_token_for(&self, owner: &str, repo: &str) -> Result<String, Error> {
         let installation_id = self.installation_id(owner, repo).await?;
-        match self
-            .client
-            .installation_token(installation_id, review_installation_token_request(repo))
+        self.review_token_for_installation(owner, repo, installation_id)
             .await
-        {
-            Ok(token) => Ok(token.token),
-            Err(error) => {
-                // The app may have been uninstalled or the repository removed
-                // from the installation; re-resolve on the next call.
-                #[expect(
-                    clippy::rest_pattern_accessible_field,
-                    reason = "only the status decides whether the installation is stale; the \
-                              error body is irrelevant, and naming it as `body: _` trips \
-                              unneeded_field_pattern instead"
-                )]
-                let installation_gone = matches!(
-                    error,
-                    Error::Api {
-                        status: 401 | 403 | 404 | 422,
-                        ..
-                    }
-                );
-                if installation_gone {
-                    self.installations
-                        .lock()
-                        .await
-                        .remove(&installation_key(owner, repo));
-                }
-                Err(error)
-            }
-        }
     }
 
     /// Lock by repository and commit, since the status context is shared across PRs.
@@ -151,6 +141,7 @@ impl AppReviewHost {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            invocation: None,
             installations: Mutex::new(HashMap::new()),
             status_writes: array::from_fn(|_| Mutex::new(())),
             bot_login: OnceCell::new(),
@@ -183,6 +174,47 @@ impl AppReviewHost {
             .lock()
             .await
             .insert(installation_key(owner, repo), installation_id);
+    }
+
+    /// Request the ordinary token, evicting stale gateway mappings on failure.
+    async fn review_token_for_installation(
+        &self,
+        owner: &str,
+        repo: &str,
+        installation_id: u64,
+    ) -> Result<String, Error> {
+        match self
+            .client
+            .installation_token(installation_id, review_installation_token_request(repo))
+            .await
+        {
+            Ok(token) => Ok(token.token),
+            Err(error) => {
+                // The app may have been uninstalled or the repository removed
+                // from the installation; re-resolve on the next call.
+                #[expect(
+                    clippy::rest_pattern_accessible_field,
+                    reason = "only the status decides whether the installation is stale; the \
+                              error body is irrelevant, and naming it as `body: _` trips \
+                              unneeded_field_pattern instead"
+                )]
+                let installation_gone = matches!(
+                    error,
+                    Error::Api {
+                        status: 401 | 403 | 404 | 422,
+                        ..
+                    }
+                );
+                if installation_gone && self.invocation.is_none() {
+                    let key = installation_key(owner, repo);
+                    let mut cached = self.installations.lock().await;
+                    if cached.get(&key) == Some(&installation_id) {
+                        cached.remove(&key);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// An installation token for `owner/repo`, as a host error on failure.
@@ -516,14 +548,33 @@ impl ar_forge::ReviewHost for AppReviewHost {
         pr_number: u64,
         thread: &ar_forge::OwnedReviewThread,
     ) -> Result<(), ar_forge::HostError> {
-        let token = self.token(owner, repo).await?;
+        let installation_id = self
+            .installation_id(owner, repo)
+            .await
+            .map_err(|error| host_error(&error))?;
+        let token = self
+            .review_token_for_installation(owner, repo, installation_id)
+            .await
+            .map_err(|error| host_error(&error))?;
+        // GitHub treats resolution as a merge-level operation. Don't elevate
+        // the inventory or any other review request to Contents: write.
+        let request = InstallationTokenRequest::for_repository(repo)
+            .with_permission("contents", Permission::Write)
+            .with_permission("pull_requests", Permission::Write);
+        // A denial of this scope doesn't invalidate the ordinary installation mapping.
+        let resolution_token = self
+            .client
+            .installation_token(installation_id, request)
+            .await
+            .map_err(|error| resolution_token_error(&error))?;
         crate::review_threads::ThreadClient::new(&self.client)
-            .resolve_review_thread(
+            .resolve_owned_review_thread(
                 owner,
                 repo,
                 pr_number,
                 thread,
                 &token,
+                &resolution_token.token,
                 self.identity_timeout,
             )
             .await
@@ -569,7 +620,25 @@ fn installation_key(owner: &str, repo: &str) -> String {
     )
 }
 
-/// Permissions requested for every review-host installation token. The token
+/// Report token mint failures without exposing the raw response body.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "never read the response body when reporting token request failures"
+)]
+fn resolution_token_error(error: &Error) -> ar_forge::HostError {
+    let message = if let &Error::Api { status, .. } = error {
+        if matches!(status, 403 | 422) {
+            format!("GitHub denied the thread resolution token request (HTTP {status}); check that the App installation has accepted Contents: write and Pull requests: write")
+        } else {
+            format!("GitHub thread resolution token request: HTTP {status}")
+        }
+    } else {
+        "could not obtain the GitHub thread resolution token".to_owned()
+    };
+    ar_forge::HostError::new(message)
+}
+
+/// Permissions requested for ordinary review-host installation tokens. The token
 /// is also restricted to the single repository being reviewed.
 #[inline]
 #[must_use = "building the request has no side effect"]
