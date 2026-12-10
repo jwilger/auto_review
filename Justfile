@@ -6,6 +6,7 @@ fmt:
 	cargo fmt --all -- --check
 
 clippy:
+	python3 scripts/check_workspace_lints.py
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # git exports GIT_DIR and friends to its hooks, so under the pre-push hook a
@@ -13,6 +14,7 @@ clippy:
 # set `core.bare = true` here). Clearing them keeps every test hermetic,
 # however it spawns git.
 test:
+	python3 scripts/test_workspace_lints.py
 	env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
 		-u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
 		cargo nextest run --locked --workspace --no-tests=pass
