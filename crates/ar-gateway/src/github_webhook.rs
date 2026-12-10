@@ -387,10 +387,6 @@ fn reject(status: StatusCode, msg: &str) -> Response {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Invalid fixtures or failed test requests should fail the test immediately"
-)]
 mod tests {
     use super::DELIVERY_HEADER;
     use crate::dedup::RecentDeliveries;
@@ -423,6 +419,10 @@ mod tests {
     }
 
     impl RecordingDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         fn jobs(&self) -> Vec<ReviewJob> {
             self.seen.lock().unwrap().clone()
         }
@@ -436,6 +436,10 @@ mod tests {
 
     #[async_trait]
     impl JobDispatcher for RecordingDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
         }
@@ -450,6 +454,10 @@ mod tests {
 
     #[async_trait]
     impl JobDispatcher for QueuedDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
         }
@@ -534,6 +542,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn ci_review_endpoint_acknowledges_legacy_github_request_without_dispatch() {
         let github = MockServer::start().await;
         mount_installation_token(&github, 42).await;
@@ -578,6 +590,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_webhook_rejects_oversized_signed_payload() {
         let github = MockServer::start().await;
         let deps = github_deps(&github.uri(), Arc::new(NoOpDispatcher));
@@ -617,6 +633,10 @@ mod tests {
         .await;
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn mount_review_status(github: &MockServer, state: &Arc<AtomicUsize>) {
         let last_write = Arc::new(Mutex::new(None));
         let captured = Arc::clone(&last_write);
@@ -672,6 +692,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_webhook_restarts_wait_after_reopening_the_same_commit() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -745,6 +769,10 @@ mod tests {
         github_check_gate_case("test", "success").await;
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_check_gate_case(name: &'static str, conclusion: &'static str) {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -799,6 +827,10 @@ mod tests {
         assert!(reads.load(Ordering::SeqCst) >= 3);
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_wait_timeout_case(with_manual_review: bool, unreadable: bool) {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -874,6 +906,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn wait_for_watch_exit(deps: &GitHubDeps) {
         timeout(Duration::from_secs(2), async {
             while !deps.review_candidates.is_empty().await {
@@ -905,6 +941,10 @@ mod tests {
         pr_request_with_draft(secret, action, false)
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     fn pr_request_with_draft(secret: &str, action: &str, draft: bool) -> Request<Body> {
         let payload = serde_json::to_vec(&serde_json::json!({
             "action": action,
@@ -919,6 +959,10 @@ mod tests {
     }
 
     #[expect(clippy::indexing_slicing, reason = "Fixture fields are known")]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     fn followup_request(secret: &str, kind: &str, delivery: &str) -> Request<Body> {
         let parent: u64 = 123;
         let mut payload: serde_json::Value =
@@ -978,6 +1022,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn signed_github_followups_force_live_same_head_reviews() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1045,6 +1093,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_edit_can_be_redelivered_after_candidate_saturation() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1079,6 +1131,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_comment_can_be_redelivered_after_lookup_saturation() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1110,6 +1166,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_comment_survives_transient_head_lookup() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1142,6 +1202,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_webhook_dispatches_by_default_without_reading_ci() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1194,6 +1258,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_webhook_does_not_dispatch_under_changed_queued_policy() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1227,6 +1295,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn github_pr_webhook_rejects_stale_head_before_reading_ci() {
         let github = MockServer::start().await;
         mount_installation_token(&github, INSTALLATION_ID).await;
@@ -1354,6 +1426,10 @@ mod tests {
         clippy::cognitive_complexity,
         clippy::too_many_lines,
         reason = "Keep the test's PR/check timeline together"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
     )]
     async fn github_pr_webhook_waits_for_checks_case(with_merge_checks: bool, prior_status: bool) {
         let no_checks: usize = 0;
@@ -1500,6 +1576,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     fn assert_wait_status(requests: &[MockRequest], prior_status: bool) {
         let status_write = requests.iter().enumerate().find(|&(_, request)| {
             request.method.as_str() == "POST"
@@ -1528,6 +1608,10 @@ mod tests {
         assert!(position < first_check, "publish pending before polling CI");
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The HMAC fixture must accept the test signing key"
+    )]
     fn sign(secret: &str, body: &[u8]) -> String {
         use hmac::{Hmac, KeyInit as _, Mac as _};
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
@@ -1535,6 +1619,10 @@ mod tests {
         format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     fn github_request(event: &str, body: &[u8], signature: Option<&str>) -> Request<Body> {
         let mut req = Request::post("/webhooks/github")
             .header("x-github-event", event)
@@ -1546,6 +1634,10 @@ mod tests {
         req.body(Body::from(body.to_vec())).unwrap()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     fn issue_comment_payload(body: &str, sender: &str, sender_type: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "action": "created",
@@ -1564,6 +1656,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn forgejo_webhook_is_not_found_in_github_only_gateway() {
         // GitHub-only deployments have no Forgejo webhook secret. An empty
         // HMAC key must never verify a forged Forgejo delivery.
@@ -1787,6 +1883,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn assert_chat_comment_jobs_with_draft(
         kind: &str,
         script: &[&str],
@@ -1877,6 +1977,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
     async fn readyz_probes_github_app_authentication() {
         let github = MockServer::start().await;
         Mock::given(method("GET"))
