@@ -1,12 +1,3 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "this integration target is already a test harness"
-)]
-#![expect(
-    clippy::expect_used,
-    reason = "the webhook fixtures and in-process requests must succeed"
-)]
-
 extern crate alloc;
 
 use alloc::sync::Arc;
@@ -28,6 +19,10 @@ struct RecordingDispatcher {
 }
 
 impl RecordingDispatcher {
+    #[expect(
+        clippy::expect_used,
+        reason = "The test dispatcher mutex must be available to record or inspect jobs"
+    )]
     fn jobs(&self) -> Vec<ReviewJob> {
         self.jobs.lock().expect("jobs lock").clone()
     }
@@ -39,17 +34,29 @@ impl RecordingDispatcher {
 
 #[async_trait]
 impl JobDispatcher for RecordingDispatcher {
+    #[expect(
+        clippy::expect_used,
+        reason = "The test dispatcher mutex must be available to record or inspect jobs"
+    )]
     async fn dispatch(&self, job: ReviewJob) {
         self.jobs.lock().expect("jobs lock").push(job);
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The HMAC fixture must accept the test signing key"
+)]
 fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("valid hmac key");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The test webhook payload must serialize before it can be submitted"
+)]
 fn review_requested_pr_payload(requested_reviewer: &str, draft: bool, state: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "action": "review_requested",
@@ -74,6 +81,10 @@ fn review_requested_pr_payload(requested_reviewer: &str, draft: bool, state: &st
     .expect("valid review requested payload")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The GitHub review-request fixture must construct and send a valid webhook"
+)]
 async fn post_pull_request_webhook(
     dispatcher: Arc<RecordingDispatcher>,
     bot_login: &str,
@@ -94,6 +105,10 @@ async fn post_pull_request_webhook(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn review_requested_for_configured_bot_is_accepted_without_dispatching_review() {
     let body = review_requested_pr_payload("pr-bot", false, "open");
     let recorder = RecordingDispatcher::new();
@@ -105,6 +120,10 @@ async fn review_requested_for_configured_bot_is_accepted_without_dispatching_rev
 }
 
 #[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn review_requested_for_non_bot_is_not_dispatched() {
     let body = review_requested_pr_payload("human-reviewer", false, "open");
     let recorder = RecordingDispatcher::new();
@@ -116,6 +135,10 @@ async fn review_requested_for_non_bot_is_not_dispatched() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn review_requested_for_draft_or_closed_pr_is_not_dispatched() {
     for (draft, state) in [(true, "open"), (false, "closed")] {
         let body = review_requested_pr_payload("auto_review", draft, state);
