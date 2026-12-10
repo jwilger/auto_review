@@ -818,18 +818,6 @@ fn reject(status: StatusCode, msg: &str) -> Response {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Invalid fixtures or failed test requests should fail the test immediately"
-)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Tests assert on the expected fields and entries of response and dispatch fixtures"
-)]
-#[expect(
-    clippy::shadow_unrelated,
-    reason = "Sequential HTTP test steps reuse request and response names once the prior step has been checked"
-)]
 mod tests {
     #[path = "forgejo_review_cases.rs"]
     mod forgejo_review_cases;
@@ -859,6 +847,10 @@ mod tests {
     }
 
     impl RecordingDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         fn jobs(&self) -> Vec<ReviewJob> {
             self.seen.lock().unwrap().clone()
         }
@@ -872,6 +864,10 @@ mod tests {
 
     #[async_trait]
     impl JobDispatcher for RecordingDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
         }
@@ -889,12 +885,20 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The HMAC fixture must accept the test signing key"
+    )]
     fn sign(secret: &str, body: &[u8]) -> String {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         hex::encode(mac.finalize().into_bytes())
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn post_issue_comment(app: axum::Router, body: Vec<u8>) -> StatusCode {
         let sig = sign("s", &body);
         let req = Request::post("/webhooks/forgejo")
@@ -905,6 +909,10 @@ mod tests {
         app.oneshot(req).await.unwrap().status()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     fn pr_payload(action: &str, draft: bool) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "action": action,
@@ -966,6 +974,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The test webhook payload must serialize before it can be submitted"
+    )]
     fn review_requested_pr_payload(requested_reviewer: &str, draft: bool, state: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "action": "review_requested",
@@ -990,6 +1002,10 @@ mod tests {
         .unwrap()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn send(
         secret: &str,
         event: &str,
@@ -1037,6 +1053,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn signed_forgejo_pr_webhook_dispatches_without_reading_ci_after_opt_in() {
         use ar_forgejo::Client as ForgejoClient;
         use core::sync::atomic::{AtomicU16, Ordering};
@@ -1163,6 +1187,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn review_requested_for_configured_bot_is_accepted_without_dispatching_review() {
         let secret = "s";
         let body = review_requested_pr_payload("pr-bot", false, "open");
@@ -1264,6 +1292,14 @@ mod tests {
         clippy::assert_is_empty,
         reason = "Keep the existing nonempty version assertion"
     )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn version_endpoint_returns_name_and_version() {
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
         let req = Request::get("/version").body(Body::empty()).unwrap();
@@ -1276,6 +1312,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn healthz_returns_ok() {
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
         let req = Request::get("/healthz").body(Body::empty()).unwrap();
@@ -1284,6 +1324,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn info_without_wiring_returns_fallback() {
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
         let req = Request::get("/info").body(Body::empty()).unwrap();
@@ -1296,6 +1344,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn info_with_full_wiring_returns_runtime_snapshot() {
         use crate::{GatewayInfo, RuntimeIsolationPostureInfo};
         let info = Arc::new(GatewayInfo {
@@ -1339,6 +1395,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn info_reports_runtime_isolation_posture_without_secret_bearing_values() {
         use crate::{GatewayInfo, RuntimeIsolationPostureInfo};
 
@@ -1385,6 +1449,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn info_surfaces_concrete_sqlite_path_for_persistent_backings() {
         // Operators inspecting /info need to know *which* file the
         // bot opened, not just that "sqlite" was selected — otherwise
@@ -1424,6 +1496,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_acknowledges_base_branch_webhook_opt_in_without_dispatch() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{method, path, query_param};
@@ -1481,6 +1557,10 @@ mod tests {
         ci_review_with_worker_policy(true).await;
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     fn legacy_ci_request(pr_number: u64) -> Request<Body> {
         Request::post("/reviews/ci")
             .header("authorization", "Bearer action-token")
@@ -1495,6 +1575,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_dispatches_legacy_callbacks_during_config_failures() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1538,6 +1622,14 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_with_worker_policy(switch_to_webhook: bool) {
         use ar_forgejo::Client as ForgejoClient;
         use core::sync::atomic::{AtomicBool, Ordering};
@@ -1619,6 +1711,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_defaults_omitted_force_to_false_with_trigger_metadata() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{header, method, path};
@@ -1673,6 +1773,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_rejects_stale_head_sha_without_dispatching() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{header, method, path};
@@ -1726,6 +1830,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_rejects_non_reviewable_pr_after_fetch_without_dispatching() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{header, method, path};
@@ -1787,6 +1895,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_hides_upstream_forgejo_body_when_pr_fetch_fails() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{header, method, path};
@@ -1845,6 +1957,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_rejects_missing_or_wrong_authorization_before_side_effects() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{method, path};
@@ -1909,6 +2025,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn ci_review_endpoint_rejects_unsafe_owner_or_repo_segments_before_side_effects() {
         use ar_forgejo::Client as ForgejoClient;
         use wiremock::matchers::{method, path_regex};
@@ -1976,6 +2096,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn readyz_without_probe_returns_200() {
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
         let req = Request::get("/readyz").body(Body::empty()).unwrap();
@@ -1987,6 +2111,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn readyz_with_healthy_probe_returns_200() {
         use crate::ReadinessProbe;
         use ar_forgejo::Client as ForgejoClient;
@@ -2014,6 +2142,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn readyz_with_failing_probe_returns_503() {
         use crate::ReadinessProbe;
         use ar_forgejo::Client as ForgejoClient;
@@ -2036,6 +2168,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn readiness_cache_serves_repeat_calls_without_re_probing() {
         use crate::ReadinessProbe;
         use ar_forgejo::Client as ForgejoClient;
@@ -2063,6 +2199,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn metrics_endpoint_emits_prometheus_text_format() {
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
         let req = Request::get("/metrics").body(Body::empty()).unwrap();
@@ -2084,6 +2224,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn metrics_track_pr_webhook_intake_without_review_dispatch() {
         let body = pr_payload("opened", false);
         let sig = sign("s", &body);
@@ -2109,6 +2257,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn webhook_dedup_replies_ok_without_dispatching_on_retry() {
         use crate::dedup::RecentDeliveries;
         let dedup = Arc::new(RecentDeliveries::new(8));
@@ -2159,6 +2315,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn webhook_dedup_passes_through_when_no_delivery_header() {
         use crate::dedup::RecentDeliveries;
         // Some old Forgejo / custom posters don't set the
@@ -2183,6 +2343,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn webhook_throttle_returns_429_when_bucket_empty() {
         use crate::ratelimit::TokenBucket;
         // Burst=2: first two webhooks pass; the third is throttled.
@@ -2224,6 +2392,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn webhook_throttle_runs_before_hmac_so_unsigned_floods_dont_burn_cpu() {
         use crate::ratelimit::TokenBucket;
         // Burst=1, no signature on the request → throttle still
@@ -2252,6 +2428,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn metrics_track_signature_failures() {
         let body = pr_payload("opened", false);
         let app = build_router(AppState::new("s", Arc::new(NoOpDispatcher)));
@@ -2279,6 +2463,10 @@ mod tests {
         assert_eq!(body, "pong");
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     fn comment_payload(action: &str, body: &str, sender: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "action": action,
@@ -2313,6 +2501,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn issue_comment_with_edited_action_is_ignored() {
         // A user editing their `@bot help` would otherwise refire
         // the chat handler and post a duplicate reply. Forgejo
@@ -2362,6 +2554,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "Each request or response binding belongs to the HTTP exchange checked immediately below it"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The webhook request and its in-process routing must succeed before checking the response"
+    )]
     async fn issue_comment_self_detection_uses_configured_bot_login() {
         // Operator runs the bot under a different account
         // (`pr-bot`); a comment from that account must be filtered,
