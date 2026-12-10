@@ -1,10 +1,5 @@
 //! Admission from signed Forgejo PR lifecycle deliveries.
 
-#![expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt uses shorthand for crate scope"
-)]
-
 use crate::webhook::{is_safe_repo_path_segment, CandidateRejection};
 use crate::{AppState, ForgejoDeps};
 use alloc::sync::Arc;
@@ -41,6 +36,10 @@ const SETTLE: Duration = if cfg!(test) {
 const WATCH_WINDOW: Duration = Duration::from_hours(2);
 
 /// Coalesce concurrent candidate deliveries, retaining a possible readiness transition.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct Candidates {
     /// Revisions already being checked or waiting for CI.
     active: Mutex<HashMap<Revision, Pending>>,
@@ -72,6 +71,10 @@ impl Default for Candidates {
 }
 
 /// Why a signed event should enter the automatic watcher.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) enum Trigger {
     /// New discussion or edited PR context on an existing head.
     FollowUp,
@@ -137,6 +140,10 @@ impl Candidates {
 
 /// Shared by callback intake, callback worker admission, and webhook watches.
 #[derive(Default)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct TriggerHistory(Mutex<TriggerOptIns>);
 
 /// Base repository and exact target branch, independent of PR or revision.
@@ -178,6 +185,10 @@ enum PolicyRead {
 }
 
 /// Fresh policy for the watcher and the resulting callback veto.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct TriggerRead {
     /// Only a fresh policy can enable a webhook review.
     policy: PolicyRead,
@@ -314,6 +325,10 @@ impl Policy {
 }
 
 /// Result of the admission watch, distinct from review execution.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) enum WatchOutcome {
     /// A review was admitted; durable wakeups also carry its completion receipt.
     Admitted(Option<oneshot::Receiver<()>>),
@@ -332,6 +347,10 @@ enum Readiness {
 }
 
 /// Schedule only after webhook authentication. Host calls happen off the intake path.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) async fn schedule(
     state: &AppState,
     deps: ForgejoDeps,
@@ -349,6 +368,10 @@ pub(crate) async fn schedule(
 }
 
 /// Resolve the current PR head off the HTTP path; old comment payloads lack it.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) fn schedule_comment(
     state: &AppState,
     deps: ForgejoDeps,
@@ -411,6 +434,10 @@ pub(crate) fn schedule_comment(
 }
 
 /// Recover persisted wakeups on startup and retry when in-process queues were full.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) async fn recover_submissions(state: &AppState, after: i64) -> i64 {
     let Some(deps) = state.forgejo.as_ref() else {
         return 0;
@@ -438,6 +465,10 @@ pub(crate) async fn recover_submissions(state: &AppState, after: i64) -> i64 {
 }
 
 /// Start at most one in-process drain for a PR. Failure to start leaves it pending.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) async fn start_submission(state: &AppState, deps: &ForgejoDeps, key: PrKey) {
     {
         let mut submissions = deps.review_candidates.submissions.lock().await;
