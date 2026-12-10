@@ -795,19 +795,6 @@ fn thread_root_id(roots: &HashMap<ThreadAnchor<'_>, u64>, comment: &PrReviewComm
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    reason = "Fixture setup and successful poll steps are prerequisites; fail the test immediately if they fail"
-)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "Assertions index fixed comment fixtures or job collections whose lengths were checked"
-)]
-#[expect(
-    clippy::separated_literal_suffix,
-    reason = "Keep the explicit fixture types in the `_i32` spelling required by the opposing unseparated_literal_suffix lint"
-)]
 mod tests {
     use super::*;
     use crate::{build_router, AppState, ChatDeps};
@@ -837,6 +824,10 @@ mod tests {
 
     #[async_trait]
     impl JobDispatcher for RecordingDispatcher {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The test dispatcher mutex must be available to record or inspect jobs"
+        )]
         async fn dispatch(&self, job: ReviewJob) {
             self.seen.lock().unwrap().push(job);
         }
@@ -850,12 +841,20 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The HMAC fixture must accept the test signing key"
+    )]
     fn sign(secret: &str, body: &[u8]) -> String {
         let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         hex::encode(mac.finalize().into_bytes())
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn issue_comment_payload(id: u64, action: &str, body: &str, sender: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "action": action,
@@ -874,6 +873,10 @@ mod tests {
         .unwrap()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn re_review_issue_comment_request() -> Request<Body> {
         let body = issue_comment_payload(9, "created", "@auto_review re-review", "bob");
         let sig = sign("s", &body);
@@ -884,6 +887,10 @@ mod tests {
             .unwrap()
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn poller_for(
         server: &MockServer,
         history: Arc<InMemoryReviewHistory>,
@@ -903,6 +910,10 @@ mod tests {
         )
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn hyphenated_identity_poller_for(
         server: &MockServer,
         history: Arc<InMemoryReviewHistory>,
@@ -923,6 +934,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     async fn poll_once_with_no_known_prs_does_nothing() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -932,6 +947,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn first_poll_seeds_cursor_to_max_id_without_dispatching_old_comments() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1022,6 +1046,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn second_poll_dispatches_new_mentions_only() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1091,6 +1128,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn top_level_re_review_seen_by_webhook_and_poller_dispatches_once() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1204,6 +1254,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn top_level_re_review_seen_by_poller_then_delayed_webhook_dispatches_once() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1310,6 +1373,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn comments_authored_by_the_bot_itself_are_skipped() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1349,6 +1421,19 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn hyphenated_bot_identity_poller_dispatches_temporary_alias_and_filters_self_comments() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1414,6 +1499,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     async fn poll_metrics_count_cycles_and_pr_failures() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1456,6 +1546,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn poll_metrics_count_dispatched_mentions() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1500,6 +1599,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn forgejo_error_on_one_pr_does_not_abort_the_pass() {
         let server = MockServer::start().await;
         mount_no_reviews(&server).await;
@@ -1532,6 +1640,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn cursors_for_purged_prs_are_pruned_at_next_poll() {
         // Without prune: the cursors map grows monotonically over
         // the gateway's lifetime as the history shrinks (e.g.
@@ -1584,6 +1701,10 @@ mod tests {
 
     /// An inline comment on the new side of the diff: Forgejo reports its
     /// line as `position` and leaves `original_position` at 0.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn inline(id: u64, path: &str, position: u64) -> ar_forge::PrReviewComment {
         serde_json::from_value(serde_json::json!({
             "id": id,
@@ -1598,6 +1719,10 @@ mod tests {
 
     /// An inline comment on the old side of the diff: Forgejo reports its
     /// line as `original_position` and leaves `position` at 0.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn inline_old_side(id: u64, path: &str, original_position: u64) -> ar_forge::PrReviewComment {
         serde_json::from_value(serde_json::json!({
             "id": id,
@@ -1611,6 +1736,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     fn thread_root_is_the_earliest_comment_even_in_another_review() {
         // Review 1 holds the bot finding (10); review 2 holds the reply (12).
         let all = vec![inline(12, "src/lib.rs", 4), inline(10, "src/lib.rs", 4)];
@@ -1618,12 +1747,20 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     fn thread_root_of_the_earliest_comment_is_itself() {
         let all = vec![inline(10, "src/lib.rs", 4), inline(12, "src/lib.rs", 4)];
         assert_eq!(thread_root_id(&thread_roots(&all), &all[0]), 10);
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     fn thread_root_separates_threads_at_different_positions_on_one_path() {
         let all = vec![
             inline_old_side(10, "src/lib.rs", 4),
@@ -1637,6 +1774,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     fn thread_root_separates_new_side_threads_at_different_lines_on_one_path() {
         // Both threads are on the new side, so `original_position` is 0 for
         // every comment; only `position` tells the threads apart.
@@ -1649,6 +1790,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     fn thread_root_separates_old_side_and_new_side_threads_at_the_same_line() {
         let all = vec![
             inline(10, "src/lib.rs", 4),
@@ -1682,6 +1827,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
     fn claim_overflow_folds_the_oldest_claim_into_the_watermark() {
         let mut cursor = CommentCursor::at(0);
         for id in 1..=(u64::try_from(MAX_CLAIMED_ABOVE_WATERMARK).unwrap() + 1) {
@@ -1743,6 +1892,15 @@ mod tests {
 
     /// Run two poll cycles against a PR whose cursor is parked on the bot
     /// finding (10) and assert the inline `help` reply (12) is answered once.
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn assert_inline_help_reply_dispatches_once(server: MockServer) {
         let history = Arc::new(InMemoryReviewHistory::new());
         let pr_key = key("alice", "widgets", 1);
@@ -1786,6 +1944,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn inline_reply_in_a_later_review_dispatches_once_across_two_cycles() {
         let server = MockServer::start().await;
         mount_reviews(
@@ -1805,6 +1967,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn inline_reply_attached_to_the_original_review_dispatches_once_across_two_cycles() {
         // Forgejo may attach a thread reply to the review that opened the
         // thread instead of creating a new review record; the poller must
@@ -1832,6 +1998,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn reviews_reporting_no_inline_comments_are_not_listed() {
         // A review whose `comments_count` is 0 has no inline thread to reply
         // to, so listing its comments every cycle is pure load (THREAT-MODEL
@@ -1863,6 +2033,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn first_sight_seeds_cursor_past_historical_inline_replies_without_dispatching() {
         let server = MockServer::start().await;
         let history = Arc::new(InMemoryReviewHistory::new());
@@ -1938,6 +2117,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn inline_comments_authored_by_the_bot_are_skipped() {
         let server = MockServer::start().await;
         let history = Arc::new(InMemoryReviewHistory::new());
@@ -2001,6 +2189,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn older_inline_reply_is_not_lost_behind_a_newer_top_level_comment() {
         let server = MockServer::start().await;
         let history = Arc::new(InMemoryReviewHistory::new());
@@ -2053,6 +2250,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn webhook_claiming_a_newer_top_level_mention_does_not_drop_an_older_inline_reply() {
         // Inline reply 12 lands, then within the same poll interval a
         // top-level mention 20 arrives and the issue_comment webhook claims
@@ -2119,6 +2325,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the spelling required by unseparated_literal_suffix"
+    )]
     async fn review_listing_errors_fail_only_that_pr() {
         let server = MockServer::start().await;
         let history = Arc::new(InMemoryReviewHistory::new());
