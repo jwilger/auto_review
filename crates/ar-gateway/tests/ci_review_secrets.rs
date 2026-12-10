@@ -1,12 +1,3 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "this integration target is already a test harness"
-)]
-#![expect(
-    clippy::expect_used,
-    reason = "fixtures and in-process request plumbing must succeed"
-)]
-
 extern crate alloc;
 
 use alloc::sync::Arc;
@@ -31,6 +22,10 @@ struct RecordingDispatcher {
 }
 
 impl RecordingDispatcher {
+    #[expect(
+        clippy::expect_used,
+        reason = "The test dispatcher mutex must be available to record or inspect jobs"
+    )]
     fn jobs(&self) -> Vec<ReviewJob> {
         self.jobs.lock().expect("dispatcher lock").clone()
     }
@@ -38,6 +33,10 @@ impl RecordingDispatcher {
 
 #[async_trait]
 impl JobDispatcher for RecordingDispatcher {
+    #[expect(
+        clippy::expect_used,
+        reason = "The test dispatcher mutex must be available to record or inspect jobs"
+    )]
     async fn dispatch(&self, job: ReviewJob) {
         self.jobs.lock().expect("dispatcher lock").push(job);
     }
@@ -49,6 +48,10 @@ struct CapturedLogs {
 }
 
 impl CapturedLogs {
+    #[expect(
+        clippy::expect_used,
+        reason = "The log collector mutex must be available to capture test logs"
+    )]
     fn contents(&self) -> String {
         let bytes = self.bytes.lock().expect("log lock").clone();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -78,12 +81,20 @@ impl io::Write for CapturedLogWriter {
         clippy::unwrap_in_result,
         reason = "a poisoned capture buffer is a test fixture failure"
     )]
+    #[expect(
+        clippy::expect_used,
+        reason = "The log collector mutex must be available to capture test logs"
+    )]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.bytes.lock().expect("log lock").extend_from_slice(buf);
         Ok(buf.len())
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "The test webhook payload must serialize before it can be submitted"
+)]
 fn ci_review_body() -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "owner": "o",
@@ -97,6 +108,14 @@ fn ci_review_body() -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::expect_used,
+    reason = "The test fixture must capture request and log output for the credential checks"
+)]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn unauthorized_ci_review_response_and_logs_do_not_leak_action_tokens() {
     let expected_token = "expected-action-token-visible-regression-secret";
     let rejected_token = "rejected-bearer-token-visible-regression-secret";
@@ -159,6 +178,14 @@ async fn unauthorized_ci_review_response_and_logs_do_not_leak_action_tokens() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::expect_used,
+    reason = "The test fixture must capture request and log output for the credential checks"
+)]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn forgejo_failure_ci_review_response_and_logs_do_not_leak_upstream_secrets() {
     let action_token = "valid-action-token-visible-regression-secret";
     let forgejo_token = "forgejo-api-token-visible-regression-secret";
