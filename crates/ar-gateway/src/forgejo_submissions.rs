@@ -1,10 +1,5 @@
 //! Durable Forgejo submitted-review inventory progress and coalescing outbox.
 
-#![expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt uses shorthand for crate scope"
-)]
-
 use alloc::collections::BTreeSet;
 use ar_forge::PullReviewSummary;
 use ar_orchestrator::review_history::PrKey;
@@ -23,10 +18,18 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS forgejo_review_progress (
 )";
 
 /// Storage for native submission progress, independent of the delivery UUID LRU.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct Submissions(Pool<Sqlite>);
 
 /// The result of comparing a complete inventory with the stored checkpoint.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) enum Progress {
     /// Historical inventory cannot be attributed to this first delivery.
     Baseline,
