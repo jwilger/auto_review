@@ -6,8 +6,6 @@
 //! dispatcher abstraction so the gateway can return quickly while reviews run in
 //! the background.
 
-#![expect(clippy::pub_use, reason = "Preserve the crate-root startup re-exports")]
-
 extern crate alloc;
 
 pub mod config;
@@ -24,6 +22,14 @@ pub mod ratelimit;
 mod startup;
 pub mod webhook;
 
+#[expect(
+    clippy::pub_use,
+    reason = "Keep the startup entry point and options available at the crate root"
+)]
+#[expect(
+    clippy::useless_attribute,
+    reason = "Clippy honors the local pub_use expectation on this re-export"
+)]
 pub use startup::{run_from_env, StartupOptions};
 
 use alloc::sync::Arc;

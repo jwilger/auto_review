@@ -1,8 +1,3 @@
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "this integration target is already a test harness"
-)]
-
 extern crate alloc;
 
 use alloc::sync::Arc;
@@ -20,6 +15,10 @@ fn pr_key(owner: &str, repo: &str, pr_number: u64) -> PrKey {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn shared_chat_comment_claims_deduplicate_by_pr_and_comment_id() {
     let cursors: SharedCommentCursors = Arc::new(Mutex::new(HashMap::new()));
     let widgets = pr_key("alice", "widgets", 1);

@@ -198,11 +198,6 @@ impl SqliteDeliveries {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "test database and fixture operations must succeed"
-)]
 mod tests {
     use super::*;
     use alloc::sync::Arc;
@@ -253,6 +248,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The SQLite test database and fixture operations must succeed"
+    )]
     async fn sqlite_dedup_first_sight_returns_firstsight() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dedup.db");
@@ -262,6 +262,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The SQLite test database and fixture operations must succeed"
+    )]
     async fn sqlite_dedup_second_check_of_same_id_returns_duplicate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dedup.db");
@@ -272,6 +277,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The SQLite test database and fixture operations must succeed"
+    )]
     async fn delivery_dedup_trait_object_dispatches_to_in_memory() {
         let dedup: Arc<dyn DeliveryDedup> = Arc::new(RecentDeliveries::new(8));
         assert_eq!(
@@ -285,6 +294,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The SQLite test database and fixture operations must succeed"
+    )]
     async fn delivery_dedup_trait_object_dispatches_to_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dedup.db");
@@ -301,6 +315,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "The SQLite test database and fixture operations must succeed"
+    )]
     async fn sqlite_dedup_persists_across_reopen() {
         // The whole point of the SQLite backing: after a gateway
         // restart, an in-flight Forgejo retry is still recognised.

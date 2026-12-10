@@ -2214,22 +2214,6 @@ fn log_git_version(version_output: &str) {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::unwrap_used,
-        clippy::unreachable,
-        reason = "Fixture setup and exact-shape assertions intentionally fail fast on unexpected results"
-    )]
-    #![expect(
-        clippy::create_dir,
-        reason = "Fixture parents already exist; fail if a directory was unexpectedly created before setup"
-    )]
-    #![expect(
-        clippy::arbitrary_source_item_ordering,
-        reason = "Keep startup tests and their supporting fixtures grouped by behavior"
-    )]
 
     use super::*;
     use alloc::sync::Arc;
@@ -2240,40 +2224,15 @@ mod tests {
     use tracing::subscriber::{set_default, with_default};
     use wiremock::matchers::{method, path};
 
-    /// Events logged by [`log_git_version`] for `version_output`.
-    fn capture_git_version_log(version_output: &str) -> Vec<CapturedEvent> {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CapturingSubscriber {
-            events: Arc::clone(&events),
-        };
-        with_default(subscriber, || log_git_version(version_output));
-        let captured = events.lock().unwrap().clone();
-        captured
-    }
-
-    #[test]
-    fn startup_warns_when_git_is_too_old_for_the_local_diff() {
-        let events = capture_git_version_log("git version 2.39.5\n");
-        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
-        let event = &events[0];
-        assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
-        let message = event.field("message").unwrap_or_default();
-        assert!(message.contains("2.42"), "{message}");
-        assert!(message.contains("host's diff"), "{message}");
-        assert_eq!(event.field("version"), Some("git version 2.39.5"));
-    }
-
-    #[test]
-    fn startup_logs_git_ok_when_git_supports_the_local_diff() {
-        let events = capture_git_version_log("git version 2.47.1\n");
-        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
-        assert_eq!(events[0].level, tracing::Level::INFO, "{events:?}");
-        assert_eq!(events[0].field("message"), Some("git OK"));
-    }
+    const TEST_GITHUB_KEY: &str = "-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----";
 
     /// One captured tracing event: its level and every field rendered
     /// as a string (the message under `message`).
     #[derive(Debug, Clone)]
+    #[expect(
+        clippy::arbitrary_source_item_ordering,
+        reason = "Show the level first when a captured event is printed in a test failure"
+    )]
     struct CapturedEvent {
         level: tracing::Level,
         fields: Vec<(String, String)>,
@@ -2294,29 +2253,17 @@ mod tests {
         events: Arc<Mutex<Vec<CapturedEvent>>>,
     }
 
-    /// Messages of the events captured so far, in order.
-    fn captured_messages(events: &Mutex<Vec<CapturedEvent>>) -> Vec<String> {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|event| event.field("message").map(str::to_owned))
-            .collect()
-    }
-
     impl tracing::Subscriber for CapturingSubscriber {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
 
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
+        fn enter(&self, _span: &Id) {}
 
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
+        #[expect(
+            clippy::unwrap_used,
+            reason = "The subscriber must append to the shared capture buffer"
+        )]
         fn event(&self, event: &tracing::Event<'_>) {
             let mut visitor = FieldVisitor::default();
             event.record(&mut visitor);
@@ -2326,9 +2273,14 @@ mod tests {
             });
         }
 
-        fn enter(&self, _span: &Id) {}
-
         fn exit(&self, _span: &Id) {}
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
     }
 
     #[derive(Default)]
@@ -2337,25 +2289,155 @@ mod tests {
     }
 
     impl Visit for FieldVisitor {
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.fields
-                .push((field.name().to_owned(), value.to_string()));
-        }
-
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.fields
-                .push((field.name().to_owned(), value.to_owned()));
-        }
-
         fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
             self.fields.push((
                 field.name().to_owned(),
                 format!("{value:?}").trim_matches('"').to_owned(),
             ));
         }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields
+                .push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.fields
+                .push((field.name().to_owned(), value.to_string()));
+        }
+    }
+
+    /// A learnings store whose only job is to answer
+    /// `list(Unscoped)` with a fixed count, or fail.
+    struct UnscopedCountStore {
+        unscoped: Option<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl ar_index::LearningsStore for UnscopedCountStore {
+        #[expect(
+            clippy::unreachable,
+            reason = "This test double is only used for the exercised store operations"
+        )]
+        async fn add(
+            &self,
+            _text: String,
+            _source: ar_index::LearningSource,
+            _embedding: Vec<f32>,
+            _now: i64,
+            _scope: &ar_index::RepoScope,
+            _origin_pr: Option<u64>,
+        ) -> Result<ar_index::LearningRecord, ar_index::LearningsError> {
+            unreachable!("startup must not add learnings")
+        }
+
+        async fn list(
+            &self,
+            filter: ar_index::LearningsFilter,
+        ) -> Result<Vec<ar_index::LearningRecord>, ar_index::LearningsError> {
+            assert_eq!(filter, ar_index::LearningsFilter::Unscoped);
+            let count = self
+                .unscoped
+                .ok_or_else(|| ar_index::LearningsError::Storage("disk on fire".into()))?;
+            Ok((0..count)
+                .map(|id| ar_index::LearningRecord {
+                    id,
+                    text: format!("legacy {id}"),
+                    source: ar_index::LearningSource::Chat,
+                    embedding: vec![0.0; 3],
+                    created_at: 0,
+                    repo: None,
+                    origin_pr: None,
+                })
+                .collect())
+        }
+
+        #[expect(
+            clippy::unreachable,
+            reason = "This test double is only used for the exercised store operations"
+        )]
+        async fn query_nearest(
+            &self,
+            _query: &[f32],
+            _top_k: usize,
+            _scope: &ar_index::RepoScope,
+        ) -> Result<Vec<ar_index::ScoredLearning>, ar_index::LearningsError> {
+            unreachable!("startup must not query learnings")
+        }
+        #[expect(
+            clippy::unreachable,
+            reason = "This test double is only used for the exercised store operations"
+        )]
+        async fn remove(
+            &self,
+            _id: u64,
+            _scope: Option<&ar_index::RepoScope>,
+        ) -> Result<(), ar_index::LearningsError> {
+            unreachable!("startup must not remove learnings")
+        }
+    }
+
+    /// Events logged by [`log_git_version`] for `version_output`.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The capture buffer must remain available after recording the Git version event"
+    )]
+    fn capture_git_version_log(version_output: &str) -> Vec<CapturedEvent> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        with_default(subscriber, || log_git_version(version_output));
+        let captured = events.lock().unwrap().clone();
+        captured
+    }
+
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    fn startup_warns_when_git_is_too_old_for_the_local_diff() {
+        let events = capture_git_version_log("git version 2.39.5\n");
+        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+        let event = &events[0];
+        assert_eq!(event.level, tracing::Level::WARN, "{event:?}");
+        let message = event.field("message").unwrap_or_default();
+        assert!(message.contains("2.42"), "{message}");
+        assert!(message.contains("host's diff"), "{message}");
+        assert_eq!(event.field("version"), Some("git version 2.39.5"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    fn startup_logs_git_ok_when_git_supports_the_local_diff() {
+        let events = capture_git_version_log("git version 2.47.1\n");
+        assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+        assert_eq!(events[0].level, tracing::Level::INFO, "{events:?}");
+        assert_eq!(events[0].field("message"), Some("git OK"));
+    }
+
+    /// Messages of the events captured so far, in order.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The capture buffer must remain available when reading the recorded messages"
+    )]
+    fn captured_messages(events: &Mutex<Vec<CapturedEvent>>) -> Vec<String> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event.field("message").map(str::to_owned))
+            .collect()
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     async fn gateway_github_host_is_seeded_with_the_startup_bot_login() {
         let app_id: i32 = 1;
         let github = wiremock::MockServer::start().await;
@@ -2379,6 +2461,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     async fn ar_bot_login_wins_over_user_lookup_on_the_gateway_forgejo_host() {
         let user_id: i32 = 7;
         let forgejo = wiremock::MockServer::start().await;
@@ -2417,65 +2503,10 @@ mod tests {
         );
     }
 
-    /// A learnings store whose only job is to answer
-    /// `list(Unscoped)` with a fixed count, or fail.
-    struct UnscopedCountStore {
-        unscoped: Option<u64>,
-    }
-
-    #[async_trait::async_trait]
-    impl ar_index::LearningsStore for UnscopedCountStore {
-        async fn add(
-            &self,
-            _text: String,
-            _source: ar_index::LearningSource,
-            _embedding: Vec<f32>,
-            _now: i64,
-            _scope: &ar_index::RepoScope,
-            _origin_pr: Option<u64>,
-        ) -> Result<ar_index::LearningRecord, ar_index::LearningsError> {
-            unreachable!("startup must not add learnings")
-        }
-
-        async fn list(
-            &self,
-            filter: ar_index::LearningsFilter,
-        ) -> Result<Vec<ar_index::LearningRecord>, ar_index::LearningsError> {
-            assert_eq!(filter, ar_index::LearningsFilter::Unscoped);
-            let count = self
-                .unscoped
-                .ok_or_else(|| ar_index::LearningsError::Storage("disk on fire".into()))?;
-            Ok((0..count)
-                .map(|id| ar_index::LearningRecord {
-                    id,
-                    text: format!("legacy {id}"),
-                    source: ar_index::LearningSource::Chat,
-                    embedding: vec![0.0; 3],
-                    created_at: 0,
-                    repo: None,
-                    origin_pr: None,
-                })
-                .collect())
-        }
-
-        async fn remove(
-            &self,
-            _id: u64,
-            _scope: Option<&ar_index::RepoScope>,
-        ) -> Result<(), ar_index::LearningsError> {
-            unreachable!("startup must not remove learnings")
-        }
-
-        async fn query_nearest(
-            &self,
-            _query: &[f32],
-            _top_k: usize,
-            _scope: &ar_index::RepoScope,
-        ) -> Result<Vec<ar_index::ScoredLearning>, ar_index::LearningsError> {
-            unreachable!("startup must not query learnings")
-        }
-    }
-
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The capture buffer must remain available after recording the learnings count"
+    )]
     async fn capture_unscoped_learnings_log(unscoped: Option<u64>) -> Vec<CapturedEvent> {
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = CapturingSubscriber {
@@ -2488,6 +2519,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     async fn startup_warns_once_with_the_count_of_unscoped_learnings() {
         let events = capture_unscoped_learnings_log(Some(3)).await;
         assert_eq!(events.len(), 1, "expected one event, got {events:?}");
@@ -2508,6 +2543,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
     async fn startup_logs_and_continues_when_counting_unscoped_learnings_fails() {
         let events = capture_unscoped_learnings_log(None).await;
         assert_eq!(events.len(), 1, "expected one event, got {events:?}");
@@ -2521,6 +2560,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn hyphenated_bot_identity_is_the_startup_default_for_poller_and_info() {
         let identity = resolve_bot_identity(BotIdentityEnvValues {
             login: None,
@@ -2536,6 +2579,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn explicit_hyphenated_bot_login_is_preserved_and_name_inherits_it() {
         let identity = resolve_bot_identity(BotIdentityEnvValues {
             login: Some("auto-review"),
@@ -2548,6 +2595,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn explicit_bot_name_can_override_login_for_mentions() {
         let identity = resolve_bot_identity(BotIdentityEnvValues {
             login: Some("forgejo-bot"),
@@ -2572,6 +2623,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn ci_review_token_accepts_strong_random_value() {
         let token = "0".repeat(32);
 
@@ -2581,6 +2636,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn ci_review_token_rejects_short_non_empty_value() {
         let rejected_token = "abc123-value";
         let err = validate_ci_review_token(Some(rejected_token.to_owned())).unwrap_err();
@@ -2600,8 +2659,6 @@ mod tests {
         );
     }
 
-    const TEST_GITHUB_KEY: &str = "-----BEGIN PRIVATE KEY-----\\nkey\\n-----END PRIVATE KEY-----";
-
     fn github_only_values() -> GatewayStartupEnvValues<'static> {
         GatewayStartupEnvValues {
             bind: None,
@@ -2620,6 +2677,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn github_bot_identity_defaults_to_app_slug_and_honors_overrides() {
         let app = ar_github::AppInfo {
             id: 1,
@@ -2640,6 +2701,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_config_accepts_github_app_without_forgejo() {
         let config = GatewayStartupConfig::from_env_values(github_only_values()).unwrap();
 
@@ -2656,6 +2722,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_config_rejects_partial_github_app_config_without_leaking_values() {
         for (missing_name, values) in [
             (
@@ -2715,6 +2785,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_config_without_any_provider_still_requires_forgejo() {
         let message = GatewayStartupConfig::from_env_values(GatewayStartupEnvValues {
             github: GitHubStartupEnvValues::default(),
@@ -2730,6 +2804,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn inner_gateway_oci_env_accepts_github_only_provider_config() {
         let source = HashMap::from([
             ("LLM_BASE_URL", "https://llm.example.test/v1"),
@@ -2762,6 +2840,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_config_from_explicit_env_values_applies_defaults_and_safe_validation() {
         let webhook_value = "webhook-value-for-test";
         let forgejo_value = "forgejo-value-for-test";
@@ -2851,6 +2934,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn launcher_decision_defaults_to_oci_and_fails_closed_when_setup_unavailable() {
         let err = select_gateway_launcher(
             GatewayLauncherEnvValues {
@@ -2885,6 +2972,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn embedded_oci_gateway_with_packaged_inputs_returns_finished_after_fake_launcher_success() {
         let launched = Cell::new(false);
         let packaged_inputs = EmbeddedOciGatewayInputs {
@@ -2909,6 +3000,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn embedded_oci_gateway_accepts_portable_release_root_relocated_bundle_and_launcher() {
         let launched = Cell::new(false);
         let portable_inputs = EmbeddedOciGatewayInputs {
@@ -2936,6 +3031,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn embedded_oci_gateway_consumes_wrapper_packaged_paths_from_explicit_env_values() {
         let bundle_path = Path::new("/nix/store/wrapper-provided-ar-gateway-embedded-oci-rootfs");
         let runtime_path = Path::new("/nix/store/wrapper-provided-embedded-youki-runtime");
@@ -2968,6 +3071,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn embedded_oci_gateway_rejects_relative_packaged_paths_before_runtime_lookup() {
         for (case, packaged_inputs) in [
             (
@@ -3007,6 +3118,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn embedded_oci_gateway_rejects_unpackaged_absolute_paths_before_runtime_lookup() {
         for (case, packaged_inputs) in [
             (
@@ -3048,6 +3167,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn embedded_oci_gateway_rejects_nix_store_paths_with_traversal_components() {
         for (case, packaged_inputs) in [
             (
@@ -3083,6 +3210,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn runtime_isolation_posture_classifies_oci_default_as_container_equivalent() {
         let posture = classify_runtime_isolation_posture(RuntimeIsolationPostureInput {
             bare: None,
@@ -3102,6 +3233,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn runtime_isolation_posture_classifies_external_container_marker() {
         let posture = classify_runtime_isolation_posture(RuntimeIsolationPostureInput {
             bare: None,
@@ -3117,6 +3252,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn runtime_isolation_posture_classifies_explicit_bare_without_isolation_claim() {
         let posture = classify_runtime_isolation_posture(RuntimeIsolationPostureInput {
             bare: Some("true"),
@@ -3137,6 +3276,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn runtime_isolation_posture_redacts_secret_bearing_oci_setup_failure() {
         let posture = classify_runtime_isolation_posture(RuntimeIsolationPostureInput {
             bare: None,
@@ -3161,6 +3304,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn runtime_isolation_posture_classifies_unsupported_platform_when_target_seam_reports_it() {
         let posture = classify_runtime_isolation_posture(RuntimeIsolationPostureInput {
             bare: None,
@@ -3208,6 +3355,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn inner_gateway_oci_env_allowlist_includes_required_config_and_excludes_unrelated_secret_names(
     ) {
         let mut source = required_inner_gateway_env_source();
@@ -3282,6 +3433,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn llm_omit_temperature_accepts_bare_vocabulary_and_rejects_garbage() {
         assert!(parse_llm_omit_temperature(Some(" YES ")).expect("truthy value parses"));
         assert!(!parse_llm_omit_temperature(Some("off")).expect("falsy value parses"));
@@ -3296,6 +3451,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn inner_gateway_oci_env_missing_required_diagnostic_omits_values() {
         let mut source = required_inner_gateway_env_source();
         source.remove("LLM_BASE_URL");
@@ -3321,6 +3480,18 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn staged_oci_config_replaces_process_env_with_explicit_allowlist() {
         let mut source = required_inner_gateway_env_source();
         source.insert("LLM_API_KEY", "llm-api-key-value-that-must-not-leak");
@@ -3377,6 +3548,22 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn staged_oci_config_rewrites_rootless_mapping_host_ids() {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -3435,6 +3622,22 @@ mod tests {
     #[expect(
         clippy::too_many_lines,
         reason = "Keep bundle setup and all assertions in one staging scenario"
+    )]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
     )]
     fn staged_oci_bundle_materializes_config_and_runtime_command_points_at_stage() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3554,6 +3757,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn staged_oci_bundle_failure_after_stage_creation_cleans_staged_bundle_and_partial_secret_config(
     ) {
         let process_env = inner_gateway_process_env_from_lookup(|name| {
@@ -3594,6 +3805,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn staged_oci_bundle_config_write_failure_cleans_stage_and_redacts_public_diagnostic() {
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(required_inner_gateway_env_source()
@@ -3643,6 +3862,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn staged_oci_bundle_partial_config_write_failure_removes_partial_config() {
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(required_inner_gateway_env_source()
@@ -3711,6 +3938,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn packaged_oci_runtime_success_executes_packaged_runtime_against_packaged_bundle() {
         let packaged_inputs = EmbeddedOciGatewayInputs {
             bundle_path: Path::new("/nix/store/test-ar-gateway-embedded-oci-rootfs"),
@@ -3794,6 +4029,23 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::create_dir,
+        reason = "The fixture parent already exists; an existing child directory should fail setup"
+    )]
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
     fn packaged_oci_runtime_with_staged_bundle_removes_secret_config_after_restrictive_rootfs_success(
     ) {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3877,6 +4129,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn packaged_oci_runtime_command_clears_ambient_env_without_gateway_env_passthrough() {
         let packaged_inputs = EmbeddedOciGatewayInputs {
             bundle_path: Path::new("/nix/store/test-ar-gateway-embedded-oci-rootfs"),
@@ -3896,6 +4152,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn packaged_oci_runtime_failure_diagnostic_omits_secret_bearing_command_paths() {
         let packaged_inputs = EmbeddedOciGatewayInputs {
             bundle_path: Path::new(
@@ -3925,6 +4185,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn execute_packaged_oci_runtime_with_executor_preserves_sanitized_executor_context() {
         let packaged_inputs = EmbeddedOciGatewayInputs {
             bundle_path: Path::new(
@@ -3954,6 +4218,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn launcher_decision_trueish_bare_values_skip_oci_preparation() {
         for bare in ["1", "true", "yes", "on", " TRUE ", "Yes", "On"] {
             let outcome = select_gateway_launcher(
@@ -3970,6 +4242,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn explicit_bare_launcher_selection_emits_prominent_warning() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = CapturingSubscriber {
@@ -4024,6 +4304,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn launcher_decision_falseish_bare_values_prepare_oci() {
         for bare in ["0", "false", "no", "off", " FALSE ", "No", "Off"] {
             let mut prepared_oci = false;
@@ -4050,6 +4334,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn external_container_isolation_continues_without_bare_warning_or_oci_preparation() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = CapturingSubscriber {
@@ -4084,6 +4376,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn launcher_decision_rejects_unrecognized_bare_opt_out_without_preparing_oci() {
         let err = select_gateway_launcher(
             GatewayLauncherEnvValues {
@@ -4108,6 +4408,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_options_bare_true_selects_explicit_bare_when_env_unset() {
         select_gateway_launcher_for_startup_options(
             StartupOptions { bare: true },
@@ -4121,6 +4429,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_options_bare_false_with_env_unset_uses_default_oci_path() {
         let mut prepared_oci = false;
 
@@ -4144,6 +4456,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "An unexpected startup outcome should fail the test with its diagnostic"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Startup setup and the checked result must match the fixture"
+    )]
     fn startup_options_reject_invalid_env_when_no_cli_bare_override_exists() {
         let err = select_gateway_launcher_for_startup_options(
             StartupOptions { bare: false },

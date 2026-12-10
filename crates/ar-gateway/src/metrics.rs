@@ -649,15 +649,15 @@ fn millis_to_seconds(millis: u64) -> f64 {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::min_ident_chars,
-    reason = "m is the shared convention for the metrics fixture"
-)]
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn render_exposes_every_known_counter() {
         // Pin the full set of counter names. If you add a counter
         // field to the struct, this test reminds you to also wire
@@ -744,6 +744,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn render_emits_zero_counters_with_help_and_type_lines() {
         let m = Metrics::new();
         let out = m.render();
@@ -754,6 +758,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn record_event_buckets_known_events() {
         let m = Metrics::new();
         m.record_event("pull_request");
@@ -770,6 +778,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn duration_histogram_buckets_cumulatively() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -811,6 +823,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn duration_histogram_includes_failed_reviews() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -826,6 +842,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn duration_histogram_skipped_reviews_do_not_register() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -836,6 +856,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn duration_histogram_emits_help_and_type_lines() {
         let m = Metrics::new();
         let out = m.render();
@@ -851,6 +875,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn queue_wait_observation_increments_counter() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -866,6 +894,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn verifier_dropped_counter_sums_across_reviews() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -896,6 +928,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn review_outcome_counters_route_by_class() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -949,6 +985,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn unknown_failure_class_routes_to_unknown_bucket_not_unhealable() {
         // Defense-in-depth: a new error_class string from
         // ar-orchestrator must NOT silently land in
@@ -974,6 +1014,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn known_failure_classes_route_to_their_dedicated_buckets() {
         let m = Metrics::new();
         m.record_review_failed(10, "forgejo");
@@ -991,6 +1035,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn unknown_skip_reason_routes_to_unknown_bucket_not_disabled() {
         // Defense-in-depth: a new Skipped reason added in the
         // dispatcher must NOT silently land in
@@ -1013,6 +1061,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn known_skip_reasons_route_to_their_dedicated_buckets() {
         let m = Metrics::new();
         m.record_review_skipped("same_sha");
@@ -1026,6 +1078,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn local_diff_fallbacks_are_counted_by_reason() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
@@ -1066,6 +1122,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn clone_failures_are_counted_as_their_own_fallback_reason() {
         let m = Metrics::new();
         m.record_local_diff_fallback("clone_failed");
@@ -1077,6 +1137,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn unknown_local_diff_fallback_reason_routes_to_unknown() {
         let m = Metrics::new();
         m.record_local_diff_fallback("definitely_not_a_reason");
@@ -1089,6 +1153,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::min_ident_chars,
+        reason = "Keep the metrics fixture binding used in these existing assertions"
+    )]
     fn failure_and_dispatch_counters_increment() {
         let m = Metrics::new();
         m.record_signature_failure();

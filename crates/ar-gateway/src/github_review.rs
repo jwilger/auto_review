@@ -1,10 +1,5 @@
 //! Reconcile an eligible GitHub PR revision against the checks GitHub exposes.
 
-#![expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt uses shorthand for crate scope"
-)]
-
 use crate::metrics::Metrics;
 use crate::webhook::{is_safe_repo_path_segment, CandidateRejection, ReviewEdits};
 use crate::{AppState, GitHubDeps};
@@ -40,6 +35,10 @@ const SETTLE: Duration = if cfg!(test) {
 const WATCH_WINDOW: Duration = Duration::from_hours(2);
 
 /// In-flight webhook revisions, shared by requests to this gateway.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct Candidates {
     /// Revisions already being checked or waiting for CI.
     active: Mutex<HashMap<Revision, Pending>>,
@@ -125,6 +124,10 @@ struct PullRequest {
 
 /// Signed GitHub App pull-request delivery.
 #[derive(Deserialize)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) struct PullRequestEvent {
     /// Pull-request lifecycle action.
     action: String,
@@ -360,6 +363,10 @@ fn readiness_from_pr(revision: &Revision, policy: &Policy, pr: PullRequestSummar
 }
 
 /// Start one background watch for an eligible PR revision.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) async fn schedule(
     state: &AppState,
     github: GitHubDeps,
@@ -398,6 +405,10 @@ pub(crate) async fn schedule(
 }
 
 /// Resolve the current PR head off the HTTP path; comments do not name a review revision.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
+)]
 pub(crate) fn schedule_comment(
     state: &AppState,
     github: GitHubDeps,

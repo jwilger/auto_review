@@ -13,11 +13,6 @@
 //! Both files are embedded with `include_str!` so the test also runs inside
 //! the Nix build sandbox, where `flake.nix` ships them into the source tree.
 
-#![expect(
-    clippy::tests_outside_test_module,
-    reason = "this integration target is already a test harness"
-)]
-
 extern crate alloc;
 
 use alloc::collections::BTreeSet;
@@ -152,6 +147,10 @@ fn missing_metrics(file: &str, text: &str, exposed: &BTreeSet<String>) -> Vec<St
 }
 
 #[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 fn deploy_artifacts_reference_only_exposed_metrics() {
     let exposed = exposed_names(&Metrics::new().render());
     let mut missing: Vec<String> = missing_metrics(RULES_FILE, RULES, &exposed);
@@ -166,6 +165,10 @@ fn deploy_artifacts_reference_only_exposed_metrics() {
 }
 
 #[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 fn dashboard_recording_rules_are_defined_in_rules_file() {
     let defined = defined_recording_rules(RULES);
     let missing: Vec<String> = recording_rule_names(DASHBOARD)
