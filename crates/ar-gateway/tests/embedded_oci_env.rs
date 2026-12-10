@@ -1,13 +1,3 @@
-#![cfg_attr(
-    unix,
-    expect(
-        clippy::tests_outside_test_module,
-        clippy::unwrap_used,
-        clippy::expect_used,
-        reason = "Unix integration fixtures must initialize successfully and surface the expected startup errors"
-    )
-)]
-
 use ar_gateway::{run_from_env, StartupOptions};
 use std::env;
 use std::ffi::OsString;
@@ -18,6 +8,14 @@ static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The OCI startup fixture must complete setup before checking the environment"
+)]
 async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_ambient_env() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -94,6 +92,14 @@ async fn packaged_oci_runtime_passes_rootless_session_env_without_secret_like_am
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "The OCI startup fixture must complete setup before checking the environment"
+)]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn embedded_oci_gateway_reports_non_unicode_packaged_path_env_as_invalid() {
     use std::os::unix::ffi::OsStringExt as _;
 
@@ -152,6 +158,14 @@ async fn embedded_oci_gateway_reports_non_unicode_packaged_path_env_as_invalid()
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "The OCI startup fixture must complete setup before checking the environment"
+)]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "This function is an entry point in a Cargo integration-test target"
+)]
 async fn embedded_oci_gateway_reports_non_unicode_inner_env_as_invalid() {
     use std::os::unix::ffi::OsStringExt as _;
 
