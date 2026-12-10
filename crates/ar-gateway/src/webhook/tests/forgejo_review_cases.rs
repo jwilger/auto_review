@@ -62,6 +62,10 @@ impl Fixture {
         );
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn idle(&self) {
         let deps = self.state.forgejo.as_ref().unwrap();
         eventually(|| deps.review_candidates.is_empty()).await;
@@ -89,6 +93,14 @@ impl Fixture {
         Self::with_initial_lookup_failure(policy, live_sha, draft, false).await
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn post_event(&self, action: &str, draft: bool, delivery: &str) -> Response {
         let mut payload: Value = serde_json::from_slice(&pr_payload(action, draft)).unwrap();
         if action == "edited" {
@@ -97,6 +109,10 @@ impl Fixture {
         self.post_payload("pull_request", payload, delivery).await
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn post_payload(&self, event_type: &str, payload: Value, delivery: &str) -> Response {
         let body = serde_json::to_vec(&payload).unwrap();
         let event = match event_type {
@@ -116,10 +132,18 @@ impl Fixture {
         self.app.clone().oneshot(request).await.unwrap()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn requests(&self) -> Vec<MockRequest> {
         self.server.received_requests().await.unwrap()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn status_writes(&self) -> Vec<Value> {
         self.requests()
             .await
@@ -129,6 +153,10 @@ impl Fixture {
             .collect()
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn use_submission_db(&mut self, path: &Path) {
         let store = Submissions::open(Some(path)).await.unwrap();
         self.state.forgejo.as_mut().unwrap().submissions =
@@ -136,6 +164,14 @@ impl Fixture {
         self.app = build_router(self.state.clone());
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "A missing fixture entry fails this exact-shape check"
+    )]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn waiting_status(&self) {
         let latest = Arc::new(Mutex::new(None::<Value>));
         let posted = Arc::clone(&latest);
@@ -168,6 +204,10 @@ impl Fixture {
             .await;
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+    )]
     async fn with_initial_lookup_failure(
         policy: &str,
         live_sha: &'static str,
@@ -242,6 +282,10 @@ fn comment_payload() -> Value {
     })
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
 fn mention_payload(id: u64) -> Value {
     let mut payload = comment_payload();
     payload["comment"]["id"] = id.into();
@@ -250,6 +294,14 @@ fn mention_payload(id: u64) -> Value {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn signed_forgejo_followups_force_live_same_head_reviews() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let mut edit: Value = serde_json::from_slice(&pr_payload("edited", false)).unwrap();
@@ -321,6 +373,10 @@ async fn signed_forgejo_followups_force_live_same_head_reviews() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_webhook_admits_followup_independently_of_chat_claim() {
     let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let comments = "/api/v1/repos/o/r/issues/7/comments";
@@ -472,6 +528,14 @@ async fn forgejo_poller_only_draft_re_review_obeys_trusted_admission() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn signed_forgejo_and_poller_share_an_in_flight_re_review_route() {
     let mut fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let pr_path = "/api/v1/repos/o/r/pulls/7";
@@ -556,6 +620,14 @@ async fn assert_forgejo_chat_comment_jobs(
 #[expect(
     clippy::too_many_lines,
     reason = "shared signed webhook and poller integration fixture"
+)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
 )]
 async fn assert_forgejo_chat_comment_jobs_with_draft(
     policy: &str,
@@ -671,6 +743,10 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     );
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn poll_comment(
     fixture: &Fixture,
     chat: &crate::ChatDeps,
@@ -724,6 +800,14 @@ async fn poll_comment(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let reviews_path = "/api/v1/repos/o/r/pulls/7/reviews";
@@ -828,6 +912,14 @@ async fn forgejo_human_review_submissions_trigger_same_head_reconciliation_once(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_submission_reconciles_new_inventory_without_replaying_history() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let total = Arc::new(AtomicUsize::new(12));
@@ -886,6 +978,14 @@ async fn forgejo_submission_reconciles_new_inventory_without_replaying_history()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_submission_rejects_an_ambiguous_empty_page() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     Mock::given(method("GET"))
@@ -905,6 +1005,14 @@ async fn forgejo_submission_rejects_an_ambiguous_empty_page() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_submission_recovers_pending_wakeup_and_checkpoint_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dedup.sqlite");
@@ -968,6 +1076,14 @@ async fn forgejo_submission_recovers_pending_wakeup_and_checkpoint_after_restart
 }
 
 #[test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 fn forgejo_submission_recovers_review_interrupted_after_admission() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dedup.sqlite");
@@ -1068,6 +1184,14 @@ fn forgejo_submission_recovers_review_interrupted_after_admission() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_submission_recovery_leaves_expired_watch_status_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
@@ -1134,6 +1258,14 @@ async fn forgejo_submission_recovery_leaves_expired_watch_status_in_place() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_submission_uses_raw_page_width_for_sparse_legacy_inventory() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     Mock::given(method("GET"))
@@ -1181,6 +1313,10 @@ async fn forgejo_submission_uses_raw_page_width_for_sparse_legacy_inventory() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_pr_edit_can_be_redelivered_after_candidate_saturation() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let candidates = &fixture.state.forgejo.as_ref().unwrap().review_candidates;
@@ -1198,6 +1334,10 @@ async fn forgejo_pr_edit_can_be_redelivered_after_candidate_saturation() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_comment_can_be_redelivered_after_lookup_saturation() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     let full = fixture
@@ -1217,6 +1357,10 @@ async fn forgejo_comment_can_be_redelivered_after_lookup_saturation() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn forgejo_comment_survives_transient_head_lookup() {
     let fixture =
         Fixture::with_initial_lookup_failure(POLICY, "deadbeef", Arc::default(), true).await;
@@ -1281,6 +1425,10 @@ async fn invalid_named_gate_does_not_reenable_legacy_callback() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
 async fn signed_reopen_and_sync_each_start_review_on_their_own() {
     for action in ["reopened", "synchronized"] {
         let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
@@ -1294,6 +1442,10 @@ async fn signed_reopen_and_sync_each_start_review_on_their_own() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn duplicate_signed_delivery_does_not_start_a_second_review() {
     let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
     fixture.event("opened", false, "same-delivery").await;
@@ -1334,6 +1486,14 @@ async fn allows_live_drafts_only_with_opt_in_and_rejects_stale_heads() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn gates_require_exact_names_and_publish_pending_before_ci() {
     let fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
     let finish = Arc::new(AtomicBool::new(false));
@@ -1390,6 +1550,14 @@ async fn gates_require_exact_names_and_publish_pending_before_ci() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn unsupported_actions_gates_time_out_without_dispatch() {
     let fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
     fixture.waiting_status().await;
@@ -1427,6 +1595,14 @@ async fn unsupported_actions_gates_time_out_without_dispatch() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "The Forgejo webhook fixture must complete before checking review scheduling"
+)]
 async fn unreadable_required_actions_jobs_time_out_without_dispatch() {
     let fixture = Fixture::new(GATED, "deadbeef", Arc::default()).await;
     fixture.waiting_status().await;
