@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.8.3] - 2026-12-10
+
+### Fixed
+
+- *(deps)* refresh dependencies flagged by advisory CI (#315)
+
 ## [1.8.2] - 2026-12-06
 
 ### Fixed
