@@ -860,9 +860,10 @@ On the first open of an older vector database, the gateway drops and
 recreates the unscoped `vector_symbols` cache table in one transaction. It
 logs `reset legacy vector cache to add repository scope` once when the reset
 succeeds. The next review of each repository may take longer while it
-re-embeds symbols. Before downgrading to a version that predates repository
-scoping, stop the gateway and move aside the vector database so that version
-can build a cache with the schema it expects.
+re-embeds symbols. When downgrading to a version that predates repository
+scoping, stop the gateway and set `AR_VECTOR_DB` to a new file path before
+restarting. The older version creates an empty cache at that path. Keep the
+original file so any learnings or review history stored there remain available.
 
 ---
 
