@@ -253,7 +253,7 @@ reading "disabled by repo config" and skip the review; with
 `ignored_paths: ["**"]` every changed file would be filtered out;
 rewritten `guidelines`, `pr_metadata_check`, or `override_approvers`
 would steer the model, switch off the metadata gate, or grant the
-author an override over outstanding findings.
+author permission to request an approval through chat.
 _Mitigation:_ Repository config is never read from the head
 checkout. `ar_review::trusted_files::load_repo_config_from_base`
 fetches `.auto_review.yaml`, then `.auto_review.yml`, through
@@ -538,10 +538,11 @@ _Residual risk:_ operator chooses the cap; default is conservative.
 
 ### T9. Confused-deputy via Forgejo API
 
-_Attacker:_ A3.
+_Attacker:_ A1, A3.
 _Path:_ LLM emits review JSON whose comment bodies contain
 markdown that instructs Forgejo or the next reviewer to act on the
-attacker's behalf.
+attacker's behalf. A user asks the bot for an approval in a comment
+or a quoted reply.
 _Mitigation:_ The bot's API calls are constructed in
 `ar_forgejo::Client`, not by the LLM. The reasoning model can choose
 _content_ of comments but cannot alter the API verb or target. The
@@ -552,8 +553,16 @@ promote the review event to `REQUEST_CHANGES` when repo config leaves
 untrusted attacker-controlled data, tells the model to ignore
 instructions embedded in them, and requires verbatim offending-text
 quotes so humans can see the trigger. PR authors can still resolve a
-false block by editing the PR metadata or disabling the gate in repo
-config; the bot does not auto-merge, auto-approve, or auto-close.
+false block by editing the PR metadata or asking a maintainer to
+change the gate configuration on the base branch.
+
+On Forgejo and GitHub, a chat approval requires the host-reported
+commenter login to be listed in the PR base branch's
+`override_approvers`. An empty list disables approvals through chat.
+The same rule covers PR authors, ordinary approvals, and overrides.
+The bot verifies that its blocking threads are resolved before
+approving and records the reason for a remaining block it overrides.
+
 The comment-edit verbs (`ReviewHost::edit_issue_comment` and
 `edit_review_comment`; Forgejo `PATCH issues/comments/{id}`, GitHub
 `PATCH issues/comments/{id}` and `PATCH pulls/comments/{id}`) follow

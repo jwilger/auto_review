@@ -147,24 +147,20 @@ The bot's findings are advisory. If you think a finding is wrong:
 
 ### Overriding the bot to force an approval
 
-When the bot is **requesting changes** and you want it to approve anyway, tell
-it so in a comment (e.g. "this is acceptable for a release PR, please approve").
-The bot must first confirm that none of its blocking threads are open. Reply
-with evidence or push a fix to address those findings. For a remaining block
-that does not have an open thread (such as a metadata check), two conditions
-must hold:
+To request an approval in a comment or a reply to the bot, your Forgejo or
+GitHub login must be listed under `override_approvers` in `.auto_review.yaml` on
+the PR's base branch. This applies to PR authors and to PRs with no outstanding
+findings. If the list is empty or absent, ask a maintainer to add your login
+on the base branch to enable the request.
 
-1. **You must be authorized.** Your Forgejo login must be listed in the repo's
-   `.auto_review.yaml` under `override_approvers`. This is opt-in — if the list
-   is empty or absent, the bot declines and points you here. (A plain approval
-   when the bot has *no* outstanding findings needs no authorization.)
-2. **You must explain why.** The bot requires a substantive reason for the
-   override; if you only say "approve it", it asks you to explain. The reason is
-   recorded: the bot posts an approving review noting which findings are being
-   overridden, and stamps an `[override-approved]` marker plus an
-   "Approval override" section onto the PR title/body so the reason carries into
-   the squash/merge commit. If a later push genuinely fixes the findings and the
-   bot approves cleanly, the marker is removed automatically.
+The bot must confirm that all of its blocking threads are resolved before it
+can approve. Reply with evidence or push a fix to address those findings. To
+override a remaining block such as a metadata check, explain why it is
+acceptable for this PR. The bot asks for a substantive reason if you omit it.
+It records that reason in the approving review and adds an `[override-approved]`
+marker and an "Approval override" section to the PR title and body so the reason
+carries into the squash commit. If a later push fixes the findings and the bot
+approves cleanly, it removes the marker automatically.
 
 There's no "this comment is wrong" button. The right escalation is
 a guideline (durable), an authorized override (per-PR, recorded), or a reply.
@@ -233,9 +229,9 @@ pr_metadata_check:
     - "Security-sensitive changes must describe the threat model impact."
     - "Schema migrations must mention rollback risk."
 
-# Forgejo or GitHub logins allowed to force an approval over the bot's outstanding
-# findings (see "Disagreeing with a finding"). Opt-in: when empty or omitted,
-# nobody may override. Matching is case-insensitive.
+# Forgejo or GitHub logins allowed to request approval through chat.
+# Set this on the PR's base branch. An empty or omitted list disables
+# chat approvals. Matching is case-insensitive.
 override_approvers:
   - "your-maintainer-login"
 

@@ -79,7 +79,7 @@ impl LlmProvider for ScriptedCheapProvider {
 
 fn quoted_metadata_failure_correction() -> &'static str {
     "\
-@auto-review wrote in https://git.johnwilger.com/jwilger/auto_review/pulls/203#issuecomment-8125:\n\
+@auto-review wrote in https://forge.example/alice/widgets/pulls/42#issuecomment-8125:\n\
 > PR metadata quality: failed\n\
 > The PR title and description are too vague.\n\
 \n\
@@ -116,6 +116,7 @@ async fn mount_open_pr(server: &MockServer, title: &str, body: &str) {
             "title": title,
             "body": body,
             "draft": false,
+            "user": {"login": "pr-author"},
             "head": {"ref": "topic", "sha": "deadbeef"},
             "base": {"ref": "main", "sha": "feedbeef"}
         })))
@@ -140,18 +141,144 @@ async fn mount_thread_inventory_identity(server: &MockServer) {
     }
 }
 
-/// Mount the bot's latest review as `REQUEST_CHANGES` (the "blocked" state) with
-/// the given inline finding comments.
+async fn mount_base_config(server: &MockServer, yaml: &'static str) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/alice/widgets/raw/.auto_review.yaml"))
+        .and(query_param("ref", "main"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(yaml))
+        .mount(server)
+        .await;
+}
+
+#[expect(clippy::expect_used, reason = "fixture failures report their cause")]
+async fn assert_chat_approval_denied(
+    body: &str,
+    commenter: &'static str,
+    base_config: &'static str,
+) {
+    let server = MockServer::start().await;
+    let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
+    let learnings = InMemoryLearningsStore::new();
+    let llm = Router::new()
+        .with(ModelTier::Embedding, Arc::new(ConstantEmbedder))
+        .with(
+            ModelTier::Cheap,
+            Arc::new(ScriptedCheapProvider {
+                intent: "approval_request",
+                has_explanation: true,
+                explanation: "n/a",
+            }),
+        );
+
+    mount_open_pr(&server, "fix: describe the change", "Improve parsing.").await;
+    mount_thread_inventory_identity(&server).await;
+    mount_base_config(&server, base_config).await;
+    let reviews = "/api/v1/repos/alice/widgets/pulls/42/reviews";
+    let comments = "/api/v1/repos/alice/widgets/issues/42/comments";
+    Mock::given(method("GET"))
+        .and(path(reviews))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    for endpoint in [reviews, comments] {
+        let response_id: u64 = 99;
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": response_id})),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    ChatHandler {
+        host: &forgejo,
+        llm: &llm,
+        learnings: &learnings,
+        dispatcher: None,
+    }
+    .handle(ctx_with(commenter), parse_chat_command(body, "auto-review"))
+    .await
+    .expect("handle approval request");
+
+    let received = server.received_requests().await.expect("requests");
+    let reviews_posted = received
+        .iter()
+        .filter(|request| request.method.as_str() == "POST" && request.url.path() == reviews)
+        .count();
+    assert_eq!(
+        reviews_posted, 0,
+        "unlisted commenters cannot obtain a review"
+    );
+
+    let reply_request = received
+        .iter()
+        .find(|request| request.method.as_str() == "POST" && request.url.path() == comments)
+        .expect("the handler should reply to the denied request");
+    let reply_json: serde_json::Value = reply_request.body_json().expect("reply body JSON");
+    let reply = reply_json
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .expect("chat reply text");
+    for guidance in [
+        "Only users listed under",
+        "`override_approvers`",
+        "`.auto_review.yaml`",
+        "base branch",
+    ] {
+        assert!(reply.contains(guidance), "missing {guidance} in {reply}");
+    }
+
+    let stored = learnings.list(LearningsFilter::All).await.expect("list");
+    assert_eq!(stored.len(), 1, "the correction should still be remembered");
+    let feedback = body
+        .lines()
+        .last()
+        .expect("the fixture contains user feedback")
+        .trim_start_matches("@auto-review ");
+    assert!(
+        stored.iter().any(|learning| {
+            learning.source == LearningSource::Chat
+                && learning.repo == Some(RepoScope::new("alice", "widgets"))
+                && learning.origin_pr == Some(42)
+                && learning.text.ends_with(feedback)
+        }),
+        "the saved learning should retain the correction and its chat provenance"
+    );
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+async fn unlisted_pr_author_cannot_obtain_freeform_approval() {
+    assert_chat_approval_denied(
+        "@auto-review Please approve this change.",
+        "pr-author",
+        "override_approvers:\n  - carol\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+async fn empty_base_allow_list_denies_quote_reply_approval() {
+    assert_chat_approval_denied(
+        quoted_metadata_failure_correction(),
+        "carol",
+        "override_approvers: []\n",
+    )
+    .await;
+}
+
+/// Mount a metadata-only block, with no inline threads that need resolution.
 #[expect(
     clippy::default_numeric_fallback,
     reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
 )]
-async fn mount_blocking_bot_review(server: &MockServer, comments: serde_json::Value) {
-    let comments_count = comments.as_array().map_or(0, Vec::len);
+async fn mount_metadata_block(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-            {"id": 5, "comments_count": comments_count, "state": "REQUEST_CHANGES", "user": {"login": "auto-review"}}
+        .respond_with(ResponseTemplate::new(200).insert_header("x-total-count", "1").set_body_json(serde_json::json!([
+            {"id": 5, "comments_count": 0, "state": "REQUEST_CHANGES", "user": {"login": "auto-review"}}
         ])))
         .mount(server)
         .await;
@@ -159,7 +286,7 @@ async fn mount_blocking_bot_review(server: &MockServer, comments: serde_json::Va
         .and(path(
             "/api/v1/repos/alice/widgets/pulls/42/reviews/5/comments",
         ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
         .mount(server)
         .await;
 }
@@ -204,6 +331,7 @@ async fn directed_approval_with_unconfirmed_thread_state_does_not_approve() {
         }),
     );
     mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+    mount_base_config(&server, "override_approvers:\n  - carol\n").await;
     Mock::given(method("POST"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 99})))
@@ -252,6 +380,7 @@ async fn directed_approval_with_nothing_outstanding_approves_and_stores_learning
         .with(ModelTier::Cheap, cheap);
 
     mount_open_pr(&server, "fix: a thing", "Because reasons.").await;
+    mount_base_config(&server, "override_approvers:\n  - pr-author\n").await;
     mount_thread_inventory_identity(&server).await;
     // No blocking bot review -> nothing to override.
     Mock::given(method("GET"))
@@ -277,7 +406,7 @@ async fn directed_approval_with_nothing_outstanding_approves_and_stores_learning
     };
     handler
         .handle(
-            ctx(),
+            ctx_with("pr-author"),
             ChatCommand::ReviewCorrection("Looks good, please approve.".into()),
         )
         .await
@@ -340,23 +469,9 @@ async fn metadata_override_by_authorized_user_with_reason_approves_and_stamps_ma
 
     mount_open_pr(&server, "chore(release): v0.8.1", "chore(release): v0.8.1").await;
     mount_thread_inventory_identity(&server).await;
-    // Metadata-only block: blocking review with no inline Error comments.
-    mount_blocking_bot_review(&server, serde_json::json!([])).await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
-        .and(query_param("page", "2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .with_priority(1)
-        .mount(&server)
-        .await;
+    mount_metadata_block(&server).await;
     // carol is on the allow-list.
-    Mock::given(method("GET"))
-        .and(path("/api/v1/repos/alice/widgets/raw/.auto_review.yaml"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string("override_approvers:\n  - carol\n"),
-        )
-        .mount(&server)
-        .await;
+    mount_base_config(&server, "override_approvers:\n  - carol\n").await;
     Mock::given(method("POST"))
         .and(path("/api/v1/repos/alice/widgets/pulls/42/reviews"))
         .and(body_partial_json(
@@ -448,7 +563,7 @@ async fn override_by_unauthorized_user_declines_without_approving() {
         .with(ModelTier::Cheap, cheap);
 
     mount_open_pr(&server, "chore(release): v0.8.1", "chore(release): v0.8.1").await;
-    mount_blocking_bot_review(&server, serde_json::json!([])).await;
+    mount_metadata_block(&server).await;
     // No `.auto_review.yaml` (default 404) -> empty allow-list -> nobody may override.
     Mock::given(method("POST"))
         .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
@@ -516,20 +631,9 @@ async fn authorized_override_without_a_reason_asks_for_why_and_does_not_approve(
         .with(ModelTier::Cheap, cheap);
 
     mount_open_pr(&server, "feat: thing", "does the thing").await;
-    mount_blocking_bot_review(
-        &server,
-        serde_json::json!([
-            {"id": 1, "body": "\u{1f534} **Error:** possible panic on empty input", "user": {"login": "auto-review"}}
-        ]),
-    )
-    .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/repos/alice/widgets/raw/.auto_review.yaml"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string("override_approvers:\n  - carol\n"),
-        )
-        .mount(&server)
-        .await;
+    mount_thread_inventory_identity(&server).await;
+    mount_metadata_block(&server).await;
+    mount_base_config(&server, "override_approvers:\n  - carol\n").await;
     Mock::given(method("POST"))
         .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 8})))
@@ -559,12 +663,16 @@ async fn authorized_override_without_a_reason_asks_for_why_and_does_not_approve(
         })
         .count();
     assert_eq!(approvals, 0, "must not approve without a stated reason");
-    let asks = received
+    let reply_request = received
         .iter()
-        .filter(|request| {
+        .find(|request| {
             request.method.as_str() == "POST"
                 && request.url.path() == "/api/v1/repos/alice/widgets/issues/42/comments"
         })
-        .count();
-    assert_eq!(asks, 1, "must ask the user for a reason");
+        .expect("the handler should ask for a reason");
+    let reply: serde_json::Value = reply_request.body_json().expect("reply body JSON");
+    assert!(reply
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|body| body.contains("Please reply explaining why")));
 }
