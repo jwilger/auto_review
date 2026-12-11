@@ -1250,6 +1250,17 @@ struct ReviewPageLinks {
     last: Option<u32>,
 }
 
+/// Chronological order used by Forgejo for native inline review threads.
+#[inline]
+#[must_use = "ordering is absent when the comment has no valid creation time"]
+pub fn review_comment_order(comment: &PrReviewComment) -> Option<(i64, u64)> {
+    let timestamp = comment.created_at.as_deref()?;
+    Some((
+        review_threads::forgejo_seconds(timestamp.as_bytes())?,
+        comment.id,
+    ))
+}
+
 /// Validate Forgejo's numeric page links without following an advertised URL.
 fn review_inventory_links(headers: &HeaderMap, current: u32) -> Option<ReviewPageLinks> {
     let mut last_link = None;

@@ -7,14 +7,16 @@ use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_github::{
-    verify_webhook_signature, InstallationRef, IssueCommentEvent, PullRequestReviewCommentEvent,
-    WebhookRepository, WebhookSignatureError, WebhookUser,
+    verify_webhook_signature, AppReviewHost, InstallationRef, IssueCommentEvent,
+    PullRequestReviewCommentEvent, WebhookRepository, WebhookSignatureError, WebhookUser,
+    IDENTITY_TIMEOUT,
 };
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use serde::Deserialize;
+use tokio::time::timeout;
 
 /// Header carrying the HMAC signature.
 const SIGNATURE_HEADER: &str = "x-hub-signature-256";
@@ -37,6 +39,8 @@ struct CommentEvent<'event> {
     installation: Option<InstallationRef>,
     /// Pull request number within the repository.
     pr_number: u64,
+    /// Parent comment of an inline reply.
+    reply_parent: Option<u64>,
     /// Repository containing the pull request.
     repository: &'event WebhookRepository,
     /// Account that sent the event.
@@ -57,6 +61,59 @@ struct ReplyParent {
     in_reply_to_id: Option<u64>,
 }
 
+/// Chat admitted by a mention or awaiting verification of the thread parent.
+enum IncomingChat {
+    /// Command explicitly addressed to the bot.
+    Explicit(ChatCommand),
+    /// Unmentioned comment in an inline review thread.
+    InlineReply {
+        /// Candidate parent ID from the signed webhook.
+        parent_id: u64,
+        /// Human reply text.
+        body: String,
+    },
+}
+
+impl IncomingChat {
+    /// Treat a plain reply as freeform chat after confirming ownership.
+    async fn resolve(self, host: &AppReviewHost, ctx: &ChatContext<'_>) -> Option<ChatCommand> {
+        match self {
+            Self::Explicit(command) => Some(command),
+            Self::InlineReply { parent_id, body } => verify_reply_parent(host, ctx, parent_id)
+                .await
+                .then_some(ChatCommand::Freeform(body)),
+        }
+    }
+}
+
+impl CommentEvent<'_> {
+    /// Pick a chat entry point from the command and eligible reply surface.
+    fn incoming_chat(
+        &self,
+        parsed: Option<ChatCommand>,
+        verify_inline_reply: bool,
+    ) -> Option<IncomingChat> {
+        match parsed {
+            Some(ChatCommand::NotMentioned) if verify_inline_reply => self
+                .reply_parent
+                .filter(|_| !self.body.trim().is_empty())
+                .map(|parent_id| IncomingChat::InlineReply {
+                    parent_id,
+                    body: self.body.trim().to_owned(),
+                }),
+            Some(ChatCommand::NotMentioned) | None => None,
+            Some(command) => Some(IncomingChat::Explicit(command)),
+        }
+    }
+
+    /// Only human comment creations may trigger chat commands or follow-ups.
+    fn is_human_creation(&self, bot_login: &str) -> bool {
+        self.action == "created"
+            && !self.sender.is_bot()
+            && !self.sender.login.eq_ignore_ascii_case(bot_login)
+    }
+}
+
 /// Clone GitHub webhook dependencies only when authentication is configured.
 fn configured_github(state: &AppState) -> Option<GitHubDeps> {
     state
@@ -71,9 +128,8 @@ fn configured_github(state: &AppState) -> Option<GitHubDeps> {
 /// 2. Verifies `X-Hub-Signature-256` against the GitHub App webhook secret
 ///    before parsing anything.
 /// 3. Drops redelivered `X-GitHub-Delivery` ids.
-/// 4. Routes `issue_comment` and `pull_request_review_comment` mentions to
-///    the chat handler and schedules eligible pull requests for review once
-///    their GitHub checks allow it.
+/// 4. Routes mentions and replies to bot-owned review comments to the chat
+///    handler and schedules eligible pull requests once their checks allow it.
 #[inline]
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(github) = configured_github(&state) else {
@@ -146,38 +202,52 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                     installation: evt.installation,
                     pr_number: evt.issue.number,
                     follow_up: true,
+                    reply_parent: None,
                 },
                 &headers,
             )
             .await
         }
         "pull_request_review_comment" => {
-            let evt: PullRequestReviewCommentEvent = match serde_json::from_slice(&body) {
-                Ok(evt) => evt,
-                Err(error) => return payload_failure(&state, &error),
-            };
-            handle_comment(
-                &state,
-                &github,
-                CommentEvent {
-                    action: &evt.action,
-                    body: evt.comment.body(),
-                    sender: &evt.sender,
-                    repository: &evt.repository,
-                    installation: evt.installation,
-                    pr_number: evt.pull_request.number,
-                    follow_up: serde_json::from_slice::<ReviewCommentReply>(&body)
-                        .is_ok_and(|reply| reply.comment.in_reply_to_id.is_some()),
-                },
-                &headers,
-            )
-            .await
+            handle_review_comment(&state, &github, &body, &headers).await
         }
         other => {
             tracing::debug!(event = other, "ignoring github webhook event");
             accepted()
         }
     }
+}
+
+/// Route an inline review comment and its optional parent.
+async fn handle_review_comment(
+    state: &AppState,
+    github: &GitHubDeps,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Response {
+    let evt: PullRequestReviewCommentEvent = match serde_json::from_slice(body) {
+        Ok(evt) => evt,
+        Err(error) => return payload_failure(state, &error),
+    };
+    let reply_parent = serde_json::from_slice::<ReviewCommentReply>(body)
+        .ok()
+        .and_then(|reply| reply.comment.in_reply_to_id);
+    handle_comment(
+        state,
+        github,
+        CommentEvent {
+            action: &evt.action,
+            body: evt.comment.body(),
+            sender: &evt.sender,
+            repository: &evt.repository,
+            installation: evt.installation,
+            pr_number: evt.pull_request.number,
+            follow_up: reply_parent.is_some(),
+            reply_parent,
+        },
+        headers,
+    )
+    .await
 }
 
 /// Recognize redeliveries without colliding with Forgejo delivery IDs.
@@ -260,6 +330,37 @@ fn may_request_re_review(command: &ChatCommand) -> bool {
     )
 }
 
+/// Admit implicit chat only when GitHub confirms the parent belongs to this app.
+async fn verify_reply_parent(host: &AppReviewHost, ctx: &ChatContext<'_>, parent_id: u64) -> bool {
+    let lookup = async {
+        let token = host.installation_token_for(ctx.owner, ctx.repo).await?;
+        host.client()
+            .is_owned_review_comment(
+                ctx.owner,
+                ctx.repo,
+                ctx.issue_number,
+                parent_id,
+                ctx.bot_login,
+                &token,
+            )
+            .await
+    };
+    match timeout(IDENTITY_TIMEOUT, lookup).await {
+        Ok(Ok(owned)) => owned,
+        Ok(Err(error)) => {
+            tracing::warn!(parent_id, %error, "GitHub review comment ownership lookup failed");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                parent_id,
+                "GitHub review comment ownership lookup timed out"
+            );
+            false
+        }
+    }
+}
+
 /// Schedules automatic follow-ups unless chat owns the re-review.
 async fn handle_comment(
     state: &AppState,
@@ -267,13 +368,8 @@ async fn handle_comment(
     evt: CommentEvent<'_>,
     headers: &HeaderMap,
 ) -> Response {
-    // Edits, deletions and bot accounts (including this app) must not re-fire commands.
-    let human_creation = evt.action == "created"
-        && !evt.sender.is_bot()
-        && !evt.sender.login.eq_ignore_ascii_case(&github.bot_login);
+    let human_creation = evt.is_human_creation(&github.bot_login);
     let parsed = human_creation.then(|| parse_chat_command(evt.body, &github.bot_name));
-    // Top-level inline comments keep their chat surface. Only an actual
-    // re-review route can use the extra capacity reserved here for them.
     let may_re_review = github.chat.is_some() && parsed.as_ref().is_some_and(may_request_re_review);
     let reservation = match (
         human_creation,
@@ -302,20 +398,18 @@ async fn handle_comment(
         let number = evt.pr_number;
         move || schedule_comment(&app, deps, &repository, number, installation, permit)
     });
-    let Some(command) = parsed.filter(|cmd| !matches!(cmd, ChatCommand::NotMentioned)) else {
+    let Some(incoming) = evt.incoming_chat(parsed, github.chat.is_some() && follow_up.is_some())
+    else {
         if let Some(schedule) = follow_up {
             schedule();
         }
         return accepted();
     };
-    state.metrics.record_chat_command();
-
     let owner = evt.repository.owner.login.clone();
     let repo = evt.repository.name.clone();
+    let host = Arc::clone(&github.host);
     if let Some(installation) = evt.installation {
-        github
-            .host
-            .remember_installation(&owner, &repo, installation.id)
+        host.remember_installation(&owner, &repo, installation.id)
             .await;
     }
 
@@ -323,6 +417,7 @@ async fn handle_comment(
         if let Some(schedule) = follow_up {
             schedule();
         }
+        state.metrics.record_chat_command();
         state.metrics.record_chat_unconfigured();
         tracing::warn!(
             repo = %evt.repository.full_name,
@@ -335,9 +430,9 @@ async fn handle_comment(
     let ordinary_follow_up = evt.follow_up;
     let issue_number = evt.pr_number;
     let commenter_login = evt.sender.login.clone();
-    let host = Arc::clone(&github.host);
     let dispatcher = Arc::clone(&github.dispatcher);
     let bot_login = Arc::clone(&github.bot_login);
+    let metrics = Arc::clone(&state.metrics);
     tokio::spawn(async move {
         let handler = ChatHandler {
             host: host.as_ref(),
@@ -353,6 +448,13 @@ async fn handle_comment(
             bot_login: &bot_login,
             reply_to_comment_id: None,
         };
+        let Some(command) = incoming.resolve(host.as_ref(), &ctx).await else {
+            if let Some(schedule) = follow_up {
+                schedule();
+            }
+            return;
+        };
+        metrics.record_chat_command();
         let route = handler.resolve_route(&ctx, &command).await;
         if let Some(schedule) = follow_up.filter(|_| {
             route.needs_automatic_admission() || (ordinary_follow_up && !route.is_re_review())
@@ -400,7 +502,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::time::Duration;
     use std::sync::Mutex;
     use tokio::sync::Notify;
@@ -413,6 +515,7 @@ mod tests {
     const COMMENT_ID: u64 = 1;
     const INSTALLATION_ID: u64 = 42;
     const PR_NUMBER: u64 = 42;
+    const REVIEW_PARENT_ID: u64 = 123;
 
     struct RecordingDispatcher {
         seen: Mutex<Vec<ReviewJob>>,
@@ -964,7 +1067,11 @@ mod tests {
         reason = "Constructing and sending the GitHub webhook fixture must succeed"
     )]
     fn followup_request(secret: &str, kind: &str, delivery: &str) -> Request<Body> {
-        let parent: u64 = 123;
+        let parent: u64 = match kind {
+            "reply-to-human" => 124,
+            "reply-on-other-pr" => 125,
+            _ => 123,
+        };
         let mut payload: serde_json::Value =
             serde_json::from_slice(&issue_comment_payload("Please check this", "alice", "User"))
                 .unwrap();
@@ -995,11 +1102,14 @@ mod tests {
                 }
                 "pull_request"
             }
-            "reply" | "mention-reply" | "re-review-reply" | "classified-reply" | "root"
-            | "re-review-root" => {
+            "reply" | "reply-to-human" | "reply-on-other-pr" | "bot-reply" | "mention-reply"
+            | "re-review-reply" | "classified-reply" | "root" | "re-review-root" => {
                 payload["pull_request"] = serde_json::json!({"number": PR_NUMBER});
                 if !kind.ends_with("root") {
                     payload["comment"]["in_reply_to_id"] = parent.into();
+                }
+                if kind == "bot-reply" {
+                    payload["sender"]["type"] = "Bot".into();
                 }
                 "pull_request_review_comment"
             }
@@ -1816,6 +1926,162 @@ mod tests {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The signed reply fixtures must be accepted"
+    )]
+    async fn signed_github_owned_thread_replies_keep_working_after_return_to_draft() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_policy(&github, "automatic_review:\n  allow_drafts: false\n").await;
+        let draft = Arc::new(AtomicBool::new(false));
+        let pr_draft = Arc::clone(&draft);
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/42"))
+            .respond_with(move |_: &MockRequest| {
+                pr_response("deadbeef", pr_draft.load(Ordering::SeqCst))
+            })
+            .mount(&github)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/comments/123"))
+            .and(header("authorization", "Bearer ghs_installation"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": REVIEW_PARENT_ID,
+                "user": {"login": "auto-review[bot]", "type": "Bot"},
+                "pull_request_url": format!("{}/repos/o/r/pulls/42", github.uri())
+            })))
+            .expect(2)
+            .mount(&github)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/issues/42/comments"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": COMMENT_ID})),
+            )
+            .expect(2)
+            .mount(&github)
+            .await;
+
+        let dispatcher = RecordingDispatcher::new();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"intent":"question"}"#,
+            "Ready answer.",
+            r#"{"intent":"question"}"#,
+            "Draft answer.",
+        ]));
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        )
+        .with_bot_identity("auto-review[bot]", "auto-review")
+        .with_chat(crate::GitHubChatDeps {
+            llm: Arc::new(ar_llm::Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )),
+            learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+        });
+        let app = build_router(
+            AppState::new("forgejo-secret", Arc::new(NoOpDispatcher))
+                .with_webhook_dedup(Arc::new(RecentDeliveries::new(8)))
+                .with_github(deps.clone()),
+        );
+
+        for (is_draft, delivery, expected) in [
+            (false, "ready-reply", "Ready answer."),
+            (true, "draft-reply", "Draft answer."),
+        ] {
+            draft.store(is_draft, Ordering::SeqCst);
+            for status in [StatusCode::ACCEPTED, StatusCode::OK] {
+                let request = followup_request(&deps.webhook_secret, "reply", delivery);
+                assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+            }
+            assert!(
+                timeout(Duration::from_secs(2), async {
+                    loop {
+                        let requests = github.received_requests().await.unwrap();
+                        if requests.iter().any(|request| {
+                            request.url.path() == "/repos/o/r/issues/42/comments"
+                                && request.body_json::<serde_json::Value>().is_ok_and(|body| {
+                                    body.get("body").and_then(serde_json::Value::as_str)
+                                        == Some(expected)
+                                })
+                        }) {
+                            break;
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok(),
+                "expected the plain reply to receive {expected:?}"
+            );
+            wait_for_watch_exit(&deps).await;
+            assert_eq!(dispatcher.jobs().len(), 1);
+        }
+        assert_eq!(provider.call_count(), 4);
+        github.verify().await;
+    }
+
+    #[tokio::test]
+    async fn signed_github_implicit_chat_requires_an_owned_parent_on_this_pr() {
+        let github = MockServer::start().await;
+        mount_installation_token(&github, INSTALLATION_ID).await;
+        mount_pr(&github, "deadbeef", true).await;
+        let parents: [(u64, &str, &str, u64); 2] = [
+            (124, "alice", "User", 42),
+            (125, "auto-review[bot]", "Bot", 43),
+        ];
+        for (id, login, account_type, pull) in parents {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/pulls/comments/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id,
+                    "user": {"login": login, "type": account_type},
+                    "pull_request_url": format!("{}/repos/o/r/pulls/{pull}", github.uri())
+                })))
+                .expect(1)
+                .mount(&github)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/comments/123"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&github)
+            .await;
+        let dispatcher = RecordingDispatcher::new();
+        let provider = Arc::new(ScriptedProvider::new(vec![r#"{"intent":"question"}"#]));
+        let deps = github_deps(
+            &github.uri(),
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+        )
+        .with_bot_identity("auto-review[bot]", "auto-review")
+        .with_chat(crate::GitHubChatDeps {
+            llm: Arc::new(ar_llm::Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )),
+            learnings: Arc::new(ar_index::InMemoryLearningsStore::new()),
+        });
+        let app = build_router(
+            AppState::new("forgejo-secret", Arc::new(NoOpDispatcher)).with_github(deps.clone()),
+        );
+        for kind in ["reply-to-human", "reply-on-other-pr", "bot-reply"] {
+            let request = followup_request(&deps.webhook_secret, kind, kind);
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+            wait_for_watch_exit(&deps).await;
+        }
+        assert_eq!(provider.call_count(), 0);
+        assert!(dispatcher.jobs().is_empty());
+        github.verify().await;
     }
 
     #[tokio::test]

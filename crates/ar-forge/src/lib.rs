@@ -545,6 +545,9 @@ pub struct PullReviewSummary {
 pub struct PrReviewComment {
     #[serde(default)]
     pub body: String,
+    /// Creation time as reported by the host, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     pub id: u64,
     /// Old-side (base) line the inline comment is anchored to; zero for
     /// comments on the new side of the diff. See `position`.
@@ -572,6 +575,9 @@ pub struct PrReviewComment {
               by `.login`; every consumer is in this publish = false workspace"
 )]
 pub struct PrReviewCommentUser {
+    /// Whether Forgejo identifies this account as a bot.
+    #[serde(default)]
+    pub is_bot: bool,
     #[serde(default)]
     pub login: String,
 }

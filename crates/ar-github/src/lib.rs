@@ -1374,6 +1374,34 @@ impl Client {
         Ok(token)
     }
 
+    /// Verify that an exact inline comment on this pull request belongs to the bot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if GitHub cannot provide the comment.
+    #[inline]
+    pub async fn is_owned_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        pull_number: u64,
+        comment_id: u64,
+        bot_login: &str,
+        installation_token: &str,
+    ) -> Result<bool, Error> {
+        let comment_url = self.url(&format!("repos/{owner}/{repo}/pulls/comments/{comment_id}"))?;
+        let pull_url = self.url(&format!("repos/{owner}/{repo}/pulls/{pull_number}"))?;
+        let comment: ReviewCommentIdentity = self
+            .get_with_installation_token(comment_url, installation_token)
+            .await?;
+        Ok(comment.id == comment_id
+            && comment
+                .user
+                .is_some_and(|user| user.is_bot() && user.login.eq_ignore_ascii_case(bot_login))
+            && Url::parse(&comment.pull_request_url)
+                .is_ok_and(|url| url.path().eq_ignore_ascii_case(pull_url.path())))
+    }
+
     /// Read the latest status in a context, requiring a complete read to infer absence.
     async fn latest_review_status(
         &self,
@@ -1698,6 +1726,17 @@ impl Client {
     pub fn with_app_signer(base_url: &str, signer: GitHubAppJwt) -> Result<Self, Error> {
         Self::build(base_url, AppAuth::Signer(signer))
     }
+}
+
+/// Identity fields returned by the single review comment endpoint.
+#[derive(Deserialize)]
+struct ReviewCommentIdentity {
+    /// GitHub's comment ID in this repository.
+    id: u64,
+    /// REST URL of the pull request that owns the comment.
+    pull_request_url: String,
+    /// Account that authored the comment, if GitHub still has it.
+    user: Option<WebhookUser>,
 }
 
 /// GitHub's create-review request body.

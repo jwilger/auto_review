@@ -1,12 +1,13 @@
-//! Background poller for `@<bot>` mentions in PR comments.
+//! Background poller for bot mentions and replies to bot-owned review threads.
 //!
 //! Forgejo doesn't fire the `pull_request_review_comment` webhook
 //! reliably for replies inside an inline review thread (gitea#26023),
 //! and the `issue_comment` webhook covers top-level PR comments only.
 //! So a periodic background task, for every PR in the review history,
 //! lists both kinds of comment and dispatches any new `@<bot_name>`
-//! mentions (plus the `@auto_review` compatibility alias) through the
-//! chat handler. Endpoints polled per PR, every cycle:
+//! mentions (plus the `@auto_review` compatibility alias) and replies in
+//! bot-owned review threads through the chat handler. Endpoints polled per PR,
+//! every cycle:
 //!
 //! - `GET /repos/{o}/{r}/issues/{n}/comments`: top-level conversation
 //!   comments. Forgejo filters this list to plain comments, so it never
@@ -69,8 +70,9 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use ar_chat::command::parse_chat_command;
 use ar_chat::handler::CommandRoute;
-use ar_chat::{ChatContext, ChatError, ChatHandler};
+use ar_chat::{ChatCommand, ChatContext, ChatError, ChatHandler};
 use ar_forge::PrReviewComment;
+use ar_forgejo::client::review_comment_order;
 use ar_forgejo::Client as ForgejoClient;
 use ar_index::LearningsStore;
 use ar_llm::Router as LlmRouter;
@@ -95,12 +97,29 @@ const MAX_CLAIMED_ABOVE_WATERMARK: usize = 1024;
 
 pub type SharedCommentCursors = Arc<Mutex<HashMap<PrKey, CommentCursor>>>;
 
+/// The opening comment for a known review and diff anchor, with its sort key.
+type ReviewThreadRoot<'comment> = Option<((i64, u64), &'comment PrReviewComment)>;
+
 /// An inline review thread's anchor. Forgejo has no explicit "in reply to"
 /// field on review comments, so a thread is identified by the file `path`
 /// plus the diff line. Forgejo reports a new-side line as `position` and an
 /// old-side line as `original_position`, leaving the other at zero, so the
 /// pair names both the side and the line.
 type ThreadAnchor<'comment> = (&'comment str, u64, u64);
+
+/// Chat claimed from a comment before the poll watermark advances.
+struct ClaimedChat<'comment> {
+    /// Parsed mention or plain reply.
+    command: ChatCommand,
+    /// Comment that triggered chat.
+    comment: &'comment PrReviewComment,
+    /// Whether the comment came from an inline review.
+    inline: bool,
+    /// Bot-owned thread root within the same review, when verified.
+    owned_root: Option<u64>,
+    /// Route shared with webhook follow-up handling.
+    route: Arc<OnceCell<CommandRoute>>,
+}
 
 /// Chat ownership and follow-up routing for a Forgejo comment.
 #[expect(
@@ -242,13 +261,75 @@ impl ChatPoller {
             .map(CommentCursor::watermark)
     }
 
+    /// Resolve and dispatch one claimed chat comment.
+    async fn dispatch_chat(
+        &self,
+        key: &PrKey,
+        chat: ClaimedChat<'_>,
+        roots: &HashMap<ThreadAnchor<'_>, u64>,
+    ) {
+        let ClaimedChat {
+            comment,
+            command,
+            inline,
+            owned_root,
+            route,
+        } = chat;
+        let reply_to = owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)));
+        let id = comment.id;
+        let handler = ChatHandler {
+            host: self.forgejo.as_ref(),
+            llm: &self.llm,
+            learnings: self.learnings.as_ref(),
+            dispatcher: Some(Arc::clone(&self.dispatcher)),
+        };
+        let ctx = ChatContext {
+            owner: &key.owner,
+            repo: &key.repo,
+            issue_number: key.pr_number,
+            commenter_login: &comment.user.login,
+            bot_login: &self.bot_login,
+            reply_to_comment_id: reply_to,
+        };
+        let selected = route
+            .get_or_init(|| handler.resolve_route(&ctx, &command))
+            .await;
+        if selected.needs_automatic_admission() {
+            self.schedule_automatic_route(key, id, &route).await;
+        } else {
+            finish_chat_route(&self.cursors, key, id, &route, false).await;
+        }
+        match handler.handle_resolved(ctx, command, selected).await {
+            Ok(()) => {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.record_poll_mention_dispatched();
+                }
+            }
+            Err(error) => {
+                if let Some(metrics) = self.metrics.as_ref() {
+                    metrics.record_poll_chat_failure();
+                }
+                tracing::warn!(
+                    repo = format!("{}/{}", key.owner, key.repo),
+                    pr = key.pr_number,
+                    comment = id,
+                    %error,
+                    "chat dispatch from poller failed",
+                );
+            }
+        }
+    }
+
     /// List the inline review-thread comments of every submitted review
     /// on the PR. Pending (draft) reviews are skipped: their comments are
     /// not visible to anyone but their author yet. Reviews that report
     /// `comments_count: 0` are skipped too: they hold no inline thread a
     /// reply could land in, and listing them every cycle would let anyone
     /// who can submit an empty review add a request per poll (T7).
-    async fn list_inline_comments(&self, key: &PrKey) -> Result<Vec<PrReviewComment>, PollerError> {
+    async fn list_inline_comments(
+        &self,
+        key: &PrKey,
+    ) -> Result<Vec<(u64, PrReviewComment)>, PollerError> {
         let reviews = self
             .forgejo
             .list_pull_reviews(&key.owner, &key.repo, key.pr_number)
@@ -265,7 +346,7 @@ impl ChatPoller {
                 .list_pull_review_comments(&key.owner, &key.repo, key.pr_number, review.id)
                 .await
                 .map_err(|error| PollerError::Forgejo(error.to_string()))?;
-            inline.extend(comments);
+            inline.extend(comments.into_iter().map(|comment| (review.id, comment)));
         }
         Ok(inline)
     }
@@ -316,8 +397,8 @@ impl ChatPoller {
     }
 
     /// Run one polling pass: list every reviewed PR, fetch its
-    /// review comments, dispatch new `@<bot_name>` mentions through
-    /// the chat handler.
+    /// review comments, dispatch new mentions and replies to bot-owned
+    /// review threads through the chat handler.
     ///
     /// One failing PR doesn't abort the pass.
     ///
@@ -368,11 +449,7 @@ impl ChatPoller {
         Ok(())
     }
 
-    /// Merge both comment sources, advance the cursor, and dispatch new mentions for one PR.
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "keep cursor advancement and claimed routes together"
-    )]
+    /// Merge both comment sources, advance the cursor, and dispatch new chat for one PR.
     async fn poll_pr(&self, key: &PrKey) -> Result<(), PollerError> {
         let issue_comments = self
             .forgejo
@@ -384,13 +461,15 @@ impl ChatPoller {
         // One shared cursor covers both sources, so merge them and walk
         // the union in ascending id order before claiming anything.
         // Keyed by id, which also dedups a comment listed twice (for
-        // example under two reviews). The flag marks inline comments.
-        let mut candidates: BTreeMap<u64, (&PrReviewComment, bool)> = BTreeMap::new();
+        // example under two reviews). The review ID marks inline comments.
+        let mut candidates: BTreeMap<u64, (&PrReviewComment, Option<u64>)> = BTreeMap::new();
         for comment in &issue_comments {
-            candidates.entry(comment.id).or_insert((comment, false));
+            candidates.entry(comment.id).or_insert((comment, None));
         }
-        for comment in &inline_comments {
-            candidates.entry(comment.id).or_insert((comment, true));
+        for entry in &inline_comments {
+            candidates
+                .entry(entry.1.id)
+                .or_insert((&entry.1, Some(entry.0)));
         }
         let max_seen = candidates.keys().next_back().copied();
 
@@ -415,11 +494,12 @@ impl ChatPoller {
             return Ok(());
         };
 
-        // Claim every new mention in ascending id order. Claims are kept
+        let roots_in_review = roots_in_review(&inline_comments);
+        // Claim every new chat command in ascending id order. Claims are kept
         // per id, so one made by the webhook for a newer top-level comment
         // does not hide an older inline reply listed here.
         let mut to_dispatch = Vec::new();
-        for (&id, &(comment, is_inline)) in candidates.range(watermark.saturating_add(1)..) {
+        for (&id, &(comment, review_id)) in candidates.range(watermark.saturating_add(1)..) {
             // Case-insensitive to match the webhook handler's
             // is_bot_self. Forgejo logins are case-insensitively
             // unique but the wire format preserves the casing the
@@ -429,12 +509,35 @@ impl ChatPoller {
             if comment.user.login.eq_ignore_ascii_case(&self.bot_login) {
                 continue; // never reply to ourselves
             }
-            if !self.mentions_bot(&comment.body) {
-                continue;
-            }
+            let owned_root = review_id
+                .and_then(|review| roots_in_review.get(&(review, thread_anchor(comment))))
+                .and_then(|entry| entry.map(|(_, root)| root))
+                .filter(|root| {
+                    root.id != id && root.user.login.eq_ignore_ascii_case(&self.bot_login)
+                })
+                .map(|root| root.id);
+            let parsed = if self.mentions_bot(&comment.body) {
+                parse_chat_command(&comment.body, &self.bot_name)
+            } else {
+                ChatCommand::NotMentioned
+            };
+            let command = if parsed == ChatCommand::NotMentioned {
+                if comment.user.is_bot || owned_root.is_none() || comment.body.trim().is_empty() {
+                    continue;
+                }
+                ChatCommand::Freeform(comment.body.trim().to_owned())
+            } else {
+                parsed
+            };
             if let ChatClaim::Owned(route) = claim_chat_route(&self.cursors, key.clone(), id).await
             {
-                to_dispatch.push((comment, is_inline, route));
+                to_dispatch.push(ClaimedChat {
+                    command,
+                    comment,
+                    inline: review_id.is_some(),
+                    owned_root,
+                    route,
+                });
             }
         }
         // Everything listed this cycle is now handled, so move the
@@ -450,62 +553,22 @@ impl ChatPoller {
 
         // Thread roots are only needed for inline replies being answered;
         // build the anchor index once, over the deduplicated comments.
-        let roots = if to_dispatch.iter().any(|entry| entry.1) {
+        let roots = if to_dispatch
+            .iter()
+            .any(|chat| chat.inline && chat.owned_root.is_none())
+        {
             thread_roots(
                 candidates
                     .values()
-                    .filter(|&&(_, is_inline)| is_inline)
+                    .filter(|&&(_, review_id)| review_id.is_some())
                     .map(|&(comment, _)| comment),
             )
         } else {
             HashMap::new()
         };
 
-        for (comment, is_inline, route) in to_dispatch {
-            let reply_to = is_inline.then(|| thread_root_id(&roots, comment));
-            let id = comment.id;
-            let command = parse_chat_command(&comment.body, &self.bot_name);
-            let handler = ChatHandler {
-                host: self.forgejo.as_ref(),
-                llm: &self.llm,
-                learnings: self.learnings.as_ref(),
-                dispatcher: Some(Arc::clone(&self.dispatcher)),
-            };
-            let ctx = ChatContext {
-                owner: &key.owner,
-                repo: &key.repo,
-                issue_number: key.pr_number,
-                commenter_login: &comment.user.login,
-                bot_login: &self.bot_name,
-                reply_to_comment_id: reply_to,
-            };
-            let selected = route
-                .get_or_init(|| handler.resolve_route(&ctx, &command))
-                .await;
-            if selected.needs_automatic_admission() {
-                self.schedule_automatic_route(key, id, &route).await;
-            } else {
-                finish_chat_route(&self.cursors, key, id, &route, false).await;
-            }
-            match handler.handle_resolved(ctx, command, selected).await {
-                Ok(()) => {
-                    if let Some(metrics) = self.metrics.as_ref() {
-                        metrics.record_poll_mention_dispatched();
-                    }
-                }
-                Err(error) => {
-                    if let Some(metrics) = self.metrics.as_ref() {
-                        metrics.record_poll_chat_failure();
-                    }
-                    tracing::warn!(
-                        repo = format!("{}/{}", key.owner, key.repo),
-                        pr = key.pr_number,
-                        comment = id,
-                        %error,
-                        "chat dispatch from poller failed",
-                    );
-                }
-            }
+        for chat in to_dispatch {
+            self.dispatch_chat(key, chat, &roots).await;
         }
         Ok(())
     }
@@ -768,6 +831,40 @@ fn thread_anchor(comment: &PrReviewComment) -> ThreadAnchor<'_> {
     )
 }
 
+/// Native replies share the original review and diff anchor. Scope roots to
+/// that review before admitting chat without a mention. A missing timestamp
+/// prevents confirming which comment opened that thread.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "Compare borrowed timestamps without moving the stored candidate"
+)]
+fn roots_in_review(
+    inline: &[(u64, PrReviewComment)],
+) -> HashMap<(u64, ThreadAnchor<'_>), ReviewThreadRoot<'_>> {
+    let mut roots = HashMap::new();
+    for entry in inline {
+        let comment = &entry.1;
+        let anchor = thread_anchor(comment);
+        if anchor.0.is_empty() || (anchor.1 == 0) == (anchor.2 == 0) {
+            continue;
+        }
+        let candidate = review_comment_order(comment).map(|order| (order, comment));
+        roots
+            .entry((entry.0, anchor))
+            .and_modify(|root| {
+                if let (Some((existing_order, _)), Some((new_order, _))) = (&*root, &candidate) {
+                    if new_order < existing_order {
+                        *root = candidate;
+                    }
+                } else {
+                    *root = None;
+                }
+            })
+            .or_insert(candidate);
+    }
+    roots
+}
+
 /// Lowest comment id per thread anchor across all of a PR's reviews, built
 /// in one pass so finding roots stays linear in the comment count.
 fn thread_roots<'comment, I>(all_inline: I) -> HashMap<ThreadAnchor<'comment>, u64>
@@ -800,18 +897,20 @@ mod tests {
     use crate::{build_router, AppState, ChatDeps};
     use ::hmac::{Hmac, KeyInit as _, Mac as _};
     use ar_index::InMemoryLearningsStore;
+    use ar_llm::testing::ScriptedProvider;
     use ar_llm::Router;
     use ar_orchestrator::review_history::InMemoryReviewHistory;
     use ar_orchestrator::{NoOpDispatcher, ReviewJob};
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use sha2::Sha256;
     use std::sync::Mutex as StdMutex;
     use tokio::time::sleep;
     use tower::ServiceExt as _;
     use wiremock::matchers::{method, path, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
     type HmacSha256 = Hmac<Sha256>;
 
@@ -1872,6 +1971,7 @@ mod tests {
         serde_json::json!({
             "id": 10,
             "body": "**warning**: this unwraps a fallible parse",
+            "created_at": "2026-11-20T02:00:00+02:00",
             "user": {"login": "auto-review"},
             "path": "src/lib.rs",
             "position": 4,
@@ -1888,6 +1988,340 @@ mod tests {
             "position": 4,
             "original_position": 0
         })
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "The mocked provider and poll cycles must succeed before checking replies"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the repository spelling"
+    )]
+    async fn forgejo_implicit_approval_checks_the_bots_authenticated_login() {
+        let server = MockServer::start().await;
+        let history = Arc::new(InMemoryReviewHistory::new());
+        history
+            .record(&key("alice", "widgets", 1), "deadbeef")
+            .await
+            .expect("record the current review");
+        let phase = Arc::new(AtomicUsize::new(0));
+        mount_implicit_approval_thread(&server, &phase).await;
+        let comments_path = "/api/v1/repos/alice/widgets/issues/1/comments";
+        Mock::given(method("POST"))
+            .and(path(comments_path))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 99_i32})),
+            )
+            .mount(&server)
+            .await;
+        let poller = ChatPoller::new(
+            Arc::new(ForgejoClient::new(&server.uri(), "tok").expect("Forgejo client")),
+            Arc::new(Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::new(ScriptedProvider::new(vec![
+                    r#"{"intent":"approval_request"}"#,
+                ])),
+            )),
+            Arc::new(InMemoryLearningsStore::new()),
+            history,
+            Arc::new(RecordingDispatcher {
+                seen: StdMutex::new(Vec::new()),
+            }),
+            "auto-review",
+            "review-mention",
+        );
+        poller
+            .run_once_for_tests()
+            .await
+            .expect("prime poll cursor");
+        phase.store(1, Ordering::SeqCst);
+        poller
+            .run_once_for_tests()
+            .await
+            .expect("poll plain approval reply");
+        let requests = server.received_requests().await.expect("captured requests");
+        assert!(!requests.iter().any(|request| {
+            request.method.as_str() == "POST"
+                && request.url.path() == "/api/v1/repos/alice/widgets/pulls/1/reviews"
+        }));
+        assert!(
+            requests.iter().any(|request| {
+                request.url.path() == comments_path
+                    && request.body_json::<serde_json::Value>().is_ok_and(|body| {
+                        body.get("body")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|message| {
+                                message.contains("Only users listed under")
+                                    && message.contains("override_approvers")
+                            })
+                    })
+            }),
+            "the unauthorized approval request should receive the override permission response"
+        );
+    }
+
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the repository spelling"
+    )]
+    async fn mount_implicit_approval_thread(server: &MockServer, phase: &Arc<AtomicUsize>) {
+        let pull_path = "/api/v1/repos/alice/widgets/pulls/1";
+        for (api_path, body) in [
+            ("/api/v1/version", serde_json::json!({"version": "18.0.0"})),
+            (
+                "/api/v1/user",
+                serde_json::json!({"id": 42_i32, "login": "auto-review"}),
+            ),
+            (
+                "/api/v1/repos/alice/widgets/issues/1/comments",
+                serde_json::json!([]),
+            ),
+            (
+                pull_path,
+                serde_json::json!({
+                    "number": 1_i32, "state": "open", "draft": false, "title": "Improve parsing",
+                    "head": {"ref": "topic", "sha": "deadbeef"},
+                    "base": {"ref": "main", "sha": "cafef00d"}
+                }),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(api_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(server)
+                .await;
+        }
+        let review_stage = Arc::clone(phase);
+        Mock::given(method("GET"))
+            .and(path(format!("{pull_path}/reviews")))
+            .respond_with(move |_: &MockRequest| {
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "2")
+                    .set_body_json(serde_json::json!([
+                        {"id": 1_i32, "state": "COMMENT", "comments_count": 1_usize.saturating_add(review_stage.load(Ordering::SeqCst)), "user": {"login": "auto-review"}},
+                        {"id": 2_i32, "state": "REQUEST_CHANGES", "comments_count": 0_i32, "user": {"login": "auto-review"}}
+                    ]))
+            })
+            .mount(server)
+            .await;
+        mount_review_comments(server, "widgets", 1, 2, serde_json::json!([])).await;
+        let reply_stage = Arc::clone(phase);
+        Mock::given(method("GET"))
+            .and(path(format!("{pull_path}/reviews/1/comments")))
+            .respond_with(move |_: &MockRequest| {
+                let root = serde_json::json!({
+                    "id": 10_i32, "body": "**warning**: this unwraps a fallible parse",
+                    "created_at": "2026-11-20T00:00:00Z",
+                    "path": "src/lib.rs", "position": 4_i32, "original_position": 0_i32,
+                    "pull_request_review_id": 1_i32, "user": {"id": 42_i32, "login": "auto-review"}
+                });
+                let mut comments = vec![root];
+                if reply_stage.load(Ordering::SeqCst) == 1 {
+                    comments.push(serde_json::json!({
+                        "id": 12_i32, "body": "Please approve the change.",
+                        "created_at": "2026-11-20T00:00:01Z",
+                        "path": "src/lib.rs", "position": 4_i32, "original_position": 0_i32,
+                        "pull_request_review_id": 1_i32, "user": {"id": 43_i32, "login": "bob"}
+                    }));
+                }
+                ResponseTemplate::new(200).set_body_json(comments)
+            })
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The poll step and its in-memory fixtures must succeed before checking the result"
+    )]
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the repository spelling"
+    )]
+    async fn forgejo_owned_thread_replies_keep_working_after_return_to_draft() {
+        let server = MockServer::start().await;
+        let history = Arc::new(InMemoryReviewHistory::new());
+        let pr_key = key("alice", "widgets", 1);
+        history.record(&pr_key, "deadbeef").await.unwrap();
+        let comments_path = "/api/v1/repos/alice/widgets/issues/1/comments";
+        Mock::given(method("GET"))
+            .and(path(comments_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(comments_path))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 99_i32})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let phase = Arc::new(AtomicUsize::new(0));
+        mount_plain_inline_replies(&server, &phase).await;
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"intent":"question"}"#,
+            "Ready answer.",
+            r#"{"intent":"question"}"#,
+            "Draft answer.",
+        ]));
+        let dispatcher = Arc::new(RecordingDispatcher {
+            seen: StdMutex::new(Vec::new()),
+        });
+        let poller = ChatPoller::new(
+            Arc::new(ForgejoClient::new(&server.uri(), "tok").unwrap()),
+            Arc::new(Router::new().with(
+                ar_llm::ModelTier::Cheap,
+                Arc::<ScriptedProvider>::clone(&provider),
+            )),
+            Arc::new(InMemoryLearningsStore::new()),
+            history,
+            Arc::<RecordingDispatcher>::clone(&dispatcher),
+            "auto-review",
+            "auto-review",
+        );
+        poller.run_once_for_tests().await.unwrap();
+        assert_eq!(poller.cursor_for(&pr_key).await, Some(11));
+        for (stage, expected) in [(1, "Ready answer."), (2, "Draft answer.")] {
+            phase.store(stage, Ordering::SeqCst);
+            poller.run_once_for_tests().await.unwrap();
+            poller.run_once_for_tests().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests.iter().any(|request| {
+                    request.url.path() == comments_path
+                        && request.body_json::<serde_json::Value>().is_ok_and(|body| {
+                            body.get("body").and_then(serde_json::Value::as_str) == Some(expected)
+                        })
+                }),
+                "expected the plain reply to receive {expected:?}"
+            );
+        }
+        assert_eq!(poller.cursor_for(&pr_key).await, Some(15));
+        assert_eq!(
+            provider.call_count(),
+            4,
+            "only the two human replies in the owned review should reach chat"
+        );
+        assert!(dispatcher.seen.lock().unwrap().is_empty());
+        server.verify().await;
+    }
+
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the repository spelling"
+    )]
+    fn plain_inline_reply(id: u64, body: &str, login: &str, is_bot: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "body": body,
+            "created_at": "2026-11-20T00:00:01Z",
+            "user": {"login": login, "is_bot": is_bot},
+            "path": "src/lib.rs",
+            "position": 4_i32,
+            "original_position": 0_i32
+        })
+    }
+
+    #[expect(
+        clippy::separated_literal_suffix,
+        reason = "Typed comment fixtures use the repository spelling"
+    )]
+    async fn mount_plain_inline_replies(server: &MockServer, phase: &Arc<AtomicUsize>) {
+        let pr_phase = Arc::clone(phase);
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/alice/widgets/pulls/1"))
+            .respond_with(move |_: &MockRequest| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "number": 1_i32,
+                    "title": "Improve parsing",
+                    "draft": pr_phase.load(Ordering::SeqCst) == 2,
+                    "state": "open",
+                    "head": {"ref": "topic", "sha": "deadbeef"},
+                    "base": {"ref": "main", "sha": "cafef00d"}
+                }))
+            })
+            .mount(server)
+            .await;
+        mount_reviews(
+            server,
+            "widgets",
+            1,
+            serde_json::json!([
+                {"id": 1_i32, "state": "REQUEST_CHANGES", "user": {"login": "auto-review"}},
+                {"id": 2_i32, "state": "COMMENT", "user": {"login": "bob"}},
+                {"id": 3_i32, "state": "PENDING", "user": {"login": "bob"}}
+            ]),
+        )
+        .await;
+        let independent_review_phase = Arc::clone(phase);
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v1/repos/alice/widgets/pulls/1/reviews/2/comments",
+            ))
+            .respond_with(move |_: &MockRequest| {
+                let mut comments = vec![plain_inline_reply(
+                    11,
+                    "An independent comment on the same line",
+                    "bob",
+                    false,
+                )];
+                if independent_review_phase.load(Ordering::SeqCst) == 2 {
+                    comments.push(plain_inline_reply(
+                        14,
+                        "A reply to the independent review",
+                        "bob",
+                        false,
+                    ));
+                }
+                ResponseTemplate::new(200).set_body_json(comments)
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v1/repos/alice/widgets/pulls/1/reviews/3/comments",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(0)
+            .mount(server)
+            .await;
+        let replies_phase = Arc::clone(phase);
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/v1/repos/alice/widgets/pulls/1/reviews/1/comments",
+            ))
+            .respond_with(move |_: &MockRequest| {
+                let reply_count = replies_phase.load(Ordering::SeqCst);
+                let mut comments = vec![
+                    plain_inline_reply(6, "An earlier reply in this discussion", "bob", false),
+                    bot_finding(),
+                ];
+                for (id, body) in [
+                    (12, "Would this fix the warning?"),
+                    (13, "Is it fixed now?"),
+                ]
+                .into_iter()
+                .take(reply_count)
+                {
+                    comments.push(plain_inline_reply(id, body, "bob", false));
+                }
+                if reply_count == 2 {
+                    comments.push(plain_inline_reply(
+                        15,
+                        "Can you check again?",
+                        "checks-bot",
+                        true,
+                    ));
+                }
+                ResponseTemplate::new(200).set_body_json(comments)
+            })
+            .mount(server)
+            .await;
     }
 
     /// Run two poll cycles against a PR whose cursor is parked on the bot

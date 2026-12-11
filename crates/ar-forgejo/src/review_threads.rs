@@ -395,7 +395,11 @@ where
     clippy::ref_patterns,
     reason = "fixed-width date components bound all arithmetic; calendar division truncates deliberately and the trailing slice is borrowed"
 )]
-fn forgejo_seconds(value: &[u8]) -> Option<i64> {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "shared only with the parent client"
+)]
+pub(super) fn forgejo_seconds(value: &[u8]) -> Option<i64> {
     let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, b'T', h1, h2, b':', n1, n2, b':', s1, s2, ref offset @ ..] =
         *value
     else {
