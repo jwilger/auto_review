@@ -155,24 +155,27 @@ impl VectorStore for SqliteVectorStore {
         if keys.is_empty() {
             return Ok(out);
         }
-        // SQLite parameter limit defaults to 999. Typical RAG calls
-        // see a few hundred symbols max; chunking to 200 keeps us
-        // well clear and is still one round-trip per chunk.
+        // Include the scope in each disjunct so SQLite can probe the full
+        // primary key. Four parameters per key keep a 200-key chunk under
+        // the conservative SQLite limit of 999 parameters.
         let repo = scope.to_string();
         for chunk in keys.chunks(200) {
             let mut sql = String::from(
                 "SELECT path, name, kind, line_start, line_end, content, embedding \
-                 FROM vector_symbols WHERE repo = ? AND (",
+                 FROM vector_symbols WHERE ",
             );
             let clauses: Vec<&str> =
-                vec!["(path = ? AND name = ? AND line_start = ?)"; chunk.len()];
+                vec!["(repo = ? AND path = ? AND name = ? AND line_start = ?)"; chunk.len()];
             sql.push_str(&clauses.join(" OR "));
-            sql.push(')');
             // The statement is assembled solely from static fragments and
             // `?` placeholders; every caller-supplied value is bound below.
-            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&repo);
+            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql));
             for key in chunk {
-                statement = statement.bind(&key.0).bind(&key.1).bind(i64::from(key.2));
+                statement = statement
+                    .bind(&repo)
+                    .bind(&key.0)
+                    .bind(&key.1)
+                    .bind(i64::from(key.2));
             }
             let rows = statement
                 .fetch_all(&self.pool)

@@ -893,7 +893,9 @@ The systemd unit ships under
 [Deployment](./DEPLOYMENT.md#systemd-direct-host-service).
 
 If the new version fails to start, restore the previous binary from your release
-artifact or host backup, restart, and file an issue.
+artifact or host backup. When restoring a version that predates repository
+scoping, follow the [vector cache downgrade steps](#81-symbol-vector-cache)
+before restarting. Restart the gateway and file an issue.
 
 After upgrading **Forgejo** (not auto_review), restart auto_review too: it
 keeps the Forgejo version it probed at first use for the life of the process,
