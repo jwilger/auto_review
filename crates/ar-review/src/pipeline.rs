@@ -3,6 +3,7 @@
 //! the usage footer, and post the review.
 
 use crate::config::PrMetadataCheck;
+use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::host::ReviewHost;
@@ -681,8 +682,12 @@ fn router_with_usage_log(llm: &LlmRouter) -> (LlmRouter, UsageLog) {
     (router, usage)
 }
 
-/// Paths from the full PR's changed-file list, minus ignored paths.
-async fn changed_filenames(args: &ReviewArgs<'_>) -> Result<Vec<String>, ReviewError> {
+/// Detect config edits before pruning the full PR changed-file list for review.
+async fn changed_filenames_and_config_advisory(
+    args: &ReviewArgs<'_>,
+    raw_diff: &str,
+    workspace: Option<&PreparedWorkspace>,
+) -> Result<(Vec<String>, String), ReviewError> {
     let fetched;
     let raw_files = if let Some(files) = args.changed_files_override {
         files
@@ -693,8 +698,12 @@ async fn changed_filenames(args: &ReviewArgs<'_>) -> Result<Vec<String>, ReviewE
             .await?;
         fetched.as_slice()
     };
-    let files = filter_changed_files(raw_files, args.ignored_paths);
-    Ok(files.iter().map(|file| file.filename.clone()).collect())
+    let advisory = render_config_advisory(raw_diff, raw_files, workspace).await;
+    let names = filter_changed_files(raw_files, args.ignored_paths)
+        .into_iter()
+        .map(|file| file.filename)
+        .collect();
+    Ok((names, advisory))
 }
 
 /// Run the configured PR metadata checks: the deterministic title-length
@@ -920,6 +929,8 @@ pub async fn review_pull_request_with_workspace(
     let (llm, usage) = router_with_usage_log(args.llm);
 
     let raw_diff = full_review_diff(&args).await?;
+    let (changed_filenames, config_advisory) =
+        changed_filenames_and_config_advisory(&args, &raw_diff, workspace).await?;
     let (full_diff, mut withheld_paths) =
         withhold_and_filter_diff_paths(&raw_diff, args.ignored_paths);
     let pruned_increment = increment.map(|delta| {
@@ -935,7 +946,6 @@ pub async fn review_pull_request_with_workspace(
             "diff capped before sending to LLM"
         );
     }
-    let changed_filenames = changed_filenames(&args).await?;
 
     let repo_full = format!("{}/{}", args.owner, args.repo);
     let prior_discussion = prior_discussion(&args).await;
@@ -985,6 +995,7 @@ pub async fn review_pull_request_with_workspace(
         &draft.uncertain,
         &thread_status,
         withheld_paths,
+        &config_advisory,
     );
     record_comparison(&args, workspace, &mut req);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);

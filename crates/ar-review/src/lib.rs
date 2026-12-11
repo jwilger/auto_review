@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod agent_loop;
 pub mod agentic_verify;
 pub mod config;
+mod config_advisory;
 pub mod context_builder;
 pub mod diff;
 pub mod error;

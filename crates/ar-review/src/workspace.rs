@@ -144,6 +144,24 @@ enum FileEntry {
     },
 }
 
+/// Why an optional text read from the pinned head could not be completed.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) enum HeadTextError {
+    /// The blob contained invalid UTF-8.
+    #[error("File is not valid UTF-8.")]
+    InvalidUtf8,
+    /// The blob exceeded the requested read limit.
+    #[error("File exceeds the {0}-byte validation limit.")]
+    TooLarge(usize),
+    /// Git could not read the path as a regular file.
+    #[error("Could not read a regular file at the PR head.")]
+    Unavailable,
+}
+
 /// Exact line bytes represented in a textual Git diff.
 #[derive(PartialEq, Eq)]
 struct EditLine<'diff> {
@@ -267,6 +285,34 @@ impl PreparedWorkspace {
             mode: mode.to_owned(),
             oid: oid.to_owned(),
         })
+    }
+
+    /// Read the pinned head's regular Git blob without following worktree symlinks.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "only the blob ID is needed to read a regular file"
+    )]
+    pub(crate) async fn head_text(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>, HeadTextError> {
+        let Some(entry) = self.file_entry(&self.head_sha, path).await else {
+            return Err(HeadTextError::Unavailable);
+        };
+        let FileEntry::Regular { oid, .. } = entry else {
+            return Ok(None);
+        };
+        let (bytes, truncated) =
+            git_stdout_bounded_in(self.path(), max_bytes, &["cat-file", "blob", &oid])
+                .await
+                .map_err(|_error| HeadTextError::Unavailable)?;
+        if truncated {
+            return Err(HeadTextError::TooLarge(max_bytes));
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_error| HeadTextError::InvalidUtf8)
     }
 
     /// Unified diff of the commits pushed since an earlier review: from the

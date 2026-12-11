@@ -3766,6 +3766,196 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
 
+    async fn posted_config_change_review(pr: &PrRepo) -> ar_forge::CreateReviewRequest {
+        let host = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_base_file(
+                "trunk",
+                ".auto_review.yaml",
+                "ignored_paths: [\".auto_review.yaml\", \".auto_review.yml\"]\n",
+            );
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Adds a new helper.","findings":[]}"#,
+        ]));
+
+        run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
+
+        let prompt = provider.last_user_prompt().expect("review prompt");
+        assert!(prompt.contains("pub fn new()"), "{prompt}");
+        assert!(!prompt.contains("enabled: false"), "{prompt}");
+        let mut reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        let posted = reviews.pop().unwrap().3;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        posted
+    }
+
+    #[tokio::test]
+    async fn review_notes_valid_changed_config_even_when_base_ignores_its_diff() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[
+                (".auto_review.yaml", HOSTILE_HEAD_CONFIG),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+        assert!(
+            posted.body.contains("base-branch configuration"),
+            "{}",
+            posted.body
+        );
+        assert!(posted.body.contains("after merge"), "{}", posted.body);
+        assert!(
+            posted.body.contains("No strict validation problems"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_lists_head_config_strict_errors_without_changing_approval() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[
+                (".auto_review.yaml", "enabled: [false,\n"),
+                (
+                    ".auto_review.yml",
+                    "enablde: false\npr_metadata_check:\n  enablde: true\n\"two\\n*parts*\": true\n",
+                ),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        for expected in [
+            "Repository config changed",
+            ".auto_review.yaml",
+            "Invalid YAML or configuration value",
+            ".auto_review.yml",
+            "Unknown keys",
+            "enablde",
+            "pr_metadata_check.enablde",
+            r#""two\n*parts*""#,
+        ] {
+            assert!(
+                posted.body.contains(expected),
+                "missing {expected:?}: {}",
+                posted.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_notes_comments_only_config_as_valid() {
+        let pr = pr_repo_with(
+            &[],
+            &[
+                (".auto_review.yaml", "# Use defaults\n"),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("No strict validation problems"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_bounds_expanded_config_before_strict_validation() {
+        assert_expansion_limited(&"x".repeat(16 * 1024)).await;
+        // Strings in ignored_paths retain the text even for plain numbers.
+        assert_expansion_limited(&format!("0.{}", "1".repeat(16 * 1024))).await;
+    }
+
+    async fn assert_expansion_limited(path: &str) {
+        let yaml = format!(
+            "ignored_paths:\n  - &path {path}\n{}",
+            "  - *path\n".repeat(64)
+        );
+        let pr = pr_repo_with(
+            &[],
+            &[
+                (".auto_review.yaml", &yaml),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("expanded YAML exceeds"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_omits_advisory_for_unchanged_root_config() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: [false,\n")],
+            &[
+                ("docs/.auto_review.yml", "enablde: false\n"),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            !posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn review_notes_root_config_renamed_away() {
+        let base_config = "enabled: true\n";
+        let (pr, _) = pr_repo_with_base_update(
+            &[(".auto_review.yaml", base_config)],
+            &[&[
+                ("docs/review-config.example", base_config),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ]],
+            &[],
+            false,
+            Some(".auto_review.yaml"),
+        );
+
+        let posted = posted_config_change_review(&pr).await;
+
+        assert!(
+            posted.body.contains("Repository config changed"),
+            "{}",
+            posted.body
+        );
+        assert!(posted.body.contains(".auto_review.yaml"), "{}", posted.body);
+        assert!(
+            posted.body.contains("Removed at the PR head"),
+            "{}",
+            posted.body
+        );
+    }
+
     fn as_dyn_observer(observer: &RecordingObserver) -> &dyn ReviewObserver {
         observer
     }
