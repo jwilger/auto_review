@@ -259,7 +259,7 @@ pub struct ChatContext<'thread> {
     /// reviews when reconstructing outstanding findings.
     pub bot_login: &'thread str,
     /// Login of the user whose comment triggered this command. Used to
-    /// authorize override-approvals against the repo's `override_approvers`
+    /// authorize chat approvals against the repo's `override_approvers`
     /// allow-list and to attribute the override on the PR.
     pub commenter_login: &'thread str,
     /// Number of the PR (issue) the comment was posted on.
@@ -456,12 +456,9 @@ impl ChatHandler<'_> {
         self.post(ctx, &reply).await
     }
 
-    /// Honor a human's request to approve. If the bot currently blocks the PR
-    /// (a `REQUEST_CHANGES` review), this is an override: it requires the
-    /// commenter to be on the repo's `override_approvers` allow-list AND to
-    /// have given a substantive reason, which is recorded on the PR so it
-    /// rides into the merge commit. If nothing is being overridden, the
-    /// approval is posted directly.
+    /// Honor a request to approve from the base branch's `override_approvers`.
+    /// An override of a blocking review also requires a substantive reason,
+    /// which is recorded on the PR so it carries into the merge commit.
     async fn handle_override_approval(
         &self,
         ctx: ChatContext<'_>,
@@ -479,6 +476,22 @@ impl ChatHandler<'_> {
         if pr.state != "open" {
             self.post(ctx, "I can't approve a closed or merged PR.")
                 .await?;
+            return Ok(());
+        }
+
+        let config = self.load_repo_config_for_chat(&ctx, &pr).await;
+        if !config.is_override_approver(ctx.commenter_login) {
+            self.remember_correction(&ctx, correction).await?;
+            self.post(
+                ctx,
+                &format!(
+                    "I can't approve on request, @{}. Only users listed under \
+                     `override_approvers` in the PR base branch's `.auto_review.yaml` can request an approval. \
+                     Ask a maintainer to add your login there. I've noted your feedback for future reviews.",
+                    ctx.commenter_login
+                ),
+            )
+            .await?;
             return Ok(());
         }
 
@@ -510,23 +523,6 @@ impl ChatHandler<'_> {
                 &ctx,
                 &pr.head.sha,
                 "Approved \u{2014} there were no outstanding findings to override.",
-            )
-            .await?;
-            return Ok(());
-        }
-
-        // Override scenario — authorize the commenter.
-        let config = self.load_repo_config_for_chat(&ctx, &pr).await;
-        if !config.is_override_approver(ctx.commenter_login) {
-            self.remember_correction(&ctx, correction).await?;
-            self.post(
-                ctx,
-                &format!(
-                    "I can't override my outstanding findings on request, @{}. Only users listed under \
-                     `override_approvers` in this repo's `.auto_review.yaml` may force an approval over open \
-                     findings. I've noted your feedback for future reviews.",
-                    ctx.commenter_login
-                ),
             )
             .await?;
             return Ok(());

@@ -77,10 +77,8 @@ pub struct RepoConfig {
     #[serde(default, deserialize_with = "deserialize_pr_metadata_check")]
     pub pr_metadata_check: PrMetadataCheck,
 
-    /// Forgejo logins permitted to force an override-approval over
-    /// auto-review's outstanding findings. Opt-in: when empty (the default),
-    /// no one may override — auto-review declines and explains how to
-    /// configure this key. Matching is case-insensitive.
+    /// Forgejo or GitHub logins permitted to request an approval through chat.
+    /// An empty list disables chat approvals. Matching is case-insensitive.
     #[serde(default)]
     pub override_approvers: Vec<String>,
 }
@@ -123,10 +121,8 @@ impl RepoConfig {
         }
     }
 
-    /// Whether `login` is authorized to force an override-approval over
-    /// outstanding findings. Opt-in: an empty `override_approvers` list
-    /// authorizes nobody. Matching is case-insensitive because Forgejo
-    /// usernames are case-insensitive.
+    /// Whether `login` can request a chat approval. An empty
+    /// `override_approvers` list authorizes nobody. Matching is case-insensitive.
     #[inline]
     #[must_use = "the check has no side effects; callers act only on its answer"]
     pub fn is_override_approver(&self, login: &str) -> bool {
