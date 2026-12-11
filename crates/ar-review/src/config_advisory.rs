@@ -79,6 +79,14 @@ impl<'de> Visitor<'de> for &mut ExpansionBudget {
     }
 
     #[inline]
+    fn visit_i128<E>(self, _value: i128) -> Result<(), E>
+    where
+        E: Error,
+    {
+        self.charge(self.numeric_bytes)
+    }
+
+    #[inline]
     fn visit_i64<E>(self, _value: i64) -> Result<(), E>
     where
         E: Error,
@@ -117,6 +125,14 @@ impl<'de> Visitor<'de> for &mut ExpansionBudget {
         E: Error,
     {
         self.charge(v.len())
+    }
+
+    #[inline]
+    fn visit_u128<E>(self, _value: u128) -> Result<(), E>
+    where
+        E: Error,
+    {
+        self.charge(self.numeric_bytes)
     }
 
     #[inline]
@@ -263,5 +279,28 @@ fn append_unknown_keys(body: &mut String, keys: &[String]) {
             break;
         }
         body.push_str(&line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "a rejected integer should fail this test with the parser diagnostic"
+    )]
+    fn preflight_charges_wide_integers_before_strict_validation() {
+        for number in ["18446744073709551616", "-9223372036854775809"] {
+            let mut budget = ExpansionBudget {
+                numeric_bytes: number.len(),
+                remaining: Some(16 + number.len()),
+            };
+            budget
+                .deserialize(serde_yaml::Deserializer::from_str(number))
+                .expect("wide integer should fit exactly");
+            assert_eq!(budget.remaining, Some(0));
+        }
     }
 }

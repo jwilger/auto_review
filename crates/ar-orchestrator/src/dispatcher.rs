@@ -1662,6 +1662,7 @@ mod tests {
     use ar_llm::{
         CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider, ModelTier, Router,
     };
+    use ar_review::parse_repo_config_strict;
 
     use crate::sqlite_history::SqliteReviewHistory;
 
@@ -3888,6 +3889,26 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[],
         );
         posted_config_change_review(&pr).await.body
+    }
+
+    #[tokio::test]
+    async fn review_matches_strict_validation_for_wide_integer_paths() {
+        for number in ["18446744073709551616", "-9223372036854775809"] {
+            for comment in ["", "# & and *\n"] {
+                let plain = format!("{comment}ignored_paths: [{number}]\n");
+                parse_repo_config_strict(&plain).unwrap_err();
+                let body = posted_yaml_review(&plain).await;
+                assert!(
+                    body.contains("Invalid YAML or configuration value"),
+                    "{body}"
+                );
+
+                let quoted = format!("{comment}ignored_paths: [\"{number}\"]\n");
+                parse_repo_config_strict(&quoted).unwrap();
+                let valid = posted_yaml_review(&quoted).await;
+                assert!(valid.contains("No strict validation problems"), "{valid}");
+            }
+        }
     }
 
     #[tokio::test]
