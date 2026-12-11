@@ -1434,7 +1434,6 @@ mod tests {
         Router::new().with(ModelTier::Reasoning, provider)
     }
 
-    #[tokio::test]
     #[expect(
         clippy::absolute_paths,
         reason = "the test spells out crate paths (std, tempfile, ar_prompts and similar) inline where it uses them, as written; importing each into the shared test module for one use would widen every test's namespace"
@@ -1451,7 +1450,7 @@ mod tests {
         clippy::unwrap_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
-    async fn review_pull_request_posts_through_review_host() {
+    async fn posted_host_review(diff: Option<&str>) -> CreateReviewRequest {
         let host = FakeReviewHost::default();
         let provider = Arc::new(CannedProvider::new(vec![
             r#"{"summary":"clean","findings":[]}"#,
@@ -1473,7 +1472,7 @@ mod tests {
             guidelines: "",
             repo_context: "",
             changed_files_override: None,
-            diff_override: None,
+            diff_override: diff,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
             workspace_path: None,
@@ -1486,7 +1485,35 @@ mod tests {
         assert_eq!(outcome.review_id, 42);
         let posted = host.posted_reviews.lock().unwrap();
         assert_eq!(posted.len(), 1);
-        assert_eq!(posted[0].commit_id, "abc123");
+        posted[0].clone()
+    }
+
+    #[tokio::test]
+    async fn review_pull_request_posts_through_review_host() {
+        assert_eq!(posted_host_review(None).await.commit_id, "abc123");
+    }
+
+    #[tokio::test]
+    async fn review_checks_both_sides_of_config_moves_but_only_copy_destinations() {
+        let root = ".auto_review.yaml";
+        let nested = "docs b/.auto_review.yaml";
+        for (operation, from, to, expected) in [
+            ("copy", root, nested, false),
+            ("copy", nested, root, true),
+            ("rename", root, nested, true),
+            ("rename", nested, root, true),
+        ] {
+            let diff = format!(
+                "diff --git a/{from} b/{to}\n{operation} from {from}\n{operation} to {to}\n"
+            );
+            let posted = posted_host_review(Some(&diff)).await;
+            assert_eq!(
+                posted.body.contains("Repository config changed"),
+                expected,
+                "{diff}{}",
+                posted.body
+            );
+        }
     }
 
     #[tokio::test]

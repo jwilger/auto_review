@@ -289,7 +289,10 @@ pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
     let header = lines.next()?.strip_prefix("diff --git ")?;
     let mut old = None;
     for line in lines.take_while(|line| !line.starts_with("@@ ")) {
-        if let Some(path) = line.strip_prefix("rename to ") {
+        if let Some(path) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
             return decode_path(path, "");
         }
         if let Some(path) = line.strip_prefix("--- ") {
