@@ -295,7 +295,8 @@ In practice:
 - **See secrets in your environment.** Review models receive the PR diff
   and selected workspace context. Workspace reads, search, and indexing
   skip credential-like paths such as `.git/config`, `.env`, and private
-  keys. Environment templates such as `.env.example` remain readable.
+  keys. Environment templates such as `.env.example` remain readable
+  when both the requested path and resolved target pass the policy.
   Secrets committed to an ordinary file or included in a PR diff can
   still reach the review model.
 

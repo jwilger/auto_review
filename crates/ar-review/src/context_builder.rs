@@ -821,4 +821,30 @@ mod tests {
         assert!(result.contains("Similar code in this repo"));
         assert!(result.contains("**foo**"));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture errors should fail with context"
+    )]
+    async fn repository_context_reopens_native_source_filename() {
+        let dir = tempdir().expect("workspace");
+        fs::write(
+            dir.path().join(r"module\sample.rs"),
+            "pub fn native_fixture() { let _ = 42; }\n",
+        )
+        .expect("write source");
+        let router =
+            Router::new().with(ModelTier::Embedding, Arc::new(DeterministicEmbedder::new()));
+
+        let result = build_review_context(dir.path(), &router, "diff", None, &scope(), 5)
+            .await
+            .expect("repository context");
+
+        assert!(
+            result.contains("pub fn native_fixture() { let _ = 42; }"),
+            "expected the native source snippet in repository context: {result}"
+        );
+    }
 }

@@ -36,7 +36,8 @@ pub enum WalkError {
 /// extractable definition. Skips:
 /// - `.git/` and any other dotfile-prefixed directory
 /// - `target/`, `node_modules/`, `vendor/`, `third_party/`
-/// - non-UTF-8 files (logged as warning, not fatal)
+/// - credential-like paths
+/// - non-UTF-8 relative paths and file contents
 /// - files beyond a max-size threshold (default 1 MiB)
 ///
 /// Per-file extraction errors are logged and the file is skipped — one
