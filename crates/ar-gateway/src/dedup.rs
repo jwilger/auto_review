@@ -119,6 +119,14 @@ pub enum DedupError {
 #[expect(clippy::module_name_repetitions, reason = "keep the public trait name")]
 pub trait DeliveryDedup: Send + Sync {
     async fn check_and_record(&self, id: &str) -> Result<CheckResult, DedupError>;
+
+    /// Check whether a delivery was recorded without consuming a new ID.
+    ///
+    /// Backings without a read-only check can defer to `check_and_record`.
+    #[inline]
+    async fn contains(&self, _id: &str) -> Result<bool, DedupError> {
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -127,6 +135,14 @@ impl DeliveryDedup for RecentDeliveries {
     async fn check_and_record(&self, id: &str) -> Result<CheckResult, DedupError> {
         Ok(RecentDeliveries::check_and_record(self, id))
     }
+
+    #[inline]
+    async fn contains(&self, id: &str) -> Result<bool, DedupError> {
+        self.state
+            .lock()
+            .map(|state| state.ids.contains(id))
+            .map_err(|error| DedupError::Storage(error.to_string()))
+    }
 }
 
 #[async_trait]
@@ -134,6 +150,15 @@ impl DeliveryDedup for SqliteDeliveries {
     #[inline]
     async fn check_and_record(&self, id: &str) -> Result<CheckResult, DedupError> {
         SqliteDeliveries::check_and_record(self, id).await
+    }
+
+    #[inline]
+    async fn contains(&self, id: &str) -> Result<bool, DedupError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM webhook_deliveries WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| DedupError::Storage(error.to_string()))
     }
 }
 
@@ -283,10 +308,12 @@ mod tests {
     )]
     async fn delivery_dedup_trait_object_dispatches_to_in_memory() {
         let dedup: Arc<dyn DeliveryDedup> = Arc::new(RecentDeliveries::new(8));
+        assert!(!dedup.contains("uuid-1").await.expect("lookup"));
         assert_eq!(
             dedup.check_and_record("uuid-1").await.expect("record"),
             CheckResult::FirstSight,
         );
+        assert!(dedup.contains("uuid-1").await.expect("lookup"));
         assert_eq!(
             dedup.check_and_record("uuid-1").await.expect("record"),
             CheckResult::Duplicate,
@@ -304,10 +331,12 @@ mod tests {
         let path = dir.path().join("dedup.db");
         let dedup: Arc<dyn DeliveryDedup> =
             Arc::new(SqliteDeliveries::open(&path).await.expect("open"));
+        assert!(!dedup.contains("uuid-1").await.expect("lookup"));
         assert_eq!(
             dedup.check_and_record("uuid-1").await.expect("record"),
             CheckResult::FirstSight,
         );
+        assert!(dedup.contains("uuid-1").await.expect("lookup"));
         assert_eq!(
             dedup.check_and_record("uuid-1").await.expect("record"),
             CheckResult::Duplicate,

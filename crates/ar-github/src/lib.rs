@@ -1391,9 +1391,18 @@ impl Client {
     ) -> Result<bool, Error> {
         let comment_url = self.url(&format!("repos/{owner}/{repo}/pulls/comments/{comment_id}"))?;
         let pull_url = self.url(&format!("repos/{owner}/{repo}/pulls/{pull_number}"))?;
-        let comment: ReviewCommentIdentity = self
+        let comment: ReviewCommentIdentity = match self
             .get_with_installation_token(comment_url, installation_token)
-            .await?;
+            .await
+        {
+            Ok(comment) => comment,
+            #[expect(
+                clippy::rest_pattern_accessible_field,
+                reason = "only the HTTP status matters for a missing parent"
+            )]
+            Err(Error::Api { status: 404, .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         Ok(comment.id == comment_id
             && comment
                 .user
