@@ -2,11 +2,12 @@
 //! recognize. Produces the [`IndexedSymbol`] stream that feeds the
 //! Milestone 2 embedder.
 
+use crate::sensitive::is_credential_path;
 use crate::symbols::{extract_symbols_for_path, Symbol};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, MAIN_SEPARATOR};
 use walkdir::{DirEntry, WalkDir};
 
 /// One extracted symbol together with the repo-relative file it came from.
@@ -35,7 +36,8 @@ pub enum WalkError {
 /// extractable definition. Skips:
 /// - `.git/` and any other dotfile-prefixed directory
 /// - `target/`, `node_modules/`, `vendor/`, `third_party/`
-/// - non-UTF-8 files (logged as warning, not fatal)
+/// - credential-like paths
+/// - non-UTF-8 relative paths and file contents
 /// - files beyond a max-size threshold (default 1 MiB)
 ///
 /// Per-file extraction errors are logged and the file is skipped — one
@@ -63,7 +65,14 @@ pub fn index_workspace(repo_dir: &Path) -> Result<Vec<IndexedSymbol>, WalkError>
     // tempdirs and dotfile-prefixed install dirs would otherwise be
     // filtered out by the dot-prefix rule below.
     for walked in walker.filter_entry(|candidate| {
-        candidate.depth() == 0 || !is_skipped_dir(candidate.file_name().to_string_lossy().as_ref())
+        candidate.depth() == 0
+            || (!is_skipped_dir(&candidate.file_name().to_string_lossy())
+                && candidate
+                    .path()
+                    .strip_prefix(repo_dir)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|relative| !is_credential_path(relative)))
     }) {
         let entry = walked?;
         let Some((rel, symbols)) = extract_entry_symbols(repo_dir, &entry) else {
@@ -103,10 +112,10 @@ fn extract_entry_symbols(repo_dir: &Path, entry: &DirEntry) -> Option<(String, V
     if metadata.len() > MAX_FILE_BYTES {
         return None;
     }
-    let rel = match entry.path().strip_prefix(repo_dir) {
-        Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-        Err(_) => return None,
-    };
+    // The context builder reopens this path. Preserve the exact filename
+    // and normalize only the native separator.
+    let relative = entry.path().strip_prefix(repo_dir).ok()?.to_str()?;
+    let rel = relative.replace(MAIN_SEPARATOR, "/");
     let content = read_utf8_source(entry)?;
     match extract_symbols_for_path(&rel, &content) {
         Ok(symbols) => Some((rel, symbols)),
@@ -218,6 +227,30 @@ mod tests {
         let names: Vec<&str> = symbols.iter().map(|s| s.symbol.name.as_str()).collect();
         assert!(names.contains(&"visible"));
         assert!(!names.contains(&"hidden"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture and indexing errors should fail with context"
+    )]
+    fn credential_directories_are_excluded_from_index() {
+        let workspace = tempdir().expect("workspace");
+        let denied_dir = workspace.path().join("terraform.tfstate.d");
+        fs::create_dir_all(&denied_dir).expect("credential directory");
+        fs::write(denied_dir.join("sample.rs"), "pub fn hidden_fixture() {}").expect("denied file");
+        fs::write(
+            workspace.path().join("sample.rs"),
+            "pub fn visible_fixture() {}",
+        )
+        .expect("allowed file");
+
+        let symbols = index_workspace(workspace.path()).expect("index workspace");
+        let names: Vec<_> = symbols
+            .iter()
+            .map(|entry| entry.symbol.name.as_str())
+            .collect();
+        assert_eq!(names, ["visible_fixture"]);
     }
 
     #[test]

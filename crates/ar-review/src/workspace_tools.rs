@@ -6,7 +6,8 @@
 //! - [`search`]: regex-search a single file or the whole workspace.
 //!
 //! Both functions enforce that the resolved target stays inside the
-//! workspace root (no `..` traversal, no symlinks pointing outside).
+//! workspace root (no `..` traversal, no symlinks pointing outside)
+//! and skip credential-like paths.
 //! The cloned PR contents are attacker-controlled, but reading them
 //! into the LLM prompt is no different from including the diff —
 //! prompt-injection risk is identical and already accepted upstream.
@@ -19,6 +20,7 @@
 //! takes them as parameters so future callers can tune.
 
 use crate::diff::char_boundary_prefix;
+use ar_index::sensitive::is_credential_path;
 use regex::Regex;
 use std::fs;
 use std::io;
@@ -48,6 +50,9 @@ pub enum WorkspaceToolError {
     /// The search pattern is not a valid regex.
     #[error("invalid regex: {0}")]
     BadRegex(String),
+    /// The requested or resolved workspace-relative path is credential-like.
+    #[error("access denied: credential-like path")]
+    Denied(String),
     /// Reading the workspace failed for a reason other than "not found".
     #[error("io: {0}")]
     Io(#[from] io::Error),
@@ -90,6 +95,8 @@ pub struct SearchHit {
 ///
 /// - [`WorkspaceToolError::PathEscape`] if `rel_path` resolves outside
 ///   `workspace_root` (covers `..` traversal and absolute paths).
+/// - [`WorkspaceToolError::Denied`] if the requested or resolved path is
+///   credential-like.
 /// - [`WorkspaceToolError::NotFound`] if the resolved path doesn't
 ///   exist or isn't a regular file.
 #[inline]
@@ -100,7 +107,7 @@ pub fn read_file(
     end_line: Option<u32>,
     max_bytes: usize,
 ) -> Result<ReadResult, WorkspaceToolError> {
-    let resolved = resolve_inside(workspace_root, rel_path)?;
+    let (_, resolved) = resolve_inside(workspace_root, rel_path)?;
     // Refuse to pull a 1 GiB file into RAM just to truncate it
     // afterwards. The same 1 MiB cap as scan_file: matches the
     // indexer's per-file ceiling and covers any source file the
@@ -155,8 +162,8 @@ pub fn read_file(
 }
 
 /// Search the workspace for lines matching `pattern`. When
-/// `rel_path` is `Some`, only that file is searched; when `None`,
-/// the recursive walk skips heavy directories (`.git`, `target`,
+/// `rel_path` is `Some`, only that file or directory is searched.
+/// The recursive walk skips credential-like paths and heavy directories (`.git`, `target`,
 /// `node_modules`, `vendor`, `__pycache__`, `.venv`, `dist`, `build`,
 /// `.next`, `.cache`).
 ///
@@ -168,6 +175,8 @@ pub fn read_file(
 /// - [`WorkspaceToolError::BadRegex`] if `pattern` does not compile.
 /// - [`WorkspaceToolError::PathEscape`] if `rel_path` resolves outside
 ///   `workspace_root`.
+/// - [`WorkspaceToolError::Denied`] if the requested or resolved path is
+///   credential-like.
 /// - [`WorkspaceToolError::NotFound`] if `rel_path` names nothing, or
 ///   something that is neither a file nor a directory.
 #[inline]
@@ -187,11 +196,11 @@ pub fn search(
 
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    if let Some(path) = target {
+    if let Some((canonical_root, path)) = target {
         if path.is_file() {
-            scan_file(workspace_root, &path, &regex, &mut hits, max_hits);
+            scan_file(&canonical_root, &path, &regex, &mut hits, max_hits);
         } else if path.is_dir() {
-            walk_dir(workspace_root, &path, &regex, &mut hits, max_hits);
+            walk_dir(&canonical_root, &path, &regex, &mut hits, max_hits);
         } else {
             return Err(WorkspaceToolError::NotFound(
                 rel_path.unwrap_or("").to_owned(),
@@ -220,8 +229,8 @@ fn walk_dir(
     walk_dir_at_depth(workspace_root, dir, regex, hits, max_hits, 0);
 }
 
-/// Recursive step of [`walk_dir`]: skips heavy directories and symlinks
-/// and stops at [`WALK_MAX_DEPTH`] or once `max_hits` is reached.
+/// Recursive step of [`walk_dir`]: skips credential-like paths, heavy
+/// directories and symlinks, and stops at [`WALK_MAX_DEPTH`] or `max_hits`.
 fn walk_dir_at_depth(
     workspace_root: &Path,
     dir: &Path,
@@ -245,7 +254,10 @@ fn walk_dir_at_depth(
             .file_name()
             .and_then(|os_name| os_name.to_str())
             .unwrap_or_default();
-        if is_skipped_dirname(name) {
+        let Ok(relative) = path.strip_prefix(workspace_root) else {
+            continue;
+        };
+        if is_skipped_dirname(name) || is_credential_path(&relative.to_string_lossy()) {
             continue;
         }
         // Skip symlinks. A malicious PR could commit a directory
@@ -344,11 +356,12 @@ fn is_skipped_dirname(name: &str) -> bool {
     )
 }
 
-/// Resolve `rel_path` against `workspace_root` and confirm the
-/// resulting absolute path stays under `workspace_root` after
-/// canonicalization. Rejects absolute inputs, `..` traversal, and
-/// symlinks that point outside the workspace.
-fn resolve_inside(workspace_root: &Path, rel_path: &str) -> Result<PathBuf, WorkspaceToolError> {
+/// Return the canonical root and target after checking confinement and
+/// denying credential-like paths in both the requested and resolved forms.
+fn resolve_inside(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), WorkspaceToolError> {
     let candidate = Path::new(rel_path);
     if candidate.is_absolute() {
         return Err(WorkspaceToolError::PathEscape(rel_path.into()));
@@ -361,6 +374,9 @@ fn resolve_inside(workspace_root: &Path, rel_path: &str) -> Result<PathBuf, Work
             return Err(WorkspaceToolError::PathEscape(rel_path.into()));
         }
     }
+    if is_credential_path(rel_path) {
+        return Err(WorkspaceToolError::Denied(rel_path.into()));
+    }
     let joined = workspace_root.join(candidate);
     let canonical_root = workspace_root
         .canonicalize()
@@ -372,10 +388,13 @@ fn resolve_inside(workspace_root: &Path, rel_path: &str) -> Result<PathBuf, Work
             WorkspaceToolError::Io(err)
         }
     })?;
-    if !canonical.starts_with(&canonical_root) {
+    let Ok(relative) = canonical.strip_prefix(&canonical_root) else {
         return Err(WorkspaceToolError::PathEscape(rel_path.into()));
+    };
+    if is_credential_path(&relative.to_string_lossy()) {
+        return Err(WorkspaceToolError::Denied(rel_path.into()));
     }
-    Ok(canonical)
+    Ok((canonical_root, canonical))
 }
 
 #[cfg(test)]

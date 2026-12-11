@@ -319,6 +319,24 @@ _Residual risk:_ a future tool that spawns untrusted subprocesses
 would re-open T1; new tools must go through this threat-model
 review.
 
+### T4a. Credential reads inside the workspace
+
+_Attacker:_ A1, A3.
+_Path:_ A tool call requests credential files inside the workspace, such
+as Git config containing a token, a committed `.env`, or private keys.
+_Mitigation:_ Workspace reads, search, and repository indexing share the
+case-insensitive credential-path policy in `ar_index::sensitive`.
+Explicit tool calls check both the requested relative path and the
+canonical destination relative to the workspace. Recursive search and
+indexing skip matching entries before reading them. Environment templates
+and public SSH keys are allowed outside credential directories.
+_Verification:_ The workspace red-team tests cover denied paths, symlink
+aliases, recursive search, and allowed files. Verifier and index tests
+check that the model receives a denial and that skipped files contribute
+no symbols.
+_Residual risk:_ File names do not identify every secret. PR diffs are
+supplied separately and may contain committed credentials.
+
 ### T5. Bot-PAT compromise
 
 _Attacker:_ A1 (via T1), A4 (via env exfiltration if reviewer host
@@ -331,8 +349,8 @@ environment only and is never logged. The orchestrator log redactor
 The clone remote is removed after checkout and after the bounded
 fetches of the base and previously reviewed commits (whether they
 find a merge base, fail, or are killed by their time budget), so no
-file under the workspace `.git` that the LLM `read_file` tool can
-reach holds the credential-bearing URL.
+file under the workspace `.git` holds the credential-bearing URL.
+Workspace tools also deny access to `.git` under T4a.
 _Residual risk:_ a stolen token has the bot's full repo write
 access until rotated. Operators should rotate periodically; the
 `init` flow makes minting a new one cheap.
