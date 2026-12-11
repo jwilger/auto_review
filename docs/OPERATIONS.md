@@ -849,6 +849,21 @@ of that PR's repository.
 
 **Wipe everything:** delete the file, restart.
 
+### 8.1 Symbol vector cache
+
+The gateway stores cached symbol snippets and embeddings in `AR_VECTOR_DB`
+using the key `(repo, path, name, line_start)`. Here `repo` is the lowercased
+`owner/repo` of the PR being reviewed. Set `AR_VECTOR_DB=:memory:` for a cache
+that lasts only until the gateway restarts.
+
+On the first open of an older vector database, the gateway drops and
+recreates the unscoped `vector_symbols` cache table in one transaction. It
+logs `reset legacy vector cache to add repository scope` once when the reset
+succeeds. The next review of each repository may take longer while it
+re-embeds symbols. Before downgrading to a version that predates repository
+scoping, stop the gateway and move aside the vector database so that version
+can build a cache with the schema it expects.
+
 ---
 
 ## 9. Upgrade

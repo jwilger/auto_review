@@ -1,14 +1,11 @@
 //! SQLite-backed [`VectorStore`] for persistent symbol embeddings
 //! across orchestrator restarts.
 //!
-//! Mirrors the [`SqliteLearningsStore`](crate::SqliteLearningsStore)
-//! pattern: BLOB-encoded f32 vectors, full-table-scan cosine
-//! similarity. Sufficient for tens-of-thousands of symbols (the
-//! scale a single Forgejo instance's repos accumulate); `LanceDB`
-//! drops in behind the same trait when ANN search becomes worth
-//! the protoc + Arrow build-dep weight.
+//! Uses BLOB-encoded f32 vectors and computes cosine similarity over
+//! the rows for the requested repository.
 
 use crate::embed::EmbeddedSymbol;
+use crate::repo_scope::RepoScope;
 use crate::symbols::{Symbol, SymbolKind};
 use crate::vector_store::{ScoredSymbol, VectorStore, VectorStoreError};
 use crate::walker::IndexedSymbol;
@@ -21,9 +18,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Idempotent DDL for the `vector_symbols` table, keyed by
-/// `(path, name, line_start)`.
+/// `(repo, path, name, line_start)`.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS vector_symbols (
+    repo        TEXT NOT NULL,
     path        TEXT NOT NULL,
     name        TEXT NOT NULL,
     kind        TEXT NOT NULL,
@@ -31,7 +29,7 @@ CREATE TABLE IF NOT EXISTS vector_symbols (
     line_end    INTEGER NOT NULL,
     content     TEXT NOT NULL,
     embedding   BLOB NOT NULL,
-    PRIMARY KEY (path, name, line_start)
+    PRIMARY KEY (repo, path, name, line_start)
 );
 ";
 
@@ -65,6 +63,31 @@ impl SqliteVectorStore {
         Ok(Self { pool })
     }
 
+    /// Apply the current schema and discard an unscoped legacy cache once.
+    async fn initialize_schema(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+        // Take the write lock before checking the schema so simultaneous
+        // opens cannot both decide to discard the legacy cache.
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let columns = sqlx::query("PRAGMA table_info(vector_symbols)")
+            .fetch_all(&mut *transaction)
+            .await?;
+        let legacy = !columns.is_empty()
+            && !columns
+                .iter()
+                .any(|column| column.get::<String, _>("name") == "repo");
+        if legacy {
+            sqlx::query("DROP TABLE vector_symbols")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        sqlx::query(SCHEMA).execute(&mut *transaction).await?;
+        transaction.commit().await?;
+        if legacy {
+            tracing::info!("reset legacy vector cache to add repository scope");
+        }
+        Ok(())
+    }
+
     /// Whether the store holds no symbols.
     ///
     /// # Errors
@@ -75,7 +98,7 @@ impl SqliteVectorStore {
         Ok(self.len().await? == 0)
     }
 
-    /// Number of stored symbols.
+    /// Number of stored symbols across all repositories.
     ///
     /// # Errors
     ///
@@ -96,8 +119,8 @@ impl SqliteVectorStore {
         Ok(n as usize)
     }
 
-    /// Open or create a database at `path`. Schema is applied
-    /// idempotently on first connect.
+    /// Open or create a database at `path`. Rebuild a legacy vector cache
+    /// whose entries lack repository scope.
     ///
     /// # Errors
     ///
@@ -113,8 +136,7 @@ impl SqliteVectorStore {
             .connect_with(opts)
             .await
             .map_err(|error| VectorStoreError::Storage(error.to_string()))?;
-        sqlx::query(SCHEMA)
-            .execute(&pool)
+        Self::initialize_schema(&pool)
             .await
             .map_err(|error| VectorStoreError::Storage(error.to_string()))?;
         Ok(Self { pool })
@@ -127,6 +149,7 @@ impl VectorStore for SqliteVectorStore {
     async fn fetch_by_keys(
         &self,
         keys: &[(String, String, u32)],
+        scope: &RepoScope,
     ) -> Result<HashMap<(String, String, u32), EmbeddedSymbol>, VectorStoreError> {
         let mut out = HashMap::new();
         if keys.is_empty() {
@@ -135,17 +158,19 @@ impl VectorStore for SqliteVectorStore {
         // SQLite parameter limit defaults to 999. Typical RAG calls
         // see a few hundred symbols max; chunking to 200 keeps us
         // well clear and is still one round-trip per chunk.
+        let repo = scope.to_string();
         for chunk in keys.chunks(200) {
             let mut sql = String::from(
                 "SELECT path, name, kind, line_start, line_end, content, embedding \
-                 FROM vector_symbols WHERE ",
+                 FROM vector_symbols WHERE repo = ? AND (",
             );
             let clauses: Vec<&str> =
                 vec!["(path = ? AND name = ? AND line_start = ?)"; chunk.len()];
             sql.push_str(&clauses.join(" OR "));
+            sql.push(')');
             // The statement is assembled solely from static fragments and
             // `?` placeholders; every caller-supplied value is bound below.
-            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql));
+            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&repo);
             for key in chunk {
                 statement = statement.bind(&key.0).bind(&key.1).bind(i64::from(key.2));
             }
@@ -171,13 +196,16 @@ impl VectorStore for SqliteVectorStore {
         &self,
         query: &[f32],
         top_k: usize,
+        scope: &RepoScope,
     ) -> Result<Vec<ScoredSymbol>, VectorStoreError> {
         if top_k == 0 {
             return Ok(Vec::new());
         }
         let rows = sqlx::query(
-            "SELECT path, name, kind, line_start, line_end, content, embedding FROM vector_symbols",
+            "SELECT path, name, kind, line_start, line_end, content, embedding \
+             FROM vector_symbols WHERE repo = ?",
         )
+        .bind(scope.to_string())
         .fetch_all(&self.pool)
         .await
         .map_err(|error| VectorStoreError::Storage(error.to_string()))?;
@@ -185,8 +213,11 @@ impl VectorStore for SqliteVectorStore {
         let mut scored: Vec<ScoredSymbol> = Vec::with_capacity(rows.len());
         for row in rows {
             let symbol = row_to_embedded(&row)?;
-            let score = cosine_similarity(query, &symbol.embedding);
-            scored.push(ScoredSymbol { score, symbol });
+            let similarity = cosine_similarity(query, &symbol.embedding);
+            scored.push(ScoredSymbol {
+                score: similarity,
+                symbol,
+            });
         }
         scored.sort_by(|left, right| {
             right
@@ -199,7 +230,11 @@ impl VectorStore for SqliteVectorStore {
     }
 
     #[inline]
-    async fn upsert(&self, symbols: &[EmbeddedSymbol]) -> Result<(), VectorStoreError> {
+    async fn upsert(
+        &self,
+        symbols: &[EmbeddedSymbol],
+        scope: &RepoScope,
+    ) -> Result<(), VectorStoreError> {
         if symbols.is_empty() {
             return Ok(());
         }
@@ -208,21 +243,23 @@ impl VectorStore for SqliteVectorStore {
             .begin()
             .await
             .map_err(|error| VectorStoreError::Storage(error.to_string()))?;
+        let repo = scope.to_string();
         for sym in symbols {
             let bytes = vec_f32_to_bytes(&sym.embedding);
             let kind_str = symbol_kind_to_str(sym.indexed.symbol.kind);
             sqlx::query(
                 "
                 INSERT INTO vector_symbols
-                    (path, name, kind, line_start, line_end, content, embedding)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(path, name, line_start) DO UPDATE SET
+                    (repo, path, name, kind, line_start, line_end, content, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo, path, name, line_start) DO UPDATE SET
                     kind       = excluded.kind,
                     line_end   = excluded.line_end,
                     content    = excluded.content,
                     embedding  = excluded.embedding
                 ",
             )
+            .bind(&repo)
             .bind(&sym.indexed.path)
             .bind(&sym.indexed.symbol.name)
             .bind(kind_str)
@@ -366,6 +403,11 @@ fn vec_f32_to_bytes(values: &[f32]) -> Vec<u8> {
 mod tests {
     use super::*;
     use core::f32::consts::PI;
+    use tempfile::tempdir;
+
+    fn scope() -> RepoScope {
+        RepoScope::new("acme", "example")
+    }
 
     fn esym(path: &str, name: &str, line_start: u32, embedding: Vec<f32>) -> EmbeddedSymbol {
         EmbeddedSymbol {
@@ -381,6 +423,74 @@ mod tests {
             content: format!("fn {name}() {{}}"),
             embedding,
         }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixtures report setup failures directly"
+    )]
+    async fn opening_legacy_cache_discards_unscoped_vectors_and_preserves_other_tables() {
+        let dir = tempdir().expect("database directory");
+        let path = dir.path().join("vectors.sqlite");
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create legacy database");
+        sqlx::raw_sql(
+            "
+            CREATE TABLE vector_symbols (
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                line_start INTEGER NOT NULL,
+                line_end INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (path, name, line_start)
+            );
+            INSERT INTO vector_symbols VALUES (
+                'src/lib.rs', 'main', 'function', 1, 1, 'legacy snippet', x'0000803f'
+            );
+            CREATE TABLE unrelated (value TEXT NOT NULL);
+            INSERT INTO unrelated VALUES ('keep');
+            ",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy database");
+        pool.close().await;
+
+        let (first, second) = tokio::join!(
+            SqliteVectorStore::open(&path),
+            SqliteVectorStore::open(&path)
+        );
+        let store = first.expect("open legacy cache");
+        assert!(
+            store.is_empty().await.expect("count cache"),
+            "legacy rows have no repository and must be discarded"
+        );
+        assert!(second
+            .expect("concurrent open")
+            .is_empty()
+            .await
+            .expect("count cache"));
+        let unrelated: String = sqlx::query_scalar("SELECT value FROM unrelated")
+            .fetch_one(&store.pool)
+            .await
+            .expect("unrelated data survives");
+        assert_eq!(unrelated, "keep");
+
+        store
+            .upsert(&[esym("src/lib.rs", "main", 1, vec![1.0])], &scope())
+            .await
+            .expect("store scoped data after upgrade");
+        let reopened = SqliteVectorStore::open(&path).await.expect("reopen cache");
+        assert_eq!(reopened.len().await.expect("count cache"), 1);
     }
 
     #[tokio::test]
@@ -403,7 +513,7 @@ mod tests {
     async fn empty_store_query_returns_no_matches() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         assert_eq!(store.len().await.unwrap(), 0);
-        let r = store.query_nearest(&[1.0, 0.0], 5).await.unwrap();
+        let r = store.query_nearest(&[1.0, 0.0], 5, &scope()).await.unwrap();
         assert!(r.is_empty());
     }
 
@@ -427,17 +537,20 @@ mod tests {
     async fn upsert_then_query_returns_results_ranked_by_similarity() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         store
-            .upsert(&[
-                esym("a.rs", "east", 1, vec![1.0, 0.0]),
-                esym("a.rs", "ne", 2, vec![1.0, 1.0]),
-                esym("a.rs", "north", 3, vec![0.0, 1.0]),
-                esym("a.rs", "west", 4, vec![-1.0, 0.0]),
-            ])
+            .upsert(
+                &[
+                    esym("a.rs", "east", 1, vec![1.0, 0.0]),
+                    esym("a.rs", "ne", 2, vec![1.0, 1.0]),
+                    esym("a.rs", "north", 3, vec![0.0, 1.0]),
+                    esym("a.rs", "west", 4, vec![-1.0, 0.0]),
+                ],
+                &scope(),
+            )
             .await
             .unwrap();
         assert_eq!(store.len().await.unwrap(), 4);
 
-        let r = store.query_nearest(&[1.0, 0.0], 3).await.unwrap();
+        let r = store.query_nearest(&[1.0, 0.0], 3, &scope()).await.unwrap();
         assert_eq!(r.len(), 3);
         assert_eq!(r[0].symbol.indexed.symbol.name, "east");
         assert!(r[0].score > 0.99);
@@ -466,16 +579,16 @@ mod tests {
     async fn upsert_replaces_record_with_same_primary_key() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         let v1 = esym("a.rs", "x", 1, vec![1.0, 0.0]);
-        store.upsert(&[v1]).await.unwrap();
+        store.upsert(&[v1], &scope()).await.unwrap();
 
         // Same path + name + line_start, different embedding +
         // content; ON CONFLICT DO UPDATE should overwrite.
         let mut v2 = esym("a.rs", "x", 1, vec![0.0, 1.0]);
         v2.content = "fn x() { /* updated */ }".into();
-        store.upsert(&[v2]).await.unwrap();
+        store.upsert(&[v2], &scope()).await.unwrap();
 
         assert_eq!(store.len().await.unwrap(), 1);
-        let r = store.query_nearest(&[0.0, 1.0], 1).await.unwrap();
+        let r = store.query_nearest(&[0.0, 1.0], 1, &scope()).await.unwrap();
         assert!(r[0].score > 0.99);
         assert_eq!(r[0].symbol.embedding, vec![0.0, 1.0]);
         assert!(r[0].symbol.content.contains("updated"));
@@ -492,7 +605,7 @@ mod tests {
     )]
     async fn upsert_with_empty_slice_is_noop_and_does_not_error() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
-        store.upsert(&[]).await.unwrap();
+        store.upsert(&[], &scope()).await.unwrap();
         assert_eq!(store.len().await.unwrap(), 0);
     }
 
@@ -513,11 +626,14 @@ mod tests {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         for i in 0..10 {
             store
-                .upsert(&[esym("a.rs", &format!("s{i}"), i + 1, vec![1.0, 0.0])])
+                .upsert(
+                    &[esym("a.rs", &format!("s{i}"), i + 1, vec![1.0, 0.0])],
+                    &scope(),
+                )
                 .await
                 .unwrap();
         }
-        let r = store.query_nearest(&[1.0, 0.0], 3).await.unwrap();
+        let r = store.query_nearest(&[1.0, 0.0], 3, &scope()).await.unwrap();
         assert_eq!(r.len(), 3);
     }
 
@@ -541,10 +657,10 @@ mod tests {
     async fn top_k_zero_returns_empty_without_db_round_trip() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         store
-            .upsert(&[esym("a.rs", "x", 1, vec![1.0])])
+            .upsert(&[esym("a.rs", "x", 1, vec![1.0])], &scope())
             .await
             .unwrap();
-        let r = store.query_nearest(&[1.0], 0).await.unwrap();
+        let r = store.query_nearest(&[1.0], 0, &scope()).await.unwrap();
         assert!(r.is_empty());
     }
 
@@ -569,10 +685,10 @@ mod tests {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         let original: Vec<f32> = vec![0.1, -0.2, PI, -1e6, 0.0];
         store
-            .upsert(&[esym("a.rs", "v", 1, original.clone())])
+            .upsert(&[esym("a.rs", "v", 1, original.clone())], &scope())
             .await
             .unwrap();
-        let r = store.query_nearest(&original, 1).await.unwrap();
+        let r = store.query_nearest(&original, 1, &scope()).await.unwrap();
         assert_eq!(r[0].symbol.embedding, original);
     }
 
@@ -600,13 +716,13 @@ mod tests {
     async fn cosine_handles_zero_vectors_and_mismatched_lengths() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         store
-            .upsert(&[esym("a.rs", "zero", 1, vec![0.0, 0.0])])
+            .upsert(&[esym("a.rs", "zero", 1, vec![0.0, 0.0])], &scope())
             .await
             .unwrap();
-        let r = store.query_nearest(&[1.0, 0.0], 1).await.unwrap();
+        let r = store.query_nearest(&[1.0, 0.0], 1, &scope()).await.unwrap();
         assert_eq!(r[0].score, 0.0);
         // Mismatched length → 0.0
-        let r = store.query_nearest(&[1.0], 1).await.unwrap();
+        let r = store.query_nearest(&[1.0], 1, &scope()).await.unwrap();
         assert_eq!(r[0].score, 0.0);
     }
 
@@ -632,14 +748,14 @@ mod tests {
         let path = dir.path().join("vectors.sqlite");
         let store = SqliteVectorStore::open(&path).await.expect("open");
         store
-            .upsert(&[esym("a.rs", "x", 1, vec![1.0])])
+            .upsert(&[esym("a.rs", "x", 1, vec![1.0])], &scope())
             .await
             .unwrap();
         // Drop the store and re-open: the row should still be there.
         drop(store);
         let reopened = SqliteVectorStore::open(&path).await.expect("reopen");
         assert_eq!(reopened.len().await.unwrap(), 1);
-        let r = reopened.query_nearest(&[1.0], 1).await.unwrap();
+        let r = reopened.query_nearest(&[1.0], 1, &scope()).await.unwrap();
         assert!(r[0].score > 0.99);
     }
 
@@ -681,9 +797,12 @@ mod tests {
         for (i, kind) in kinds.iter().enumerate() {
             let mut symbol = esym("a.rs", &format!("s{i}"), (i as u32) + 1, vec![1.0, 0.0]);
             symbol.indexed.symbol.kind = *kind;
-            store.upsert(&[symbol]).await.unwrap();
+            store.upsert(&[symbol], &scope()).await.unwrap();
         }
-        let r = store.query_nearest(&[1.0, 0.0], 100).await.unwrap();
+        let r = store
+            .query_nearest(&[1.0, 0.0], 100, &scope())
+            .await
+            .unwrap();
         assert_eq!(r.len(), kinds.len());
         // Verify each kind round-tripped through the DB intact.
         let mut got: Vec<SymbolKind> = r
@@ -708,17 +827,23 @@ mod tests {
     async fn fetch_by_keys_returns_only_matching_keys() {
         let store = SqliteVectorStore::in_memory().await.expect("open");
         store
-            .upsert(&[
-                esym("a.rs", "foo", 1, vec![1.0]),
-                esym("a.rs", "bar", 5, vec![0.5]),
-            ])
+            .upsert(
+                &[
+                    esym("a.rs", "foo", 1, vec![1.0]),
+                    esym("a.rs", "bar", 5, vec![0.5]),
+                ],
+                &scope(),
+            )
             .await
             .unwrap();
         let got = store
-            .fetch_by_keys(&[
-                ("a.rs".into(), "foo".into(), 1),
-                ("a.rs".into(), "missing".into(), 10),
-            ])
+            .fetch_by_keys(
+                &[
+                    ("a.rs".into(), "foo".into(), 1),
+                    ("a.rs".into(), "missing".into(), 10),
+                ],
+                &scope(),
+            )
             .await
             .unwrap();
         assert_eq!(got.len(), 1);
@@ -741,10 +866,13 @@ mod tests {
         // two rows; primary key includes path.
         let store = SqliteVectorStore::in_memory().await.expect("open");
         store
-            .upsert(&[
-                esym("a.rs", "helper", 1, vec![1.0, 0.0]),
-                esym("b.rs", "helper", 1, vec![0.0, 1.0]),
-            ])
+            .upsert(
+                &[
+                    esym("a.rs", "helper", 1, vec![1.0, 0.0]),
+                    esym("b.rs", "helper", 1, vec![0.0, 1.0]),
+                ],
+                &scope(),
+            )
             .await
             .unwrap();
         assert_eq!(store.len().await.unwrap(), 2);

@@ -445,15 +445,27 @@ repository A is never returned when reviewing repository B; and the ar-chat
 red-team test in `crates/ar-chat/tests/`, showing `forget <id>` on a
 repository-B PR for a repository-A learning is refused and the learning
 remains.
+
+The symbol vector cache uses `(repo, path, name, line_start)` as its key, with
+the same lowercased `owner/repo` scope. Lookup, replacement, and similarity
+search only access symbols within the reviewed repository's scope. The first
+startup with an older SQLite cache drops and recreates its `vector_symbols`
+table because its source snippets have no recorded repository. The cache fills
+again during subsequent reviews. Store tests cover both backends and concurrent
+opening of a legacy SQLite cache. Context-builder tests alternate reviews
+between repositories that define the same symbol at the same path and line.
+
 _Residual risk:_ a collaborator with write access can already merge
 malicious code; learnings poisoning is a strictly weaker capability
 for them. Any commenter can still poison the learnings of the repository
 they comment in; approver gating of `remember` and `forget` is planned
 separately. Repositories with the same lowercased `owner/repo` on different
-forges (mirrors) share learnings by design. That includes the hostile case:
-an unrelated account that owns the same lowercased `owner/repo` on a second
+forges (mirrors) share a scope for learnings and cached symbols. That includes
+the hostile case of an unrelated account that owns the same lowercased `owner/repo` on a second
 forge served by the same gateway can add learnings that reach the first
-repository's reviews (see ADR-0025). The legacy backfill trusts the
+repository's reviews (see ADR-0025). The review context builder only
+reuses a cached symbol embedding when its source snippet matches the
+current workspace. The legacy backfill trusts the
 "Repository `<owner>/<repo>` only." text prefix, and before scoping chat
 `remember` stored commenter text under the same source as review corrections,
 so a commenter could have stored that prefix naming another repository; after
