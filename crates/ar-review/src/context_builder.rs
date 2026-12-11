@@ -1,10 +1,6 @@
 //! Build the `repo_context` markdown for the review prompt by
 //! orchestrating the ar-index pieces (walker + embedder + vector
 //! store + learnings store) end-to-end.
-//!
-//! Currently builds a fresh in-memory index per review — fine for
-//! repos up to a few thousand source files; LanceDB-backed
-//! persistence and incremental updates land later.
 
 use crate::diff::cap_for_embed;
 use crate::rag_context::format_repo_context;
@@ -40,8 +36,7 @@ pub enum ContextBuildError {
 /// gracefully). Errors only on hard failures.
 ///
 /// `top_k` controls how many similar symbols + learnings to include.
-/// Only learnings scoped to `scope`, the reviewed repository, are
-/// retrieved.
+/// Symbol embeddings and learnings are scoped to the reviewed repository.
 ///
 /// Back-compat shim: builds a fresh in-memory vector store per call.
 /// New callers should prefer [`build_review_context_with_store`] and
@@ -152,6 +147,7 @@ pub async fn build_review_context_with_store(
         top_k,
         &cfg,
         vector_store,
+        scope,
     )
     .await
     .unwrap_or_else(|err| {
@@ -173,7 +169,11 @@ pub async fn build_review_context_with_store(
 }
 
 /// Score `symbols` against `query_vec`, reusing cached embeddings from
-/// `shared_store` when present, and return the `top_k` nearest.
+/// `shared_store` within `scope`, and return the `top_k` nearest.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the cache scope, ranking inputs and embedding inputs are separate borrowed values"
+)]
 async fn embed_and_query_symbols(
     router: &Router,
     symbols: &[ar_index::IndexedSymbol],
@@ -182,6 +182,7 @@ async fn embed_and_query_symbols(
     top_k: usize,
     cfg: &EmbedConfig,
     shared_store: Option<&dyn VectorStore>,
+    scope: &RepoScope,
 ) -> Result<Vec<ScoredSymbol>, ContextBuildError> {
     if symbols.is_empty() {
         return Ok(Vec::new());
@@ -189,11 +190,8 @@ async fn embed_and_query_symbols(
 
     if let Some(store) = shared_store {
         // Cache-aware path: pre-compute each symbol's snippet, look
-        // up cached entries by `(path, name, line_start)`, and skip
-        // embedding for symbols whose stored content matches the
-        // current snippet bit-for-bit. The win is amortised across
-        // re-reviews of the same PR — the typical case for any
-        // mid-life PR receiving multiple pushes.
+        // up this repository's entries by `(path, name, line_start)`,
+        // and skip embedding when the cached snippet still matches.
         let snippets = compute_snippets(symbols, file_contents)?;
         let keys: Vec<(String, String, u32)> = symbols
             .iter()
@@ -206,7 +204,7 @@ async fn embed_and_query_symbols(
             })
             .collect();
         let cached = store
-            .fetch_by_keys(&keys)
+            .fetch_by_keys(&keys, scope)
             .await
             .map_err(|err| map_vector_err(&err))?;
 
@@ -233,7 +231,7 @@ async fn embed_and_query_symbols(
         };
         if !newly_embedded.is_empty() {
             store
-                .upsert(&newly_embedded)
+                .upsert(&newly_embedded, scope)
                 .await
                 .map_err(|err| map_vector_err(&err))?;
         }
@@ -247,11 +245,11 @@ async fn embed_and_query_symbols(
             embed_symbols_with_config(router, symbols, file_contents, cfg).await?;
         let store = InMemoryVectorStore::new();
         store
-            .upsert(&embedded)
+            .upsert(&embedded, scope)
             .await
             .map_err(|err| map_vector_err(&err))?;
         let scored = store
-            .query_nearest(query_vec, top_k)
+            .query_nearest(query_vec, top_k, scope)
             .await
             .map_err(|err| map_vector_err(&err))?;
         Ok(scored)
@@ -374,6 +372,7 @@ async fn query_learnings(
 mod tests {
     use super::*;
     use alloc::sync::Arc;
+    use ar_index::SqliteVectorStore;
     use ar_llm::{CompleteRequest, CompleteResponse, Error as LlmError, LlmProvider};
     use async_trait::async_trait;
     use std::fs;
@@ -446,6 +445,75 @@ mod tests {
 
     fn scope() -> RepoScope {
         RepoScope::new("acme", "widget")
+    }
+
+    #[tokio::test]
+    async fn shared_memory_cache_reuses_embeddings_across_alternating_repositories() {
+        assert_reuses_embeddings_across_alternating_repositories(&InMemoryVectorStore::new()).await;
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixtures report setup failures directly"
+    )]
+    async fn shared_sqlite_cache_reuses_embeddings_across_alternating_repositories() {
+        let store = SqliteVectorStore::in_memory().await.expect("open store");
+        assert_reuses_embeddings_across_alternating_repositories(&store).await;
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixtures report setup failures directly"
+    )]
+    async fn assert_reuses_embeddings_across_alternating_repositories(store: &dyn VectorStore) {
+        let alpha = tempdir().expect("alpha workspace");
+        let bravo = tempdir().expect("bravo workspace");
+        for (workspace, marker) in [(alpha.path(), "alpha"), (bravo.path(), "bravo")] {
+            fs::create_dir_all(workspace.join("src")).expect("source directory");
+            fs::write(
+                workspace.join("src/lib.rs"),
+                format!("pub fn main() -> &'static str {{ \"{marker}\" }}\n"),
+            )
+            .expect("write source");
+        }
+        let alpha_scope = RepoScope::new("acme", "alpha");
+        let bravo_scope = RepoScope::new("acme", "bravo");
+        let embedder = Arc::new(DeterministicEmbedder::new());
+        let provider = Arc::clone(&embedder);
+        let router = Router::new().with(ModelTier::Embedding, provider);
+
+        for (workspace, scope, marker, other, total_calls) in [
+            (alpha.path(), &alpha_scope, "alpha", "bravo", 2),
+            (bravo.path(), &bravo_scope, "bravo", "alpha", 4),
+            (alpha.path(), &alpha_scope, "alpha", "bravo", 5),
+            (bravo.path(), &bravo_scope, "bravo", "alpha", 6),
+        ] {
+            let context = build_review_context_with_store(
+                workspace,
+                &router,
+                "diff",
+                None,
+                scope,
+                5,
+                Some(store),
+            )
+            .await
+            .expect("review context");
+            assert!(
+                context.contains(marker),
+                "{scope} should include its own snippet"
+            );
+            assert!(
+                !context.contains(other),
+                "{scope} should exclude other snippets"
+            );
+            assert_eq!(
+                embedder.call_count(),
+                total_calls,
+                "{scope} should only embed its snippet on the first review",
+            );
+        }
     }
 
     #[tokio::test]
@@ -680,8 +748,6 @@ mod tests {
         // hasn't changed between reviews are reused from the shared
         // store, so a re-review of an open PR doesn't burn embed
         // calls re-embedding the same code.
-        use ar_index::SqliteVectorStore;
-
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.rs"), "pub fn foo() {}\n").unwrap();
         let embedder = alloc::sync::Arc::new(DeterministicEmbedder::new());
@@ -744,8 +810,6 @@ mod tests {
         // cached entry must NOT be reused — otherwise stale
         // embeddings would shadow the freshly-edited code in RAG
         // retrieval.
-        use ar_index::SqliteVectorStore;
-
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.rs"), "pub fn foo() {}\n").unwrap();
         let embedder = alloc::sync::Arc::new(DeterministicEmbedder::new());
