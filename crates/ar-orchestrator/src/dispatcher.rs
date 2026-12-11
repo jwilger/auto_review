@@ -3893,7 +3893,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[tokio::test]
     async fn review_reports_typo_among_many_short_numbers() {
         let yaml = format!(
-            "# & and * in a comment\nenablde: false\nignored_paths: [{}]\n",
+            "# & and * and \\ space\\\nenablde: false\nignored_paths: [{}]\n",
             "1000,".repeat(512)
         );
         let body = posted_yaml_review(&yaml).await;
@@ -3940,6 +3940,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         // YAML joins escaped lines before deserializing the tagged number.
         let digits = "1".repeat(8 * 1024);
         assert_expansion_limited(&format!("!!float \"0.{digits}\\\n    {digits}\"")).await;
+        assert_expansion_limited(&format!("!!float \"0.{digits}\\\r\n  \\x31{digits}\"")).await;
     }
 
     async fn assert_expansion_limited(path: &str) {

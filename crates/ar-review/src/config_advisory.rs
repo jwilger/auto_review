@@ -169,18 +169,13 @@ pub(crate) async fn render_config_advisory(
     advisory
 }
 
-/// A numeric value cannot include whitespace or a flow separator. A quoted,
-/// explicitly tagged number can join source tokens across escaped line breaks,
-/// so fall back to the entire source length for possible continuations.
+/// A tagged number may span escaped line breaks. Join across whitespace
+/// following any backslash, keeping the escape bytes in the estimate.
+/// No other whitespace or flow separator can be part of a number.
 fn numeric_spelling_bound(yaml: &str) -> usize {
-    if yaml
-        .split('\\')
-        .skip(1)
-        .any(|tail| tail.starts_with(char::is_whitespace))
-    {
-        return yaml.len();
-    }
-    yaml.split([' ', '\t', '\r', '\n', ','])
+    let joined: String = yaml.split_inclusive('\\').map(str::trim_start).collect();
+    joined
+        .split([' ', '\t', '\r', '\n', ','])
         .filter(|token| token.bytes().any(|byte| byte.is_ascii_digit()))
         .map(str::len)
         .max()
