@@ -2064,7 +2064,7 @@ fn cap_for_error(body: &str) -> String {
 }
 
 /// Assemble a unified diff from `pulls/{n}/files` entries: a
-/// `diff --git` header per file, rename lines for a renamed file, and the
+/// `diff --git` header per file, rename or copy lines as appropriate, and the
 /// file's hunks when GitHub sent a patch. A file without a patch keeps only
 /// its header, so it still counts as changed without any content.
 ///
@@ -2080,9 +2080,14 @@ fn diff_from_file_patches(files: &[ar_forge::ChangedFile]) -> String {
         diff.push_str(&diff_path("b/", &file.filename));
         diff.push('\n');
         if file.previous_filename.is_some() {
-            diff.push_str("rename from ");
+            let (from, to) = if file.status == "copied" {
+                ("copy from ", "\ncopy to ")
+            } else {
+                ("rename from ", "\nrename to ")
+            };
+            diff.push_str(from);
             diff.push_str(&diff_path("", old_path));
-            diff.push_str("\nrename to ");
+            diff.push_str(to);
             diff.push_str(&diff_path("", &file.filename));
             diff.push('\n');
         }

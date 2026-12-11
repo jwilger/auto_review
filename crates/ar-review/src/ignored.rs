@@ -240,6 +240,22 @@ pub fn diff_changed_paths(diff: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the raw diff includes a rename away from an exact path.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(crate) fn diff_renames_from(diff: &str, name: &str) -> bool {
+    split_diff_sections(diff).into_iter().any(|section| {
+        section
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with("@@"))
+            .filter_map(|line| line.strip_prefix("rename from "))
+            .any(|token| decode_path(token, "").as_deref() == Some(name))
+    })
+}
+
 /// Split `diff` into per-file sections, each starting at a `diff --git `
 /// marker at the start of a line. Returns no sections when no marker exists.
 #[inline]
@@ -273,7 +289,10 @@ pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
     let header = lines.next()?.strip_prefix("diff --git ")?;
     let mut old = None;
     for line in lines.take_while(|line| !line.starts_with("@@ ")) {
-        if let Some(path) = line.strip_prefix("rename to ") {
+        if let Some(path) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
             return decode_path(path, "");
         }
         if let Some(path) = line.strip_prefix("--- ") {

@@ -190,12 +190,17 @@ status without reviewing.
 also accepts `.auto_review.yml`; when both are present, `.auto_review.yaml`
 takes precedence.
 
-The bot reads this file from the pull request's **base branch**, never from
-the PR's own head. A PR that adds or edits `.auto_review.yaml` is reviewed under
-the config already on the base branch, so a PR cannot disable, narrow, or
-re-instruct its own review. Config changes take effect only after they merge to
-the base branch; from then on they apply to every open PR on its next review.
-Use `auto-review config validate` to check a change before merging it.
+The bot uses the config from the pull request's **base branch** to review the
+PR. Config changes take effect after they merge to the base branch, then apply
+to every open PR on its next review.
+
+When a PR touches either root config file, the review includes a
+**Repository config changed** note. It reports strict YAML and unknown-key
+diagnostics from the PR head when a workspace is available. The note is
+advisory and has no effect on the review verdict. The bot skips strict
+validation for files over 64 KiB, YAML with `%TAG` directives, and files
+whose estimated YAML expansion exceeds the review limit. Use
+`auto-review config validate --strict <path>` for the full local diagnostic.
 Runtime loading caps the config file at 64 KiB, rejects malformed YAML by
 falling back to defaults, and skips malformed ignored-path globs. Use `--strict`
 locally to catch unknown keys before that permissive runtime fallback hides a

@@ -72,6 +72,7 @@ pub fn map_review(
         &[],
         &ThreadStatus::default(),
         Vec::new(),
+        "",
     )
 }
 
@@ -87,6 +88,7 @@ pub(super) fn map_review_with_evidence(
     uncertain: &[ReviewFinding],
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
+    config_advisory: &str,
 ) -> CreateReviewRequest {
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
@@ -132,6 +134,7 @@ pub(super) fn map_review_with_evidence(
     let mut summary = format!(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );
+    summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
     append_summary_findings(
