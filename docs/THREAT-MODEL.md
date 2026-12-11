@@ -319,23 +319,31 @@ _Residual risk:_ a future tool that spawns untrusted subprocesses
 would re-open T1; new tools must go through this threat-model
 review.
 
-### T4a. Credential reads inside the workspace
+### T4a. Credential contents in workspace reads and diffs
 
 _Attacker:_ A1, A3.
-_Path:_ A tool call requests credential files inside the workspace, such
-as Git config containing a token, a committed `.env`, or private keys.
-_Mitigation:_ Workspace reads, search, and repository indexing share the
-case-insensitive credential-path policy in `ar_index::sensitive`.
-Explicit tool calls check both the requested relative path and the
-canonical destination relative to the workspace. Recursive search and
-indexing skip matching entries before reading them. Environment templates
-and public SSH keys are allowed outside credential directories.
-_Verification:_ The workspace red-team tests cover denied paths, symlink
-aliases, recursive search, and allowed files. Verifier and index tests
-check that the model receives a denial and that skipped files contribute
-no symbols.
-_Residual risk:_ File names do not identify every secret. PR diffs are
-supplied separately and may contain committed credentials.
+_Path:_ A tool call requests a credential-like file inside the workspace,
+or a PR includes such a file in a diff consumed by review or chat.
+_Mitigation:_ Workspace reads, search, indexing, and diff filtering share
+the case-insensitive credential-path policy in `ar_index::sensitive`.
+Explicit tool calls check both the requested and canonical workspace paths.
+Recursive search and indexing skip matching entries before reading them.
+Review generation, verification, context embedding, and chat assists replace
+each matching diff section's contents before building model requests,
+including changes with a matching old path. The review lists withheld paths
+before any ignored-path filtering can hide them from the author, and marks
+when the review size limit omits additional paths. The note leaves the review
+event unchanged. Environment templates and public SSH keys
+are allowed outside credential directories.
+_Verification:_ Workspace red-team tests cover denied paths, symlink aliases,
+recursive search, and allowed files. Verifier and index tests cover denial
+and skipped symbol extraction. The
+`review_withholds_credential_diffs_from_model_requests_and_lists_paths`,
+`chat_assists_withhold_credential_diffs_from_model_requests`, and
+`context_withholds_credential_diffs_from_embedding_requests` tests capture
+model requests and check for withheld dummy credentials and visible templates.
+_Residual risk:_ File names do not identify every secret. Content in ordinary
+files, PR descriptions, or discussion can still reach a model.
 
 ### T5. Bot-PAT compromise
 

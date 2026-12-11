@@ -3,6 +3,7 @@
 //! store + learnings store) end-to-end.
 
 use crate::diff::cap_for_embed;
+use crate::ignored::withhold_credential_hunks;
 use crate::rag_context::format_repo_context;
 use ar_index::{
     embed_symbols_with_config, index_workspace, EmbedConfig, EmbedError, EmbeddedSymbol,
@@ -127,7 +128,8 @@ pub async fn build_review_context_with_store(
     // ceilings (e.g. text-embedding-3-small at 8192 tokens) don't
     // get a 400 they can't recover from. See #26.
     let cfg = EmbedConfig::from_env();
-    let query_text = cap_for_embed(diff, cfg.input_cap_bytes);
+    let (safe_diff, _) = withhold_credential_hunks(diff);
+    let query_text = cap_for_embed(&safe_diff, cfg.input_cap_bytes);
     let query_vec = match router.embed(ModelTier::Embedding, &[query_text]).await {
         Ok(mut vecs) => vecs.pop().unwrap_or_default(),
         Err(err) => {
@@ -445,6 +447,38 @@ mod tests {
 
     fn scope() -> RepoScope {
         RepoScope::new("acme", "widget")
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn context_withholds_credential_diffs_from_embedding_requests() {
+        let workspace = tempdir().expect("workspace");
+        fs::write(workspace.path().join("lib.rs"), "pub fn example() {}\n")
+            .expect("indexable symbol");
+        let diff = "diff --git a/.env b/.env\n\
+                    --- /dev/null\n+++ b/.env\n\
+                    @@ -0,0 +1 @@\n+DUMMY_EMBED_DOTENV_VALUE\n\
+                    diff --git a/.env.example b/.env.example\n\
+                    --- /dev/null\n+++ b/.env.example\n\
+                    @@ -0,0 +1 @@\n+TEMPLATE_VALUE\n";
+        let embedder = Arc::new(DeterministicEmbedder::new());
+        let provider = Arc::clone(&embedder);
+        let router = Router::new().with(ModelTier::Embedding, provider);
+
+        let context = build_review_context(workspace.path(), &router, diff, None, &scope(), 5)
+            .await
+            .expect("build review context");
+
+        assert!(context.contains("example"));
+        let requests = embedder.seen.lock().expect("recorded embedding requests");
+        assert!(!requests
+            .iter()
+            .flatten()
+            .any(|input| input.contains("DUMMY_EMBED_DOTENV_VALUE")));
+        assert!(requests.iter().flatten().any(|input| {
+            input.contains("+TEMPLATE_VALUE")
+                && input.contains("[contents withheld: credential-like path]")
+        }));
     }
 
     #[tokio::test]

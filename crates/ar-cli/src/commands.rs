@@ -25,6 +25,7 @@ use ar_orchestrator::{
     ReviewJob,
 };
 use ar_prompts::{fence_nonce, process_nonce_salt, render_review_prompt, ReviewPromptInputs};
+use ar_review::ignored::withhold_credential_hunks;
 use ar_review::{cap_diff, RepoConfigStrictError, DEFAULT_MAX_DIFF_BYTES};
 use async_trait::async_trait;
 use core::time::Duration;
@@ -1031,7 +1032,8 @@ async fn print_dry_run_prompt(
         .get_pr_diff(&args.owner, &args.repo, args.pr)
         .await
         .context("fetch diff")?;
-    let diff = cap_diff(&raw_diff, DEFAULT_MAX_DIFF_BYTES);
+    let (safe_diff, _) = withhold_credential_hunks(&raw_diff);
+    let diff = cap_diff(&safe_diff, DEFAULT_MAX_DIFF_BYTES);
     let files = forgejo
         .list_changed_files(&args.owner, &args.repo, args.pr)
         .await

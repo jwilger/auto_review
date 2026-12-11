@@ -92,6 +92,11 @@ clone workspace
 Runtime triage is deterministic only: trivial-PR and per-file classification use
 path and extension heuristics, with no model call (ADR-0027).
 
+The shared diff sanitizer applies the workspace credential-path policy to
+both sides of a file change. It withholds file contents before ignored-path
+pruning and the review, context embedding, or chat prompt cap. Hosted reviews
+list withheld paths separately from the verdict.
+
 Repository-host operations are represented by provider-neutral DTOs and the
 `ReviewHost` trait in `ar-forge`. `ar-forgejo` is the current adapter and still
 re-exports the common DTOs for compatibility, but new host-neutral review code

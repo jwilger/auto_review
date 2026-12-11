@@ -4,6 +4,7 @@ use crate::mapping::UNCERTAINTY_FOOTER;
 use crate::pipeline::ReviewArgs;
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
+use ar_index::sensitive::is_credential_path;
 use ar_llm::{CompleteRequest, Message, ModelTier, Router};
 use ar_prompts::fence_untrusted;
 use core::fmt::Write as _;
@@ -226,7 +227,7 @@ async fn restored_code(
     let ReviewThreadPosition::New(line) = anchor.position else {
         return None;
     };
-    if args.ignored_paths.is_match(&thread.path) {
+    if is_credential_path(&thread.path) || args.ignored_paths.is_match(&thread.path) {
         return None;
     }
     prepared
