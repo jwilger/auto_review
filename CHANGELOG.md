@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.8.4] - 2026-12-11
+
+### Other
+
+- release v1.8.3 (#334)
+- *(deps)* update GitHub Actions dependencies (#309)
+- *(deps)* update nixpkgs lock file (#310)
+
 ## [1.8.3] - 2026-12-11
 
 ### Fixed
