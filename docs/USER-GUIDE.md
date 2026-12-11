@@ -197,7 +197,9 @@ to every open PR on its next review.
 When a PR touches either root config file, the review includes a
 **Repository config changed** note. It reports strict YAML and unknown-key
 diagnostics from the PR head when a workspace is available. The note is
-advisory and has no effect on the review verdict. Use
+advisory and has no effect on the review verdict. The bot skips strict
+validation for files over 64 KiB, YAML with `%TAG` directives, and files
+whose estimated YAML expansion exceeds the review limit. Use
 `auto-review config validate --strict <path>` for the full local diagnostic.
 Runtime loading caps the config file at 64 KiB, rejects malformed YAML by
 falling back to defaults, and skips malformed ignored-path globs. Use `--strict`

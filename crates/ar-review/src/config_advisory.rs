@@ -216,6 +216,19 @@ async fn append_validation(body: &mut String, name: &str, workspace: Option<&Pre
             return;
         }
     };
+    // A %TAG prefix can expand during event creation, before the visitor
+    // can charge it. Recognize directive lines before either YAML parse.
+    if yaml
+        .split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        .any(|line| {
+            line.trim_start_matches('\u{feff}')
+                .strip_prefix("%TAG")
+                .is_some_and(|tail| tail.starts_with([' ', '\t']))
+        })
+    {
+        body.push_str("Strict validation skipped because a possible YAML %TAG directive can expand before the review limit is applied.");
+        return;
+    }
     // The source byte cap alone does not bound the owned tree created by
     // strict validation. Count each alias use before allocating that tree.
     let mut budget = ExpansionBudget {

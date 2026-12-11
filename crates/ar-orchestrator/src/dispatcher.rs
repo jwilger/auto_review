@@ -3768,7 +3768,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
 
-    async fn posted_config_change_review(pr: &PrRepo) -> ar_forge::CreateReviewRequest {
+    async fn review_with_ignored_config(
+        pr: &PrRepo,
+    ) -> (ar_forge::CreateReviewRequest, Option<String>) {
         let host = RecordingReviewHost::default()
             .with_head_clone_url(&pr.url)
             .with_pr_base_sha(&pr.base_sha)
@@ -3783,14 +3785,32 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         run_with(&host, Arc::clone(&provider), None, &pr.head_sha).await;
 
-        let prompt = provider.last_user_prompt().expect("review prompt");
-        assert!(prompt.contains("pub fn new()"), "{prompt}");
-        assert!(!prompt.contains("enabled: false"), "{prompt}");
         let mut reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = reviews.pop().unwrap().3;
+        (posted, provider.last_user_prompt())
+    }
+
+    async fn posted_config_change_review(pr: &PrRepo) -> ar_forge::CreateReviewRequest {
+        let (posted, recorded) = review_with_ignored_config(pr).await;
+        let prompt = recorded.expect("review prompt");
+        assert!(prompt.contains("pub fn new()"), "{prompt}");
+        assert!(!prompt.contains("enabled: false"), "{prompt}");
         assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
         posted
+    }
+
+    #[tokio::test]
+    async fn review_notes_ignored_config_as_only_change() {
+        let pr = pr_repo_with(
+            &[(".auto_review.yaml", "enabled: true\n")],
+            &[(".auto_review.yaml", "enablde: false\n")],
+            &[],
+        );
+        let (posted, _prompt) = review_with_ignored_config(&pr).await;
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert!(posted.body.contains("Repository config changed"));
+        assert!(posted.body.contains("enablde"), "{}", posted.body);
     }
 
     #[tokio::test]
@@ -3889,6 +3909,20 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[],
         );
         posted_config_change_review(&pr).await.body
+    }
+
+    #[tokio::test]
+    async fn review_skips_yaml_tag_directives_before_parsing() {
+        for prefix in ["", "\u{feff}", "# ignored\r"] {
+            let yaml = format!("{prefix}%TAG !e! tag:example.com,2026:\n---\nenabled: true\n");
+            let body = posted_yaml_review(&yaml).await;
+            assert!(body.contains("Strict validation skipped"), "{body}");
+            assert!(body.contains("%TAG"), "{body}");
+        }
+        let malformed = posted_yaml_review("%TAGGED\n---\nenabled: true\n").await;
+        assert!(malformed.contains("Invalid YAML"), "{malformed}");
+        let body = posted_yaml_review("# %TAG in a comment\nenablde: false\n").await;
+        assert!(body.contains("enablde"), "{body}");
     }
 
     #[tokio::test]
