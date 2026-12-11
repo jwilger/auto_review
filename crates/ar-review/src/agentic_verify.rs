@@ -608,6 +608,43 @@ mod tests {
     #[tokio::test]
     #[expect(
         clippy::expect_used,
+        reason = "fixture and transcript errors should fail with context"
+    )]
+    async fn credential_tool_denial_is_sent_to_model_before_verdict() {
+        const SENTINEL: &str = "synthetic_credential_content";
+        let dir = tempfile::tempdir().expect("workspace");
+        write(dir.path(), ".env", SENTINEL);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            r#"{"tool":"read_file","path":".env"}"#,
+            r#"{"tool":"verdict","keep":false,"reason":"unsupported finding"}"#,
+        ]));
+        let router =
+            Router::new().with(ModelTier::Cheap, Arc::<ScriptedProvider>::clone(&provider));
+        let result = verify_findings_agentic(
+            &router,
+            output(vec![finding(1, "unsupported", "sample.rs")]),
+            dir.path(),
+            "diff",
+        )
+        .await
+        .expect("verifier result");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let follow_up = requests.get(1).expect("model request after the tool");
+        assert!(follow_up.messages.iter().any(|message| message
+            .content
+            .contains("access denied: credential-like path")));
+        assert!(follow_up
+            .messages
+            .iter()
+            .all(|message| !message.content.contains(SENTINEL)));
+        assert_eq!(result.findings.len(), 0);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
     #[expect(

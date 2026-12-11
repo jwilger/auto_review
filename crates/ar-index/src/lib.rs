@@ -10,6 +10,7 @@ pub mod dynamodb_learnings;
 pub mod embed;
 pub mod learnings;
 pub mod repo_scope;
+pub mod sensitive;
 pub mod sqlite_learnings;
 pub mod sqlite_vector_store;
 pub mod symbols;

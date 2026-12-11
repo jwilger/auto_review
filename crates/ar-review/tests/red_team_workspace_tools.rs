@@ -15,10 +15,10 @@
 //!   style linear matching, so this MUST complete in milliseconds.
 //! - Search inside a directory that contains a binary file: must
 //!   skip silently rather than emit garbage findings or panic.
-//! - `read_file(".git/config")` on a workspace prepared from a clone
-//!   URL: the clone remote (whose URL carries the bot credential in
-//!   production) is removed after checkout, so the tool returns no
-//!   `[remote "origin"]` section, `url =` entry or `://user@` URL (T5).
+//! - Credential-like paths are denied to read and search, including
+//!   symlink aliases, and skipped during recursive search (T4a).
+//! - Prepared workspaces have no clone remote in `.git/config` after
+//!   checkout. The workspace tools also deny access to that file (T4a, T5).
 //! - The merge-base fetch sequence (base, previously reviewed commit,
 //!   deepening rounds) run with a credentialed clone URL, succeeding or
 //!   failing: no file under `.git` keeps the credential (T5).
@@ -29,6 +29,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use tempfile::tempdir;
+
+const WORKSPACE_CREDENTIAL_SENTINEL: &str = "synthetic_workspace_marker";
 
 /// Stands in for the bot credential production puts in the clone URL's
 /// userinfo. `file://` URLs accept userinfo with a `localhost` host, so the
@@ -60,6 +63,142 @@ fn write(dir: &Path, rel: &str, body: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(&path_buf, body).unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "these fixtures are integration tests"
+)]
+#[expect(clippy::expect_used, reason = "fixture errors should fail at setup")]
+fn credential_reads_are_denied_and_source_reads_still_work() {
+    let dir = tempdir().expect("workspace");
+    for path in [
+        ".env",
+        "config/.env.production",
+        ".ENV",
+        "deploy/id_rsa",
+        "certs/server.pem",
+        ".npmrc",
+        ".netrc",
+        "credentials.json",
+        "prod.tfvars",
+        "terraform.tfstate",
+        ".aws/credentials",
+        ".git/config",
+        "./.git/config",
+        "sub/.git/HEAD",
+    ] {
+        write(dir.path(), path, WORKSPACE_CREDENTIAL_SENTINEL);
+        let result = read_file(dir.path(), path, None, None, 128);
+        assert!(
+            matches!(result, Err(WorkspaceToolError::Denied(denied)) if denied == path),
+            "expected credential-path denial for {path}"
+        );
+    }
+    for path in [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.dist",
+        "id_rsa.pub",
+        ".gitignore",
+        "src/git.rs",
+        "src/lib.rs",
+    ] {
+        write(dir.path(), path, "sample\n");
+        let result = read_file(dir.path(), path, None, None, 128).expect("allowed path");
+        assert_eq!(result.content, "sample\n", "content for {path}");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "these fixtures are integration tests"
+)]
+#[expect(clippy::expect_used, reason = "fixture errors should fail at setup")]
+fn credential_symlinks_are_denied_in_both_directions() {
+    let dir = tempdir().expect("workspace");
+    write(dir.path(), ".env", WORKSPACE_CREDENTIAL_SENTINEL);
+    write(dir.path(), ".git/config", WORKSPACE_CREDENTIAL_SENTINEL);
+    write(dir.path(), "sample.txt", "sample");
+    for (alias, target) in [
+        ("notes.txt", ".env"),
+        ("link", ".git/config"),
+        (".netrc", "sample.txt"),
+    ] {
+        symlink(target, dir.path().join(alias)).expect("create internal symlink");
+        assert!(
+            matches!(read_file(dir.path(), alias, None, None, 128),
+                Err(WorkspaceToolError::Denied(denied)) if denied == alias),
+            "expected read denial for {alias}"
+        );
+        assert!(
+            matches!(search(dir.path(), "sample", Some(alias), 8),
+                Err(WorkspaceToolError::Denied(denied)) if denied == alias),
+            "expected search denial for {alias}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "these fixtures are integration tests"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture and search errors should fail with context"
+)]
+fn credential_searches_deny_explicit_paths() {
+    let dir = tempdir().expect("workspace");
+    for path in ["config/.env", ".git/config", ".aws/credentials"] {
+        write(dir.path(), path, WORKSPACE_CREDENTIAL_SENTINEL);
+    }
+    for path in ["config/.env", ".git/config", ".aws"] {
+        assert!(
+            matches!(search(dir.path(), WORKSPACE_CREDENTIAL_SENTINEL, Some(path), 8),
+                Err(WorkspaceToolError::Denied(denied)) if denied == path),
+            "expected search denial for {path}"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "these fixtures are integration tests"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture and search errors should fail with context"
+)]
+fn credential_searches_skip_paths_in_recursive_and_explicit_directory_walks() {
+    let dir = tempdir().expect("workspace parent");
+    let workspace = dir.path().join("workspace");
+    for path in [
+        "config/.env",
+        "config/.AWS/sample.txt",
+        "config/.docker/config.json",
+        "config/terraform.tfstate.d/hidden.rs",
+        "config/.env.example",
+        "config/lib.rs",
+    ] {
+        write(&workspace, path, WORKSPACE_CREDENTIAL_SENTINEL);
+    }
+    let alias = dir.path().join("workspace-alias");
+    symlink(&workspace, &alias).expect("workspace alias");
+    for (root, path) in [
+        (&workspace, None),
+        (&workspace, Some("config")),
+        (&alias, Some("config")),
+    ] {
+        let hits = search(root, WORKSPACE_CREDENTIAL_SENTINEL, path, 16).expect("search");
+        let mut paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["config/.env.example", "config/lib.rs"]);
+    }
 }
 
 #[test]
@@ -325,7 +464,7 @@ fn fixture_git(dir: &Path, args: &[&str]) -> String {
     clippy::unwrap_used,
     reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
 )]
-async fn read_file_on_prepared_workspace_git_config_exposes_no_clone_url() {
+async fn prepared_workspace_removes_clone_url_and_denies_git_config_reads() {
     let fixture = tempfile::tempdir().unwrap();
     let src = fixture.path().join("src");
     let bare = fixture.path().join("bare.git");
@@ -369,10 +508,7 @@ async fn read_file_on_prepared_workspace_git_config_exposes_no_clone_url() {
     .await
     .unwrap();
 
-    let seen = match read_file(workspace.path(), ".git/config", None, None, 64 * 1024) {
-        Ok(content) => content.content,
-        Err(err) => err.to_string(),
-    };
+    let seen = fs::read_to_string(workspace.path().join(".git/config")).unwrap();
     let userinfo_url = regex::Regex::new(r"://[^/@\s]+@").unwrap();
     assert!(
         !seen.contains("[remote \"origin\"]"),
@@ -386,6 +522,10 @@ async fn read_file_on_prepared_workspace_git_config_exposes_no_clone_url() {
         !userinfo_url.is_match(&seen),
         "a URL with userinfo leaked into .git/config:\n{seen}"
     );
+    assert!(matches!(
+        read_file(workspace.path(), ".git/config", None, None, 128),
+        Err(WorkspaceToolError::Denied(path)) if path == ".git/config"
+    ));
 }
 
 /// Commit everything in `dir` with a fixed fixture identity; return the SHA.
@@ -501,7 +641,7 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// No file under the workspace's `.git` (config, `FETCH_HEAD`, reflogs,
 /// `shallow`, packed refs, leftover locks) holds the clone credential, and
-/// `read_file(".git/config")` shows no remote URL.
+/// the on-disk config has no remote URL.
 #[expect(
     clippy::unwrap_used,
     reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
@@ -519,10 +659,7 @@ fn assert_no_clone_credential_in_git_dir(workspace: &Path) {
             String::from_utf8_lossy(&bytes)
         );
     }
-    let seen = match read_file(workspace, ".git/config", None, None, 64 * 1024) {
-        Ok(content) => content.content,
-        Err(err) => err.to_string(),
-    };
+    let seen = fs::read_to_string(workspace.join(".git/config")).unwrap();
     assert!(
         !seen.contains("[remote \"origin\"]") && !seen.contains("url ="),
         "a remote leaked into .git/config:\n{seen}"

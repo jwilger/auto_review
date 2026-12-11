@@ -292,8 +292,12 @@ In practice:
   checks against the diff and read-only workspace context.
 - **Merge or approve.** No write capability beyond posting reviews
   and inline comments.
-- **See secrets in your environment.** The bot reads only what's
-  in your PR's diff and your repo's tracked files.
+- **See secrets in your environment.** Review models receive the PR diff
+  and selected workspace context. Workspace reads, search, and indexing
+  skip credential-like paths such as `.git/config`, `.env`, and private
+  keys. Environment templates such as `.env.example` remain readable.
+  Secrets committed to an ordinary file or included in a PR diff can
+  still reach the review model.
 
 If you want the bot to run a *test suite* against your PR, the
 operator needs to wire CI separately — auto_review is a code
