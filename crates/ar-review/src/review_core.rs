@@ -27,8 +27,8 @@ pub type ReviewUsageEntry = (ModelTier, String, String, u32, u32);
 /// Shared sink the usage collector closure appends to.
 type UsageLog = Arc<Mutex<Vec<ReviewUsageEntry>>>;
 
-/// All inputs to [`run_review_core`]. The diff is already filtered and
-/// capped and the prior discussion is already rendered; the core does
+/// All inputs to [`run_review_core`]. The diff is already filtered for credential and
+/// ignored paths and capped and the prior discussion is already rendered; the core does
 /// no host I/O.
 #[expect(
     clippy::exhaustive_structs,
@@ -44,7 +44,7 @@ type UsageLog = Arc<Mutex<Vec<ReviewUsageEntry>>>;
 pub struct ReviewCoreArgs<'args> {
     /// Paths the change touches; findings outside them are dropped.
     pub changed_files: &'args [String],
-    /// Unified diff, already filtered for ignored paths and capped.
+    /// Unified diff, already filtered for credential and ignored paths and capped.
     pub diff: &'args str,
     /// Per-run nonce for the untrusted-data fences in the review prompt;
     /// the caller shares it with any other prompt it fences in the same run.

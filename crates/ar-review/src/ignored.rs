@@ -6,9 +6,14 @@
 //! break the whole filter.
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeSet;
 use ar_forge::ChangedFile;
+use ar_index::sensitive::is_credential_path;
 use core::iter;
 use globset::{Glob, GlobSet, GlobSetBuilder};
+
+/// Fixed placeholder for one withheld file section.
+pub const CREDENTIAL_HUNKS_WITHHELD: &str = "[contents withheld: credential-like path]";
 
 /// Compile a list of glob patterns into a [`GlobSet`]. Patterns that fail
 /// to compile are dropped with a warning log; the resulting matcher
@@ -72,6 +77,12 @@ pub fn filter_diff_paths(diff: &str, ignored: &GlobSet) -> String {
         }
     }
 
+    append_ignored_note(&mut out, omitted);
+    out
+}
+
+/// Record the count from configured ignore globs after rendering the surviving files.
+fn append_ignored_note(out: &mut String, omitted: usize) {
     if omitted > 0 {
         #[expect(
             clippy::format_push_string,
@@ -82,7 +93,141 @@ pub fn filter_diff_paths(diff: &str, ignored: &GlobSet) -> String {
             "\n[auto_review: omitted {omitted} file section(s) matching ignored_paths]\n"
         ));
     }
-    out
+}
+
+/// Replace credential-like file contents with a marker and return the
+/// sorted, deduplicated paths that triggered withholding.
+#[inline]
+#[must_use = "use the safe diff at model boundaries and the paths for the author notice"]
+pub fn withhold_credential_hunks(diff: &str) -> (String, Vec<String>) {
+    prepare_review_diff(diff, None)
+}
+
+/// Collect withheld paths before applying configured globs to the original paths.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn withhold_and_filter_diff_paths(
+    diff: &str,
+    ignored: &GlobSet,
+) -> (String, Vec<String>) {
+    prepare_review_diff(diff, Some(ignored))
+}
+
+/// Classify raw sections before rendering the diff with optional path pruning.
+fn prepare_review_diff(diff: &str, ignore_matcher: Option<&GlobSet>) -> (String, Vec<String>) {
+    let sections = split_diff_sections(diff);
+    if sections.is_empty() {
+        return (diff.to_owned(), Vec::new());
+    }
+
+    let ignored = ignore_matcher.filter(|matcher| !matcher.is_empty());
+    let mut output = String::with_capacity(diff.len());
+    if ignored.is_none() {
+        let section_bytes = sections.iter().map(|section| section.len()).sum::<usize>();
+        let preamble = diff
+            .get(..diff.len().saturating_sub(section_bytes))
+            .unwrap_or_default();
+        output.push_str(preamble);
+    }
+    let mut omitted: usize = 0;
+    let mut withheld = BTreeSet::new();
+    for section in sections {
+        let (header, rest) = section.split_once('\n').unwrap_or((section, ""));
+        let paths = credential_section_paths(header.trim_end_matches('\r'), rest);
+        let credential_like = !paths.is_empty();
+        withheld.extend(paths);
+
+        // The raw section can identify a rename target more precisely than
+        // its space-delimited diff header after the contents are withheld.
+        if ignored.is_some_and(|matcher| {
+            extract_diff_path(section).is_some_and(|path| matcher.is_match(path.as_ref()))
+        }) {
+            omitted = omitted.saturating_add(1);
+        } else if credential_like {
+            output.push_str(header);
+            output.push('\n');
+            output.push_str(CREDENTIAL_HUNKS_WITHHELD);
+            output.push('\n');
+        } else {
+            output.push_str(section);
+        }
+    }
+    append_ignored_note(&mut output, omitted);
+    (output, withheld.into_iter().collect())
+}
+
+/// Both sides matter when a credential file moves into or out of a safe path.
+/// Prefer explicit paths over the ambiguous space-separated header.
+fn credential_section_paths<'diff>(header: &'diff str, rest: &'diff str) -> Vec<String> {
+    let mut old = None;
+    let mut new = None;
+    for line in rest.lines().take_while(|line| {
+        !line.starts_with("@@") && *line != "GIT binary patch" && !line.starts_with("Binary files ")
+    }) {
+        if let Some(token) = line.strip_prefix("--- ") {
+            old = decode_credential_path(token.trim_end_matches('\t'), "a/");
+        } else if let Some(token) = line.strip_prefix("+++ ") {
+            new = decode_credential_path(token.trim_end_matches('\t'), "b/");
+            break;
+        } else if let Some(token) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            old = decode_credential_path(token, "");
+        } else if let Some(token) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            new = decode_credential_path(token, "");
+        } else {
+            // Other extended headers carry no file path.
+        }
+    }
+    if let Some((left, right)) = header
+        .strip_prefix("diff --git ")
+        .and_then(split_diff_header)
+    {
+        old = old.or_else(|| decode_credential_path(left, "a/"));
+        new = new.or_else(|| decode_credential_path(right, "b/"));
+    }
+    old.into_iter()
+        .chain(new)
+        .filter(|path| is_credential_path(path))
+        .map(Cow::into_owned)
+        .collect()
+}
+
+/// Split the two path tokens in a Git header when no extended headers supply
+/// the paths. An identical unquoted name can itself contain a separator.
+fn split_diff_header(header: &str) -> Option<(&str, &str)> {
+    if let Some((left, right)) = header.split_at_checked(header.len().div_euclid(2)) {
+        if left.strip_prefix("a/") == right.strip_prefix(" b/") && left.starts_with("a/") {
+            return Some((left, right.strip_prefix(' ')?));
+        }
+    }
+    if let Some((left, _)) = header.rsplit_once(" \"b/") {
+        return Some((left, header.strip_prefix(left)?.strip_prefix(' ')?));
+    }
+    if let Some((left_without_quote, _)) = header.split_once("\" b/") {
+        let (left, _) = header.split_at_checked(left_without_quote.len().saturating_add(1))?;
+        let right = header.strip_prefix(left)?.strip_prefix(' ')?;
+        return Some((left, right));
+    }
+    let (left, _) = header.rsplit_once(" b/")?;
+    Some((left, header.strip_prefix(left)?.strip_prefix(' ')?))
+}
+
+/// Apply the policy even when Git quotes a non-UTF-8 name component.
+fn decode_credential_path<'path>(token: &'path str, prefix: &str) -> Option<Cow<'path, str>> {
+    if let Some(quoted) = token.strip_prefix('"') {
+        let value = quoted.strip_suffix('"')?.strip_prefix(prefix)?;
+        let decoded = decode_quoted_bytes(value)?;
+        Some(Cow::Owned(String::from_utf8_lossy(&decoded).into_owned()))
+    } else {
+        decode_path(token, prefix)
+    }
 }
 
 /// Return the new-side filenames named by each per-file diff section.
@@ -142,26 +287,8 @@ pub fn extract_diff_path(section: &str) -> Option<Cow<'_, str>> {
             };
         }
     }
-    // Pure mode changes lack ---/+++ markers. Prefer identical paths for
-    // unquoted headers: a path can itself contain the apparent ` b/` separator.
-    if let Some(path) = header
-        .split_at_checked(header.len().div_euclid(2))
-        .and_then(|(preimage, postimage)| {
-            let path = preimage.strip_prefix("a/")?;
-            (postimage.strip_prefix(" b/") == Some(path)).then_some(path)
-        })
-    {
-        return Some(Cow::Borrowed(path));
-    }
-    let token = header
-        .rsplit_once(" \"b/")
-        .or_else(|| header.rsplit_once(" b/"))?
-        .1;
-    if header.ends_with('"') {
-        decode_quoted(token.strip_suffix('"')?).map(Cow::Owned)
-    } else {
-        Some(Cow::Borrowed(token))
-    }
+    let (_, token) = split_diff_header(header)?;
+    decode_path(token, "b/")
 }
 
 /// Whether paired Git extended headers prove a rename or mode change.
@@ -219,6 +346,11 @@ fn decode_path<'path>(token: &'path str, prefix: &str) -> Option<Cow<'path, str>
 
 /// Decode Git's C-style path escapes, including octal-encoded UTF-8 bytes.
 fn decode_quoted(value: &str) -> Option<String> {
+    String::from_utf8(decode_quoted_bytes(value)?).ok()
+}
+
+/// Return the raw bytes in a Git C-quoted path.
+fn decode_quoted_bytes(value: &str) -> Option<Vec<u8>> {
     let mut bytes = value.bytes();
     let mut decoded = Vec::with_capacity(value.len());
     while let Some(byte) = bytes.next() {
@@ -244,7 +376,7 @@ fn decode_quoted(value: &str) -> Option<String> {
         };
         decoded.push(unescaped);
     }
-    String::from_utf8(decoded).ok()
+    Some(decoded)
 }
 
 /// Convert one validated octal byte digit.
@@ -268,6 +400,42 @@ mod tests {
             patch: None,
             previous_filename: None,
         }
+    }
+
+    #[test]
+    fn withholds_both_paths_of_a_rename_without_touching_a_template() {
+        let moved = "diff --git a/.env b/keys/private.pem\n\
+                     similarity index 77%\n\
+                     rename from .env\nrename to keys/private.pem\n\
+                     --- a/.env\n+++ b/keys/private.pem\n\
+                     @@ -1 +1 @@\n-DUMMY_OLD_VALUE\n+DUMMY_NEW_VALUE\n";
+        let template = "diff --git a/.env.template b/.env.template\n\
+                        --- a/.env.template\n+++ b/.env.template\n\
+                        @@ -1 +1 @@\n-old\n+++ b/.env\n";
+        let input = format!("banner\n{moved}{template}");
+        let (safe, withheld) = withhold_credential_hunks(&input);
+
+        assert_eq!(
+            safe,
+            format!(
+                "banner\ndiff --git a/.env b/keys/private.pem\n{CREDENTIAL_HUNKS_WITHHELD}\n{template}"
+            )
+        );
+        assert_eq!(withheld, [".env", "keys/private.pem"]);
+    }
+
+    #[test]
+    fn withholds_quoted_deleted_paths_and_header_only_sections() {
+        let diff = "diff --git \"a/dir\\377/.env\" \"b/dir\\377/.env\"\n\
+                    --- \"a/dir\\377/.env\"\n+++ /dev/null\n\
+                    @@ -1 +0,0 @@\n-DUMMY_DELETED_VALUE\n\
+                    diff --git a/foo b/part/.env b/foo b/part/.env\n\
+                    GIT binary patch\nliteral 8\nDUMMY_BINARY_VALUE";
+        let (safe, withheld) = withhold_credential_hunks(diff);
+
+        assert_eq!(safe.matches(CREDENTIAL_HUNKS_WITHHELD).count(), 2);
+        assert!(!safe.contains("DUMMY_"));
+        assert_eq!(withheld, ["dir\u{fffd}/.env", "foo b/part/.env"]);
     }
 
     #[test]

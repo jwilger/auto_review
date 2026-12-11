@@ -17,6 +17,7 @@ use ar_prompts::ReviewOutput;
 use ar_prompts::{
     fence_nonce, process_nonce_salt, render_review_prompt, system_prompt, ReviewPromptInputs,
 };
+use ar_review::ignored::withhold_credential_hunks;
 use ar_review::{generate_with_self_heal, verify_findings, HealConfig};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -545,12 +546,13 @@ async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> Fixtur
     };
 
     let nonce = fence_nonce(&fixture.name, process_nonce_salt());
+    let (safe_diff, _) = withhold_credential_hunks(&fixture.diff);
     let prompt = render_review_prompt(&ReviewPromptInputs {
         repo_full_name: &fixture.repo_full_name,
         pr_number: fixture.pr_number,
         pr_title: &fixture.pr_title,
         pr_body: &fixture.pr_body,
-        diff: &fixture.diff,
+        diff: &safe_diff,
         changed_files: &fixture.changed_files,
         previous_review_sha: None,
         guidelines: &fixture.guidelines,
@@ -577,7 +579,7 @@ async fn run_one(path: &Path, llm: &LlmRouter, verifier_enabled: bool) -> Fixtur
     let findings_initial = initial.findings.len();
 
     let scored_output = if verifier_enabled {
-        match verify_findings(llm, initial, &fixture.diff).await {
+        match verify_findings(llm, initial, &safe_diff).await {
             Ok(output) => output,
             Err(err) => {
                 return FixtureResult {

@@ -6,7 +6,7 @@ use crate::config::PrMetadataCheck;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::host::ReviewHost;
-use crate::ignored::{filter_changed_files, filter_diff_paths};
+use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{finding_to_comment, map_review_with_evidence};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
@@ -760,17 +760,31 @@ async fn strip_override_marker_after_clean_approval(args: &ReviewArgs<'_>, event
     }
 }
 
-/// The full PR diff (override or host), with ignored paths removed.
+/// The full PR diff (override or host), before prompt filtering.
 async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> {
-    let raw_diff = match args.diff_override {
-        Some(override_diff) => override_diff.to_owned(),
-        None => {
-            args.host
-                .get_pr_diff(args.owner, args.repo, args.pr_number)
-                .await?
-        }
-    };
-    Ok(filter_diff_paths(&raw_diff, args.ignored_paths))
+    match args.diff_override {
+        Some(override_diff) => Ok(override_diff.to_owned()),
+        None => Ok(args
+            .host
+            .get_pr_diff(args.owner, args.repo, args.pr_number)
+            .await?),
+    }
+}
+
+/// Render only file names in an indented Markdown code block. Escaping
+/// controls prevents a file name from opening a new Markdown block.
+fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    body.push_str("\n\nAuto-review withheld contents for the credential-like paths below. Please confirm that no secrets are committed.\n\n");
+    for path in paths {
+        body.push_str("    ");
+        body.extend(path.chars().flat_map(char::escape_debug));
+        body.push('\n');
+    }
 }
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
@@ -921,8 +935,14 @@ pub async fn review_pull_request_with_workspace(
     );
     let (llm, usage) = router_with_usage_log(args.llm);
 
-    let full_diff = full_review_diff(&args).await?;
-    let pruned_increment = increment.map(|delta| filter_diff_paths(delta, args.ignored_paths));
+    let raw_diff = full_review_diff(&args).await?;
+    let (full_diff, mut withheld_paths) =
+        withhold_and_filter_diff_paths(&raw_diff, args.ignored_paths);
+    let pruned_increment = increment.map(|delta| {
+        let (safe_delta, paths) = withhold_and_filter_diff_paths(delta, args.ignored_paths);
+        withheld_paths.extend(paths);
+        safe_delta
+    });
     let diff = cap_diff(&full_diff, DEFAULT_MAX_DIFF_BYTES);
     if diff.len() < full_diff.len() {
         tracing::info!(
@@ -982,6 +1002,7 @@ pub async fn review_pull_request_with_workspace(
         &thread_status,
     );
     record_comparison(&args, workspace, &mut req);
+    append_withheld_paths(&mut req.body, withheld_paths);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
         append_pre_merge_checks(&mut req.body, &validation);
@@ -1471,6 +1492,108 @@ mod tests {
         let posted = host.posted_reviews.lock().unwrap();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].commit_id, "abc123");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn review_withholds_credential_diffs_from_model_requests_and_lists_paths() {
+        let full = "diff --git a/.env b/.env\n\
+                    --- /dev/null\n+++ b/.env\n\
+                    @@ -0,0 +1 @@\n+DUMMY_DOTENV_VALUE\n\
+                    diff --git a/keys/review.pem b/keys/review.pem\n\
+                    --- /dev/null\n+++ b/keys/review.pem\n\
+                    @@ -0,0 +1 @@\n+DUMMY_IGNORED_CERT_VALUE\n\
+                    diff --git a/.env.example b/.env.example\n\
+                    --- /dev/null\n+++ b/.env.example\n\
+                    @@ -0,0 +1 @@\n+TEMPLATE_VALUE\n";
+        let increment = "diff --git a/deploy/.ENV b/docs safe b/file.txt\n\
+                         rename from deploy/.ENV\nrename to docs safe b/file.txt\n\
+                         --- a/deploy/.ENV\n+++ b/docs safe b/file.txt\n\
+                         @@ -1 +1 @@\n-DUMMY_RENAMED_ENV_VALUE\n+replaced\n";
+        let host = FakeReviewHost::default();
+        let reasoner = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"template added","findings":[{"path":".env.example","line_start":1,"side":"new","severity":"note","title":"Template example","message":"Review this example.","category":"correctness"}]}"#,
+        ]));
+        let verifier = Arc::new(CannedProvider::new(vec![
+            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"ok"}]}"#,
+        ]));
+        let verifier_provider = Arc::clone(&verifier);
+        let llm = router_with(Arc::clone(&reasoner)).with(ModelTier::Cheap, verifier_provider);
+        let ignored = crate::build_glob_set(&["keys/**".to_owned(), "docs safe b/**".to_owned()]);
+        let changed_files = [".env", ".env.example", "keys/review.pem"].map(|path| ChangedFile {
+            filename: path.to_owned(),
+            status: "added".to_owned(),
+            additions: 1,
+            deletions: 0,
+            changes: 1,
+            patch: None,
+            previous_filename: None,
+        });
+
+        let outcome = review_pull_request_with_increment(
+            ReviewArgs {
+                host: &host,
+                llm: &llm,
+                owner: "owner",
+                repo: "repo",
+                pr_number: 7,
+                head_sha: "head",
+                base_ref: &test_base_ref(),
+                pr_title: "Add an environment template",
+                pr_body: "A fixture for credential-path filtering.",
+                ignored_paths: &ignored,
+                guidelines: "",
+                repo_context: "",
+                changed_files_override: Some(&changed_files),
+                diff_override: Some(full),
+                previous_review_sha: Some("previous"),
+                verify_mode: VerifyMode::Simple,
+                workspace_path: None,
+                min_severity: ReviewSeverity::Note,
+                pr_metadata_check: PrMetadataCheck {
+                    enabled: false,
+                    ..Default::default()
+                },
+            },
+            Some(increment),
+        )
+        .await
+        .expect("post provider-neutral review");
+
+        assert_eq!(outcome.review_id, 42);
+        assert_eq!(reasoner.seen_count(), 1);
+        assert_eq!(verifier.seen_count(), 1);
+        let generation = reasoner.prompt_transcript();
+        let verification = verifier.prompt_transcript();
+        for transcript in [&generation, &verification] {
+            assert!(
+                !transcript.contains("DUMMY_DOTENV_VALUE")
+                    && !transcript.contains("DUMMY_IGNORED_CERT_VALUE")
+                    && !transcript.contains("DUMMY_RENAMED_ENV_VALUE"),
+                "credential-file text reached a review model request"
+            );
+            assert!(transcript.contains("+TEMPLATE_VALUE"));
+            assert!(transcript.contains("[contents withheld: credential-like path]"));
+        }
+        assert!(
+            !generation.contains("diff --git a/deploy/.ENV b/docs safe b/file.txt"),
+            "withholding must preserve ignored_paths matching on the complete rename target"
+        );
+        assert_eq!(
+            generation
+                .matches("[contents withheld: credential-like path]")
+                .count(),
+            1
+        );
+        let posted = host.posted_reviews.into_inner().expect("recorded reviews");
+        let review = posted.first().expect("one review posted");
+        assert_eq!(review.event, ReviewEvent::Approved);
+        assert!(review
+            .body
+            .contains("Please confirm that no secrets are committed."));
+        for path in [".env", "deploy/.ENV", "keys/review.pem"] {
+            assert!(review.body.lines().any(|line| line.trim() == path));
+        }
     }
 
     #[expect(

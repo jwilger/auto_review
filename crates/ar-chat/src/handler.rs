@@ -25,6 +25,7 @@
 //!   called us in this case.
 
 use crate::command::ChatCommand;
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use ar_forge::{CreateReviewRequest, PullRequestSummary, ReviewComment, ReviewEvent, ReviewHost};
 use ar_index::{LearningSource, LearningsStore, RepoScope};
@@ -33,6 +34,9 @@ use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::{JobDispatcher, ReviewJob};
 use ar_review::config::RepoConfig;
+use ar_review::ignored::{
+    extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
+};
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
 use core::future::ready;
@@ -433,7 +437,8 @@ impl ChatHandler<'_> {
                 tracing::warn!(%error, "diff fetch for freeform reply failed");
                 String::new()
             });
-        let truncated = truncate_for_chat(&diff, FREEFORM_DIFF_CAP);
+        let (safe_diff, _) = withhold_credential_hunks(&diff);
+        let truncated = truncate_for_chat(&safe_diff, FREEFORM_DIFF_CAP);
 
         let user_prompt = build_freeform_user_prompt(&question_capped, &truncated);
         let req = CompleteRequest {
@@ -754,7 +759,8 @@ impl ChatHandler<'_> {
             self.post(ctx, &msg).await?;
             return Ok(());
         }
-        let truncated = truncate_for_chat(&diff, AUTOFIX_DIFF_CAP);
+        let (safe_diff, _) = withhold_credential_hunks(&diff);
+        let truncated = truncate_for_chat(&safe_diff, AUTOFIX_DIFF_CAP);
 
         let user_prompt = build_suggestion_user_prompt(kind, &truncated);
         let req = CompleteRequest {
@@ -791,7 +797,7 @@ impl ChatHandler<'_> {
         // didn't touch (looks like the bot is reviewing files at
         // random). Either failure mode is worse than dropping the
         // bad patch.
-        let diff_paths = paths_in_diff(&diff);
+        let diff_paths = paths_in_diff(&safe_diff);
         let raw_patch_count = parsed.patches.len();
         let patches: Vec<AutofixPatch> = parsed
             .patches
@@ -861,7 +867,8 @@ impl ChatHandler<'_> {
             .await?;
             return Ok(());
         }
-        let truncated = truncate_for_chat(&diff, AUTOFIX_DIFF_CAP);
+        let (safe_diff, _) = withhold_credential_hunks(&diff);
+        let truncated = truncate_for_chat(&safe_diff, AUTOFIX_DIFF_CAP);
 
         let user_prompt = build_tests_user_prompt(&truncated);
         let req = CompleteRequest {
@@ -1547,58 +1554,14 @@ fn longest_backtick_run(body: &str) -> usize {
     max
 }
 
-/// Extract every changed-file path from a unified diff. Accepts
-/// either the canonical `+++ b/<path>` header or the
-/// `diff --git a/<old> b/<new>` line that's always present even
-/// when downstream tooling strips the `+++` (e.g. some Forgejo
-/// proxies, or test fixtures that simplify the diff format).
-///
-/// Used as a defence-in-depth filter on LLM-emitted suggestion
-/// paths: a patch citing a path NOT in the diff is either a model
-/// hallucination or a rule-bypass attempt. Either way we drop it
-/// rather than post a comment on an unrelated file.
+/// Extract paths for inline suggestions from visible sections of the diff.
 fn paths_in_diff(diff: &str) -> HashSet<String> {
-    let mut paths = HashSet::new();
-    for line in diff.lines() {
-        // Quoted form for paths with spaces / special chars:
-        // `+++ "b/path with space"`. Strip the quotes before
-        // taking the path.
-        if let Some(rest) = line.strip_prefix("+++ \"b/") {
-            if let Some((path, _)) = rest.split_once('"') {
-                if !path.is_empty() {
-                    paths.insert(path.to_owned());
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("+++ b/") {
-            let path = rest.split_whitespace().next().unwrap_or("");
-            if !path.is_empty() {
-                paths.insert(path.to_owned());
-            }
-        } else {
-            let Some(rest) = line.strip_prefix("diff --git ") else {
-                continue;
-            };
-            // Format: `a/<old-path> b/<new-path>`. Take the new
-            // (`b/`) path since that's what suggestion comments
-            // anchor on. Quoted form: `"a/old" "b/new"` — split
-            // on `" "b/"` to land inside the second quoted span.
-            if let Some(b_part) = rest.split("\"b/").nth(1) {
-                if let Some((path, _)) = b_part.split_once('"') {
-                    if !path.is_empty() {
-                        paths.insert(path.to_owned());
-                        continue;
-                    }
-                }
-            }
-            if let Some(b_part) = rest.split(" b/").nth(1) {
-                let path = b_part.split_whitespace().next().unwrap_or("");
-                if !path.is_empty() {
-                    paths.insert(path.to_owned());
-                }
-            }
-        }
-    }
-    paths
+    split_diff_sections(diff)
+        .into_iter()
+        .filter(|section| section.lines().nth(1) != Some(CREDENTIAL_HUNKS_WITHHELD))
+        .filter_map(extract_diff_path)
+        .map(Cow::into_owned)
+        .collect()
 }
 
 /// Cap `diff` at `max_bytes` with a `[diff truncated]` marker.
@@ -1703,6 +1666,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingReviewHost {
         comments: Mutex<Vec<(String, String, u64, String)>>,
+        diff: Option<&'static str>,
     }
 
     #[async_trait]
@@ -1746,7 +1710,10 @@ mod tests {
             _repo: &str,
             _pr_number: u64,
         ) -> Result<String, ar_forge::HostError> {
-            Ok("diff --git a/src/lib.rs b/src/lib.rs\n+fn added() {}\n".to_owned())
+            Ok(self
+                .diff
+                .unwrap_or("diff --git a/src/lib.rs b/src/lib.rs\n+fn added() {}\n")
+                .to_owned())
         }
 
         async fn get_pull_request(
@@ -1887,6 +1854,33 @@ mod tests {
             clippy::unimplemented,
             reason = "the tests never ask this fake for this capability; reaching it is a test failure"
         )]
+        async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+            unimplemented!()
+        }
+    }
+
+    /// Records every request made by a chat assist.
+    #[derive(Default)]
+    struct RecordingAssistProvider {
+        /// Captured completion requests across chat routes.
+        requests: Mutex<Vec<CompleteRequest>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RecordingAssistProvider {
+        async fn complete(&self, req: CompleteRequest) -> Result<CompleteResponse, LlmError> {
+            self.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req);
+            Ok(CompleteResponse {
+                content: r#"{"patches":[],"scaffolds":[]}"#.to_owned(),
+                input_tokens: 0,
+                output_tokens: 0,
+            })
+        }
+
+        #[expect(clippy::unimplemented, reason = "chat assists only call completions")]
         async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
             unimplemented!()
         }
@@ -2324,6 +2318,56 @@ mod tests {
             .handle(ctx(), ChatCommand::ReReview)
             .await
             .expect("ok");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn chat_assists_withhold_credential_diffs_from_model_requests() {
+        let host = RecordingReviewHost {
+            diff: Some(
+                "diff --git a/.env b/.env\n\
+                 --- /dev/null\n+++ b/.env\n\
+                 @@ -0,0 +1 @@\n+DUMMY_CHAT_DOTENV_VALUE\n\
+                 diff --git a/.env.example b/.env.example\n\
+                 --- /dev/null\n+++ b/.env.example\n\
+                 @@ -0,0 +1 @@\n+TEMPLATE_VALUE\n",
+            ),
+            ..Default::default()
+        };
+        let provider = Arc::new(RecordingAssistProvider::default());
+        let cheap = Arc::clone(&provider);
+        let router = Router::new().with(ModelTier::Cheap, cheap);
+        let learnings = InMemoryLearningsStore::new();
+        let handler = ChatHandler {
+            host: &host,
+            llm: &router,
+            learnings: &learnings,
+            dispatcher: None,
+        };
+
+        for command in [
+            ChatCommand::Freeform("What changed?".to_owned()),
+            ChatCommand::Autofix,
+            ChatCommand::TestScaffolds,
+        ] {
+            handler.handle(ctx(), command).await.expect("chat assist");
+        }
+
+        let requests = provider.requests.lock().expect("recorded model requests");
+        let mut diff_requests: usize = 0;
+        for message in requests.iter().flat_map(|req| &req.messages) {
+            assert!(
+                !message.content.contains("DUMMY_CHAT_DOTENV_VALUE"),
+                "credential-file text reached a chat model request"
+            );
+            if message.content.contains("+TEMPLATE_VALUE") {
+                diff_requests = diff_requests.saturating_add(1);
+                assert!(message
+                    .content
+                    .contains("[contents withheld: credential-like path]"));
+            }
+        }
+        assert_eq!(diff_requests, 3);
     }
 
     #[tokio::test]

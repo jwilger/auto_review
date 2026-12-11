@@ -288,13 +288,15 @@ In practice:
   checks against the diff and read-only workspace context.
 - **Merge or approve.** No write capability beyond posting reviews
   and inline comments.
-- **See secrets in your environment.** Review models receive the PR diff
-  and selected workspace context. Workspace reads, search, and indexing
-  skip credential-like paths such as `.git/config`, `.env`, and private
-  keys. Environment templates such as `.env.example` remain readable
-  when both the requested path and resolved target pass the policy.
-  Secrets committed to an ordinary file or included in a PR diff can
-  still reach the review model.
+- **Read credential-like files.** Review and chat replace diff contents
+  for credential-like paths such as `.env` and private keys with
+  `[contents withheld: credential-like path]`. This applies on Forgejo and
+  GitHub, including when a file moves into or out of such a path. The posted
+  review lists the paths and asks the author to confirm that no secrets are
+  committed. This note has no effect on approval. Workspace reads, search,
+  and indexing also skip credential-like paths. Environment templates
+  such as `.env.example` remain reviewable. Secrets in ordinary files or
+  pasted into PR discussions can still reach a model.
 
 If you want the bot to run a *test suite* against your PR, the
 operator needs to wire CI separately — auto_review is a code
