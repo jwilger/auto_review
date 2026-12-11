@@ -331,8 +331,9 @@ Recursive search and indexing skip matching entries before reading them.
 Review generation, verification, context embedding, and chat assists replace
 each matching diff section's contents before building model requests,
 including changes with a matching old path. The review lists withheld paths
-before any ignored-path filtering can hide them from the author. The note
-leaves the review event unchanged. Environment templates and public SSH keys
+before any ignored-path filtering can hide them from the author, and marks
+when the review size limit omits additional paths. The note leaves the review
+event unchanged. Environment templates and public SSH keys
 are allowed outside credential directories.
 _Verification:_ Workspace red-team tests cover denied paths, symlink aliases,
 recursive search, and allowed files. Verifier and index tests cover denial

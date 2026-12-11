@@ -15,6 +15,9 @@ use core::fmt::Write as _;
 /// holding any reasonable summary + walkthrough + mermaid block.
 const REVIEW_BODY_MAX_BYTES: usize = 32 * 1024;
 
+/// Leave room in the rendered body for the verdict and findings.
+const WITHHELD_PATH_NOTICE_MAX_BYTES: usize = 4_096;
+
 /// Cap on the `message` text inlined into each review comment's
 /// body. The review JSON schema enforces minLength=1 but no max,
 /// so a misbehaving LLM could emit multi-KB-per-finding messages.
@@ -68,6 +71,7 @@ pub fn map_review(
         metadata_blocks,
         &[],
         &ThreadStatus::default(),
+        Vec::new(),
     )
 }
 
@@ -82,6 +86,7 @@ pub(super) fn map_review_with_evidence(
     metadata_blocks: bool,
     uncertain: &[ReviewFinding],
     threads: &ThreadStatus,
+    withheld_paths: Vec<String>,
 ) -> CreateReviewRequest {
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
@@ -128,6 +133,7 @@ pub(super) fn map_review_with_evidence(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );
     threads.append_reasons(&mut summary);
+    append_withheld_paths(&mut summary, withheld_paths);
     append_summary_findings(
         &mut summary,
         "File-level blockers",
@@ -180,6 +186,7 @@ fn append_summary_findings(
 /// Render the top-level review body: summary, walkthrough and Mermaid
 /// sections, capped at [`REVIEW_BODY_MAX_BYTES`].
 fn render_body(out: &ReviewOutput, mut body: String) -> String {
+    const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
     if !out.walkthrough.is_empty() {
         body.push_str("\n\n## Walkthrough\n\n");
         body.push_str(&out.walkthrough);
@@ -190,14 +197,35 @@ fn render_body(out: &ReviewOutput, mut body: String) -> String {
         body.push_str("\n```");
     }
     if body.len() > REVIEW_BODY_MAX_BYTES {
-        let mut truncated = char_boundary_prefix(&body, REVIEW_BODY_MAX_BYTES).to_owned();
-        if !truncated.ends_with('\n') {
-            truncated.push('\n');
-        }
-        truncated.push_str("\n[review body truncated]\n");
-        body = truncated;
+        let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
+        let prefix_bytes = char_boundary_prefix(&body, prefix_budget).len();
+        body.truncate(prefix_bytes);
+        body.push_str(TRUNCATION_NOTE);
     }
     body
+}
+
+/// Add a bounded notice before model Markdown so a fenced block cannot hide it.
+fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
+    const OMITTED_PATHS: &str = "\n[additional credential-like paths omitted]\n";
+    if paths.is_empty() {
+        return;
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let mut notice = String::from("\n\nAuto-review withheld contents for the credential-like paths below. Please confirm that no secrets are committed.\n\n");
+    for path in paths {
+        let line = format!("    {}\n", path.escape_debug());
+        let line_capacity = WITHHELD_PATH_NOTICE_MAX_BYTES
+            .saturating_sub(notice.len())
+            .saturating_sub(OMITTED_PATHS.len());
+        if line.len() > line_capacity {
+            notice.push_str(OMITTED_PATHS);
+            break;
+        }
+        notice.push_str(&line);
+    }
+    body.push_str(&notice);
 }
 
 /// Render one finding as an inline review comment on its first line.

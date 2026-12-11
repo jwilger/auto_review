@@ -293,7 +293,8 @@ In practice:
   `[contents withheld: credential-like path]`. This applies on Forgejo and
   GitHub, including when a file moves into or out of such a path. The posted
   review lists the paths and asks the author to confirm that no secrets are
-  committed. This note has no effect on approval. Workspace reads, search,
+  committed. The note indicates when the review size limit omits additional
+  paths. This note has no effect on approval. Workspace reads, search,
   and indexing also skip credential-like paths. Environment templates
   such as `.env.example` remain reviewable. Secrets in ordinary files or
   pasted into PR discussions can still reach a model.

@@ -771,22 +771,6 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
     }
 }
 
-/// Render only file names in an indented Markdown code block. Escaping
-/// controls prevents a file name from opening a new Markdown block.
-fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
-    if paths.is_empty() {
-        return;
-    }
-    paths.sort_unstable();
-    paths.dedup();
-    body.push_str("\n\nAuto-review withheld contents for the credential-like paths below. Please confirm that no secrets are committed.\n\n");
-    for path in paths {
-        body.push_str("    ");
-        body.extend(path.chars().flat_map(char::escape_debug));
-        body.push('\n');
-    }
-}
-
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
 async fn prior_discussion(args: &ReviewArgs<'_>) -> String {
@@ -1000,9 +984,9 @@ pub async fn review_pull_request_with_workspace(
         metadata_blocker.is_some(),
         &draft.uncertain,
         &thread_status,
+        withheld_paths,
     );
     record_comparison(&args, workspace, &mut req);
-    append_withheld_paths(&mut req.body, withheld_paths);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
         append_pre_merge_checks(&mut req.body, &validation);
@@ -1594,6 +1578,84 @@ mod tests {
         for path in [".env", "deploy/.ENV", "keys/review.pem"] {
             assert!(review.body.lines().any(|line| line.trim() == path));
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture failures report the named step")]
+    async fn review_bounds_withheld_path_notice_and_preserves_verdict() {
+        use core::fmt::Write as _;
+
+        let path_count: usize = 1_000;
+        let mut diff = String::new();
+        for index in (0..path_count).rev() {
+            let path = format!("fixtures/credential-file-with-long-name-{index:04}.pem");
+            writeln!(diff, "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+FIXTURE")
+                .expect("write synthetic diff section");
+        }
+        let host = FakeReviewHost::default();
+        let response = json!({
+            "summary": "Credential fixture review",
+            "walkthrough": "Synthetic walkthrough.",
+            "mermaid": format!("graph TD\n{}", "A-->B\n".repeat(5_000)),
+            "findings": []
+        })
+        .to_string();
+        let llm = router_with(Arc::new(CannedProvider::new(vec![&response])));
+
+        review_pull_request(ReviewArgs {
+            host: &host,
+            llm: &llm,
+            owner: "owner",
+            repo: "repo",
+            pr_number: 7,
+            head_sha: "head",
+            base_ref: &test_base_ref(),
+            pr_title: "Add synthetic credential fixtures",
+            pr_body: "Exercise the credential-path notice budget.",
+            ignored_paths: &GlobSet::empty(),
+            guidelines: "",
+            repo_context: "",
+            changed_files_override: Some(&[]),
+            diff_override: Some(&diff),
+            previous_review_sha: None,
+            verify_mode: VerifyMode::Simple,
+            workspace_path: None,
+            min_severity: ReviewSeverity::Note,
+            pr_metadata_check: PrMetadataCheck {
+                enabled: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("post provider-neutral review");
+
+        let posted = host.posted_reviews.into_inner().expect("recorded reviews");
+        let review = posted.first().expect("one review posted");
+        assert_eq!(review.event, ReviewEvent::Approved);
+        assert!(review.body.starts_with("**Approved**"));
+        assert!(
+            review.body.len() <= 32 * 1024,
+            "review body exceeded 32 KiB: {} bytes",
+            review.body.len()
+        );
+        assert!(review.body.contains("[review body truncated]"));
+        let (before_walkthrough, _) = review
+            .body
+            .split_once("## Walkthrough")
+            .expect("posted walkthrough");
+        assert!(
+            before_walkthrough.contains("Please confirm that no secrets are committed."),
+            "the credential warning must appear before any model-generated Markdown"
+        );
+        assert!(review
+            .body
+            .contains("fixtures/credential-file-with-long-name-0000.pem"));
+        assert!(!review
+            .body
+            .contains("fixtures/credential-file-with-long-name-0999.pem"));
+        assert!(review
+            .body
+            .contains("additional credential-like paths omitted"));
     }
 
     #[expect(
