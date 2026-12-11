@@ -24,7 +24,7 @@ const SIGNATURE_HEADER: &str = "x-hub-signature-256";
 const EVENT_HEADER: &str = "x-github-event";
 /// Header carrying the delivery identifier used for deduplication.
 const DELIVERY_HEADER: &str = "x-github-delivery";
-/// Cap the input to the PR JSON decoder independently of Axum's body limit.
+/// Cap the input to PR and review-comment decoders independently of Axum's body limit.
 const MAX_PR_PAYLOAD_BYTES: usize = 1 << 20;
 /// Leave time to acknowledge the delivery within GitHub's 10-second deadline.
 const REPLY_PARENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,6 +236,12 @@ async fn handle_review_comment(
     body: &[u8],
     headers: &HeaderMap,
 ) -> Response {
+    if !pr_payload_fits_limit(body) {
+        return reject(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "review comment payload too large",
+        );
+    }
     let evt: PullRequestReviewCommentEvent = match serde_json::from_slice(body) {
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
@@ -304,8 +310,8 @@ async fn was_recorded(state: &AppState, headers: &HeaderMap) -> bool {
     }
 }
 
-/// Bound resource use before decoding the fixed-shape PR DTO. This function
-/// is modeled by the repository's `CodeQL` extension `github-pr-payload`.
+/// Bound resource use before decoding fixed-shape PR and review-comment DTOs.
+/// The repository's `CodeQL` extension `github-pr-payload` models this guard.
 fn pr_payload_fits_limit(body: &[u8]) -> bool {
     body.len() <= MAX_PR_PAYLOAD_BYTES
 }
@@ -767,6 +773,44 @@ mod tests {
         let app = build_router(AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps));
         let resp = app
             .oneshot(github_request("pull_request", &payload, Some(&signature)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(github.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Constructing and sending the GitHub webhook fixture must succeed"
+    )]
+    async fn github_review_comment_webhook_rejects_oversized_signed_payload() {
+        let github = MockServer::start().await;
+        let deps = github_deps(&github.uri(), Arc::new(NoOpDispatcher));
+        let comment_id: u64 = 124;
+        let parent_id: u64 = 123;
+        let mut payload = serde_json::to_vec(&serde_json::json!({
+            "action": "created",
+            "comment": {
+                "id": comment_id,
+                "in_reply_to_id": parent_id,
+                "body": "Can you explain this?",
+                "user": {"login": "alice", "type": "User"}
+            },
+            "pull_request": {"number": PR_NUMBER},
+            "repository": {"name": "r", "full_name": "o/r", "owner": {"login": "o", "type": "User"}},
+            "sender": {"login": "alice", "type": "User"},
+            "installation": {"id": INSTALLATION_ID}
+        })).unwrap();
+        payload.resize((1 << 20) + 1, b' ');
+        let signature = sign(&deps.webhook_secret, &payload);
+        let app = build_router(AppState::new("unused", Arc::new(NoOpDispatcher)).with_github(deps));
+        let resp = app
+            .oneshot(github_request(
+                "pull_request_review_comment",
+                &payload,
+                Some(&signature),
+            ))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
