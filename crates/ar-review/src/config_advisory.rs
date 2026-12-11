@@ -16,7 +16,7 @@ use serde::de::{
 /// as well as text so collections of empty values are bounded too.
 struct ExpansionBudget {
     /// Serde reports numeric values without their original spelling. A typed
-    /// string field can retain that entire spelling, at most the source size.
+    /// string field can retain that entire spelling, so use a token upper bound.
     numeric_bytes: usize,
     /// Remaining units, or None once exhausted.
     remaining: Option<usize>,
@@ -189,7 +189,15 @@ async fn append_validation(body: &mut String, name: &str, workspace: Option<&Pre
     // The source byte cap alone does not bound the owned tree created by
     // strict validation. Count each alias use before allocating that tree.
     let mut budget = ExpansionBudget {
-        numeric_bytes: yaml.len(),
+        // Numeric spellings cannot contain whitespace or a flow separator.
+        // A single token may be long, but many short numbers need little space.
+        numeric_bytes: yaml
+            .split([' ', '\t', '\r', '\n', ','])
+            .filter(|token| token.bytes().any(|byte| byte.is_ascii_digit()))
+            .map(str::len)
+            .max()
+            .unwrap_or_default()
+            .max(5), // -.inf and other special values have no digits.
         remaining: Some(1024 * 1024),
     };
     let checked = if yaml.contains('&') && yaml.contains('*') {
@@ -203,7 +211,7 @@ async fn append_validation(body: &mut String, name: &str, workspace: Option<&Pre
     match checked {
         Err(_) if budget.remaining.is_none() => {
             body.push_str(
-                "Strict validation skipped because expanded YAML exceeds the review limit.",
+                "Strict validation skipped because estimated expanded YAML exceeds the review limit.",
             );
         }
         Ok(_) => body.push_str("No strict validation problems."),

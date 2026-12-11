@@ -369,6 +369,11 @@ async fn review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is_too
                 "status": "added"
             },
             {
+                "filename": "docs/config-example.yml",
+                "previous_filename": ".auto_review.yaml",
+                "status": "copied"
+            },
+            {
                 "filename": "new_name.txt",
                 "previous_filename": "old_name.txt",
                 "status": "renamed",
@@ -397,6 +402,11 @@ async fn review_host_get_pr_diff_assembles_per_file_patches_when_the_diff_is_too
     assert!(
         diff.contains("diff --git a/old_name.txt b/new_name.txt\n") && diff.contains("+after\n"),
         "a renamed file keeps both paths: {diff}"
+    );
+    assert!(
+        diff.contains("copy from .auto_review.yaml\ncopy to docs/config-example.yml\n")
+            && !diff.contains("rename from .auto_review.yaml\n"),
+        "a copy keeps its source unchanged: {diff}"
     );
     Ok(())
 }

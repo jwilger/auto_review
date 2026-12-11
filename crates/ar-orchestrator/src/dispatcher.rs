@@ -1665,6 +1665,7 @@ mod tests {
 
     use crate::sqlite_history::SqliteReviewHistory;
 
+    use core::fmt::Write as _;
     use core::str::from_utf8;
 
     use std::collections::HashMap;
@@ -3877,6 +3878,60 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
 
+    async fn posted_yaml_review(yaml: &str) -> String {
+        let pr = pr_repo_with(
+            &[],
+            &[
+                (".auto_review.yaml", yaml),
+                ("src/lib.rs", "pub fn new() {}\n"),
+            ],
+            &[],
+        );
+        posted_config_change_review(&pr).await.body
+    }
+
+    #[tokio::test]
+    async fn review_reports_typo_among_many_short_numbers() {
+        let yaml = format!(
+            "# & and * in a comment\nenablde: false\nignored_paths: [{}]\n",
+            "1000,".repeat(512)
+        );
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("enablde"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_validates_only_complete_files_within_the_byte_limit() {
+        let mut yaml = format!("#{}\n", "x".repeat(64 * 1024 - 2));
+        let complete = posted_yaml_review(&yaml).await;
+        assert!(
+            complete.contains("No strict validation problems"),
+            "{complete}"
+        );
+
+        yaml.push('[');
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("65536-byte validation limit"), "{body}");
+        assert!(!body.contains("No strict validation problems"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn review_bounds_display_of_long_unknown_keys() {
+        let key = "\u{754c}".repeat(60);
+        let mut yaml = String::new();
+        let count: usize = 20;
+        for index in 0..count {
+            writeln!(yaml, "{index:02}{key}: true").unwrap();
+        }
+        let body = posted_yaml_review(&yaml).await;
+        assert!(
+            body.contains(&format!("00{}\u{2026}", "\u{754c}".repeat(52))),
+            "{body}"
+        );
+        assert!(body.contains("Additional unknown keys omitted"), "{body}");
+        assert!(!body.contains("19\u{754c}"), "{body}");
+    }
+
     #[tokio::test]
     async fn review_bounds_expanded_config_before_strict_validation() {
         assert_expansion_limited(&"x".repeat(16 * 1024)).await;
@@ -3889,22 +3944,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             "ignored_paths:\n  - &path {path}\n{}",
             "  - *path\n".repeat(64)
         );
-        let pr = pr_repo_with(
-            &[],
-            &[
-                (".auto_review.yaml", &yaml),
-                ("src/lib.rs", "pub fn new() {}\n"),
-            ],
-            &[],
-        );
-
-        let posted = posted_config_change_review(&pr).await;
-
-        assert!(
-            posted.body.contains("expanded YAML exceeds"),
-            "{}",
-            posted.body
-        );
+        let body = posted_yaml_review(&yaml).await;
+        assert!(body.contains("expanded YAML exceeds"), "{body}");
     }
 
     #[tokio::test]
