@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- release-prepare inserts generated release sections below this line -->
 
+## [1.8.3] - 2026-12-11
+
+### Fixed
+
+- *(deps)* refresh dependencies flagged by advisory CI (#315)
+- *(gateway)* answer inline review replies on draft PRs (#323)
+- *(review)* deny credential paths in workspace reads (#325)
+- *(chat)* restrict approvals to listed approvers
+
+### Other
+
+- *(lint)* localize ar-gateway lint expectations (#316)
+- *(lint)* require workspace lint inheritance (#319)
+
 ## [1.8.2] - 2026-12-06
 
 ### Fixed
