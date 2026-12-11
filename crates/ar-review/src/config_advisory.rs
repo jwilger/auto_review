@@ -16,7 +16,7 @@ use serde::de::{
 /// as well as text so collections of empty values are bounded too.
 struct ExpansionBudget {
     /// Serde reports numeric values without their original spelling. A typed
-    /// string field can retain that entire spelling, so use a token upper bound.
+    /// string field can retain that entire spelling, so bound its decoded length.
     numeric_bytes: usize,
     /// Remaining units, or None once exhausted.
     remaining: Option<usize>,
@@ -169,6 +169,25 @@ pub(crate) async fn render_config_advisory(
     advisory
 }
 
+/// A numeric value cannot include whitespace or a flow separator. A quoted,
+/// explicitly tagged number can join source tokens across escaped line breaks,
+/// so fall back to the entire source length for possible continuations.
+fn numeric_spelling_bound(yaml: &str) -> usize {
+    if yaml
+        .split('\\')
+        .skip(1)
+        .any(|tail| tail.starts_with(char::is_whitespace))
+    {
+        return yaml.len();
+    }
+    yaml.split([' ', '\t', '\r', '\n', ','])
+        .filter(|token| token.bytes().any(|byte| byte.is_ascii_digit()))
+        .map(str::len)
+        .max()
+        .unwrap_or_default()
+        .max(5) // -.inf and other special values have no digits.
+}
+
 /// Append the status of one changed file without quoting parser input.
 async fn append_validation(body: &mut String, name: &str, workspace: Option<&PreparedWorkspace>) {
     let Some(head) = workspace else {
@@ -189,15 +208,7 @@ async fn append_validation(body: &mut String, name: &str, workspace: Option<&Pre
     // The source byte cap alone does not bound the owned tree created by
     // strict validation. Count each alias use before allocating that tree.
     let mut budget = ExpansionBudget {
-        // Numeric spellings cannot contain whitespace or a flow separator.
-        // A single token may be long, but many short numbers need little space.
-        numeric_bytes: yaml
-            .split([' ', '\t', '\r', '\n', ','])
-            .filter(|token| token.bytes().any(|byte| byte.is_ascii_digit()))
-            .map(str::len)
-            .max()
-            .unwrap_or_default()
-            .max(5), // -.inf and other special values have no digits.
+        numeric_bytes: numeric_spelling_bound(&yaml),
         remaining: Some(1024 * 1024),
     };
     let checked = if yaml.contains('&') && yaml.contains('*') {

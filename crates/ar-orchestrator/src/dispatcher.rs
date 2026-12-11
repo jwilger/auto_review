@@ -3937,6 +3937,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_expansion_limited(&"x".repeat(16 * 1024)).await;
         // Strings in ignored_paths retain the text even for plain numbers.
         assert_expansion_limited(&format!("0.{}", "1".repeat(16 * 1024))).await;
+        // YAML joins escaped lines before deserializing the tagged number.
+        let digits = "1".repeat(8 * 1024);
+        assert_expansion_limited(&format!("!!float \"0.{digits}\\\n    {digits}\"")).await;
     }
 
     async fn assert_expansion_limited(path: &str) {
