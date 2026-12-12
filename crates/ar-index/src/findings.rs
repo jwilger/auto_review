@@ -185,7 +185,8 @@ pub trait FindingStore: Send + Sync {
     }
     /// Count spent slots for work planning. Only a reservation authorizes a call.
     async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error>;
-    /// Spend one PR judgment slot before dispatch. A reservation survives
+    /// Reserve only for the latest head registered by `begin_evaluation`.
+    /// A reservation survives
     /// feedback and process failure until the finding itself expires.
     async fn reserve_judgment(
         &self,
@@ -205,7 +206,8 @@ pub trait FindingStore: Send + Sync {
         self.set_outcome_if_current(key, evaluation, None).await
     }
     /// Change heads only when the stored SHA is still the one observed
-    /// before comparison. Preserve feedback and same-head judgments.
+    /// before comparison and no other head has superseded this request.
+    /// Preserve feedback and same-head judgments.
     async fn set_outcome_if_current(
         &self,
         key: &FindingKey,

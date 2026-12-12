@@ -328,6 +328,7 @@ impl<T: Database> FindingStore for T {
              SELECT finding_id, review_id, ?, provider, owner, repo, pr_number
              FROM review_findings f
              WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+               AND observed_head=?
                AND (SELECT count(*) FROM judgment_slots s
                     WHERE s.provider=f.provider AND s.owner=f.owner
                       AND s.repo=f.repo AND s.pr_number=f.pr_number) < ?
@@ -336,6 +337,7 @@ impl<T: Database> FindingStore for T {
         .bind(final_head_sha)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(final_head_sha)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .execute(self.pool())
         .await?
@@ -393,6 +395,7 @@ impl<T: Database> FindingStore for T {
                 WHEN final_head_sha=? AND pr_state_at_eval IS NOT NULL THEN pr_state_at_eval
                 ELSE ? END
             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+              AND (observed_head IS NULL OR observed_head=?)
               AND (final_head_sha IS ? OR final_head_sha IS ?)
               AND (final_head_sha IS NOT ? OR
                    (outcome_source IS NOT 'llm_judge' AND
@@ -412,6 +415,7 @@ impl<T: Database> FindingStore for T {
         .bind(&evaluation.pr_state_at_eval)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&evaluation.final_head_sha)
         .bind(observed_final_head)
         .bind(&evaluation.final_head_sha)
         .bind(&evaluation.final_head_sha)

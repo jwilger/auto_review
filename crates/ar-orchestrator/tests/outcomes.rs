@@ -1039,3 +1039,52 @@ async fn judge_finishing_after_merge_keeps_closed_state() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions while setup errors propagate"
+)]
+async fn judge_superseded_comparison_cannot_reserve_or_publish() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    let key = FindingKey {
+        finding_id: "near".into(),
+        review_id: 1,
+    };
+    // Interleave at the compare boundary, before either evaluator reserves.
+    store.begin_evaluation(&pr, "a", "open").await?;
+    store.begin_evaluation(&pr, "b", "merged").await?;
+    let stale = store.reserve_judgment(&key, "a", 1).await?;
+    let current = store.reserve_judgment(&key, "b", 1).await?;
+    let mut result = Evaluation {
+        final_head_sha: "a".into(),
+        outcome: Verdict::Unknown,
+        outcome_at: 13,
+        outcome_reason: None,
+        outcome_source: EvaluationSource::Skipped,
+        pr_state_at_eval: "open".into(),
+    };
+    store.set_outcome_if_current(&key, &result, None).await?;
+    result.final_head_sha = "b".into();
+    result.outcome_source = EvaluationSource::LlmJudge;
+    result.outcome = Verdict::Addressed;
+    result.pr_state_at_eval = "merged".into();
+    store.set_outcome_if_current(&key, &result, None).await?;
+    let row = store
+        .findings_for_pr(&pr)
+        .await?
+        .into_iter()
+        .find(|row| row.finding.finding_id == key.finding_id && row.review_id == 1)
+        .ok_or("near")?;
+    assert_eq!(
+        (
+            stale,
+            current,
+            row.final_head_sha.as_deref(),
+            row.outcome.as_str()
+        ),
+        (false, true, Some("b"), "addressed")
+    );
+    Ok(())
+}
