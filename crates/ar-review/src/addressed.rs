@@ -8,11 +8,11 @@ use ar_prompts::schema::ADDRESSED;
 use core::mem;
 use std::collections::HashMap;
 
-/// Maximum number of findings in one Cheap request.
-const BATCH_SIZE: usize = 10;
 /// Split the Cheap diff allowance across a full batch.
 const HUNK_BYTES: usize = 4096;
 
+/// Maximum number of findings in one Cheap request.
+pub const BATCH_SIZE: usize = 10;
 /// Default padding on each side of a posted range.
 pub const DEFAULT_CONTEXT: u32 = 3;
 

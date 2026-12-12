@@ -5,11 +5,45 @@ use ar_index::findings::{
     Evaluation, EvaluationSource, FindingKey, FindingPr, FindingStore, StoredFinding, Verdict,
 };
 use ar_review::addressed::{
-    compare_for_judgment, judge_addressed, region_touched, FileHunks, Region, Verdict as Judgment,
-    DEFAULT_CONTEXT,
+    compare_for_judgment, judge_addressed, region_touched, FileHunks, JudgeItem, Region,
+    Verdict as Judgment, BATCH_SIZE, DEFAULT_CONTEXT,
 };
+use core::mem;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
+
+/// A reserved batch is persisted before collecting the next one.
+#[derive(Default)]
+struct Batch {
+    /// Evidence in provider order.
+    items: Vec<JudgeItem>,
+    /// Corresponding keys and observed heads for conditional writes.
+    targets: Vec<(FindingKey, Option<String>)>,
+}
+
+impl Batch {
+    /// Commit each completed provider response, including unknown decisions.
+    async fn flush(
+        &mut self,
+        judge: &OutcomeJudge<'_>,
+        store: &dyn FindingStore,
+        final_head_sha: &str,
+        pr_state: &str,
+        outcome_at: i64,
+    ) -> Result<(), EvaluationError> {
+        let decisions = judge_addressed(judge.llm, &self.items).await;
+        self.items.clear();
+        store_judgments(
+            store,
+            final_head_sha,
+            pr_state,
+            outcome_at,
+            mem::take(&mut self.targets),
+            decisions,
+        )
+        .await
+    }
+}
 
 /// A diff without an independent inventory may end at a file boundary.
 /// An opaque embedded binary stream may likewise conceal later changes.
@@ -175,19 +209,18 @@ async fn evaluate(
     judge: Option<&OutcomeJudge<'_>>,
 ) -> Result<(), EvaluationError> {
     let limit = judge.map_or(0, |configured| configured.limit);
-    let available = if limit == 0 {
+    let mut available = if limit == 0 {
         0
     } else {
         limit.saturating_sub(store.recorded_judgment_slots(key).await?)
     };
-    let mut items = Vec::new();
-    let mut targets = Vec::new();
+    let mut batch = Batch::default();
     let groups = group_by_head(store.findings_for_pr(key).await?, final_head_sha);
     let outcome_at = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
-        let candidates = if items.len() < available {
+        let candidates = if available > 0 {
             rows.iter().map(|row| row.finding.path.as_str()).collect()
         } else {
             HashSet::new()
@@ -200,9 +233,11 @@ async fn evaluate(
                 finding_id: row.finding.finding_id.clone(),
                 review_id: row.review_id,
             };
-            let needs_judge = judge.is_some() && matches!(current, Verdict::Pending);
+            let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
             let unchanged_result = unchanged(&row, final_head_sha, pr_state, needs_judge, outcome);
-            if needs_judge && items.len() < available {
+            if let Some(configured) =
+                judge.filter(|_| available > 0 && matches!(current, Verdict::Pending))
+            {
                 if let Some(item) = files
                     .as_ref()
                     .and_then(|changes| changes.verified_file(&row.finding.path))
@@ -212,8 +247,14 @@ async fn evaluate(
                         .reserve_judgment(&target, final_head_sha, limit)
                         .await?
                     {
-                        items.push(item);
-                        targets.push((target, row.final_head_sha));
+                        available = available.saturating_sub(1);
+                        batch.items.push(item);
+                        batch.targets.push((target, row.final_head_sha));
+                        if batch.items.len() == BATCH_SIZE || available == 0 {
+                            batch
+                                .flush(configured, store, final_head_sha, pr_state, outcome_at)
+                                .await?;
+                        }
                         continue;
                     }
                 }
@@ -245,17 +286,10 @@ async fn evaluate(
                 .await?;
         }
     }
-    if let Some(configured) = judge {
-        let decisions = judge_addressed(configured.llm, &items).await;
-        store_judgments(
-            store,
-            final_head_sha,
-            pr_state,
-            outcome_at,
-            targets,
-            decisions,
-        )
-        .await?;
+    if let Some(configured) = judge.filter(|_| !batch.items.is_empty()) {
+        batch
+            .flush(configured, store, final_head_sha, pr_state, outcome_at)
+            .await?;
     }
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.

@@ -11,6 +11,7 @@ use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_llm::testing::ScriptedProvider;
 use ar_orchestrator::outcomes::{evaluate_pr_outcomes, OutcomeJudge};
 use core::error::Error;
+use core::future;
 use tokio::sync::Notify;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -47,6 +48,27 @@ new mode 100755
 diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 ";
+
+/// Interrupt the evaluator after the first successful batch.
+struct PauseSecond {
+    first: ScriptedProvider,
+    second: Notify,
+}
+
+#[async_trait::async_trait]
+impl ar_llm::LlmProvider for PauseSecond {
+    async fn complete(
+        &self,
+        req: ar_llm::CompleteRequest,
+    ) -> Result<ar_llm::CompleteResponse, ar_llm::Error> {
+        if self.first.call_count() == 0 {
+            self.first.complete(req).await
+        } else {
+            self.second.notify_one();
+            future::pending().await
+        }
+    }
+}
 
 /// Independent evidence of which files and edits the compare must cover.
 fn inventory(base: &str) -> serde_json::Value {
@@ -829,6 +851,14 @@ async fn judge_requires_current_evidence() -> Result<(), Box<dyn Error>> {
     let judge = OutcomeJudge::new(&llm, 1);
     // Retain the overlapping patch, but remove the independent path evidence.
     server.reset().await;
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    let failed_rows = store.findings_for_pr(&pr).await?;
+    let failed_near = failed_rows.first().ok_or("missing failed comparison")?;
+    assert_eq!(failed_near.outcome, "unknown");
+    assert_eq!(failed_near.outcome_source.as_deref(), Some("skipped"));
+    assert_eq!(model.call_count(), 0);
     let route = "/repos/o/r/compare/first...last";
     Mock::given(method("GET"))
         .and(path(route))
@@ -849,12 +879,81 @@ async fn judge_requires_current_evidence() -> Result<(), Box<dyn Error>> {
         .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
         .await?;
     assert_eq!(model.call_count(), 0);
+    let rows = store.findings_for_pr(&pr).await?;
+    let near = rows.first().ok_or("missing near")?;
+    assert_eq!(near.outcome, "unknown");
+    assert_eq!(near.outcome_source.as_deref(), Some("skipped"));
     server.reset().await;
     comparisons(&server).await;
     judge
         .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
         .await?;
     assert_eq!(model.call_count(), 1);
+    let retried = store.findings_for_pr(&pr).await?;
+    assert_eq!(retried.first().ok_or("missing retry")?.outcome, "addressed");
     assert_eq!(store.recorded_judgment_slots(&pr).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert durable outcomes while fixture errors propagate"
+)]
+async fn judge_persists_each_batch() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate_with(&store, for_judge).await?;
+    let run = ReviewRun {
+        pr: FindingPr {
+            provider: "github".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            pr_number: 1,
+        },
+        review_id: 100,
+        head_sha: "first".into(),
+        posted_at: 100,
+        incremental: false,
+        findings_posted: 10,
+        errors: 10,
+        warnings: 0,
+        notes: 0,
+        verifier_dropped: 0,
+        cost_usd: 0.015,
+    };
+    let findings = (u8::MIN..10)
+        .map(|id| Finding {
+            finding_id: format!("repeat-{id}"),
+            ..finding("near")
+        })
+        .collect::<Vec<_>>();
+    store.record_findings(&run, &findings).await?;
+    let model = Arc::new(PauseSecond {
+        first: ScriptedProvider::new(vec![
+            r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#,
+        ]),
+        second: Notify::new(),
+    });
+    let llm =
+        ar_llm::Router::new().with(ar_llm::ModelTier::Cheap, Arc::<PauseSecond>::clone(&model));
+    let judge = OutcomeJudge::new(&llm, 12);
+    tokio::select! {
+        () = model.second.notified() => (),
+        result = judge.evaluate_pr_outcomes(&host,&store,&pr,"last","merged") => {
+            result?;
+            return Err("missing second batch".into());
+        }
+    }
+    let rows = store.findings_for_pr(&pr).await?;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.outcome_source.as_deref() == Some("llm_judge"))
+            .count(),
+        10
+    );
+    assert_eq!(rows.first().ok_or("missing near")?.outcome, "addressed");
     Ok(())
 }
