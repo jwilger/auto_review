@@ -3,6 +3,7 @@
 
 use core::error::Error;
 use serde_json::json;
+use std::env;
 use std::process::Command;
 use wiremock::matchers::{header, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -47,6 +48,8 @@ async fn backfill_uses_provider_and_final_head() -> Result<(), Box<dyn Error>> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_auto-review"));
         command
             .env_clear()
+            // The Nix sandbox supplies its CA bundle here even for local HTTP clients.
+            .envs(env::var_os("SSL_CERT_FILE").map(|path| ("SSL_CERT_FILE", path)))
             .env("AR_FINDINGS_DB", &db)
             .env("GITHUB_API_URL", server.uri())
             .env("GITHUB_APP_ID", " 12345 ")
