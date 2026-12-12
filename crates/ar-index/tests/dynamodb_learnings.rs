@@ -171,6 +171,13 @@ async fn dynamodb_learnings_store_uses_stable_keys_and_trait_behavior() {
     assert_eq!(nearest.len(), 1);
     assert_eq!(nearest[0].learning, record);
 
+    // A client without atomic scope checks must never delete by key on behalf of chat.
+    assert!(matches!(
+        store.remove(7, record.repo.as_ref()).await,
+        Err(ar_index::LearningsError::Storage(_))
+    ));
+    assert!(client.removes.lock().expect("removes").is_empty());
+
     store.remove(7, None).await.expect("remove");
     assert_eq!(
         client.removes.lock().expect("removes").as_slice(),

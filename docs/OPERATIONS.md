@@ -799,6 +799,10 @@ auto-review learnings assign --id 12 --repo acme/web
 auto-review learnings list --repo acme/web
 ```
 
+Before using `--force` on DynamoDB, upgrade all AgentCore instances sharing
+the table and let chat requests on older versions finish. An older instance
+can complete a pending `forget` after reassignment and delete the moved row.
+
 To correct an existing assignment, add `--force` to the single-ID command.
 The text, embedding and origin PR stay unchanged. If every remaining unscoped
 row belongs to one repository, migrate them together.

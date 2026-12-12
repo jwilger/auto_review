@@ -41,24 +41,18 @@ pub trait DynamoDbLearningsClient: Send + Sync {
 
     async fn remove_learning(&self, table_name: &str, pk: &str) -> Result<bool, LearningsError>;
 
-    /// Clients supporting reassignment must also guard the delete against
-    /// ownership changes. Older clients have immutable ownership.
+    /// Delete only if the current owner matches at the time of deletion.
+    /// Another client can reassign a learning even if this client cannot.
     #[inline]
     async fn remove_scoped(
         &self,
-        table_name: &str,
-        id: u64,
-        scope: &RepoScope,
+        _table_name: &str,
+        _id: u64,
+        _scope: &RepoScope,
     ) -> Result<bool, LearningsError> {
-        let owned = self
-            .list_learnings(table_name)
-            .await?
-            .iter()
-            .any(|record| record.id == id && removable_in_scope(record, Some(scope)));
-        if !owned {
-            return Ok(false);
-        }
-        self.remove_learning(table_name, &learning_pk(id)).await
+        Err(LearningsError::Storage(
+            "client does not support atomic scoped deletion".into(),
+        ))
     }
 }
 
@@ -664,6 +658,24 @@ mod tests {
             let mut items = self.items.lock().unwrap();
             let before = items.len();
             items.retain(|item| attr_string(item, "pk").as_deref() != Some(pk));
+            Ok(items.len() != before)
+        }
+
+        async fn remove_scoped(
+            &self,
+            _table_name: &str,
+            id: u64,
+            scope: &RepoScope,
+        ) -> Result<bool, LearningsError> {
+            let mut items = self
+                .items
+                .lock()
+                .map_err(|err| LearningsError::Storage(err.to_string()))?;
+            let before = items.len();
+            items.retain(|item| {
+                !item_to_learning(item)
+                    .is_ok_and(|record| record.id == id && removable_in_scope(&record, Some(scope)))
+            });
             Ok(items.len() != before)
         }
     }
