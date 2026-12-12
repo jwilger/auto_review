@@ -265,3 +265,52 @@ async fn chat_cannot_forget_a_learning_reassigned_after_read() -> TestResult {
     );
     Ok(())
 }
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions fail the test while setup errors propagate"
+)]
+#[tokio::test]
+async fn dynamo_requires_force_to_move_an_existing_assignment() -> TestResult {
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let key = json!({"pk":{"S":"learning#3"}});
+    let item = json!({"pk":{"S":"learning#3"},"id":{"N":"3"},"text":{"S":"rule"},
+        "repo":{"S":"old/project"},"source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
+    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
+        .and(body_partial_json(json!({"Key":key,"ConsistentRead":true})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Item":item})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let refused = dynamo(&server, &["assign", "--id", "3", "--repo", "new/project"]).await?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("--force"));
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .ok_or("recording disabled")?
+            .len(),
+        1
+    );
+
+    Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
+        .and(body_partial_json(json!({"Key":key,"UpdateExpression":"SET repo = :repo",
+            "ConditionExpression":"attribute_exists(pk) AND #text = :text AND repo = :old",
+            "ExpressionAttributeValues":{":repo":{"S":"new/project"},":old":{"S":"old/project"},":text":{"S":"rule"}}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let forced = dynamo(
+        &server,
+        &["assign", "--id", "3", "--repo", "new/project", "--force"],
+    )
+    .await?;
+    assert!(forced.status.success(), "{forced:?}");
+    Ok(())
+}
