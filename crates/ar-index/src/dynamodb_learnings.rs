@@ -2,7 +2,7 @@
 
 use crate::learnings::{
     rank_in_scope, removable_in_scope, LearningRecord, LearningSource, LearningsError,
-    LearningsFilter, LearningsStore, ScoredLearning,
+    LearningsFilter, LearningsStore, ScopeAssignment, ScoredLearning,
 };
 use crate::repo_scope::{parse_legacy_correction_repo, RepoScope};
 use alloc::sync::Arc;
@@ -13,6 +13,20 @@ use std::collections::HashMap;
 #[async_trait]
 pub trait DynamoDbLearningsClient: Send + Sync {
     async fn allocate_id(&self, table_name: &str) -> Result<u64, LearningsError>;
+
+    /// Clients without operator support fail closed.
+    #[inline]
+    async fn assign_learning(
+        &self,
+        _table_name: &str,
+        _id: u64,
+        _scope: &RepoScope,
+        _force: bool,
+    ) -> Result<(), LearningsError> {
+        Err(LearningsError::Storage(
+            "client does not support assignment".into(),
+        ))
+    }
 
     async fn list_learnings(&self, table_name: &str)
         -> Result<Vec<LearningRecord>, LearningsError>;
@@ -132,6 +146,16 @@ impl LearningsStore for DynamoDbLearningsStore {
     }
 }
 
+#[async_trait]
+impl ScopeAssignment for DynamoDbLearningsStore {
+    #[inline]
+    async fn assign(&self, id: u64, scope: &RepoScope, force: bool) -> Result<(), LearningsError> {
+        self.client
+            .assign_learning(&self.table_name, id, scope, force)
+            .await
+    }
+}
+
 /// [`DynamoDbLearningsClient`] backed by the AWS SDK.
 pub struct AwsDynamoDbLearningsClient {
     /// AWS SDK `DynamoDB` client.
@@ -170,11 +194,65 @@ impl DynamoDbLearningsClient for AwsDynamoDbLearningsClient {
     }
 
     #[inline]
+    async fn assign_learning(
+        &self,
+        table_name: &str,
+        id: u64,
+        scope: &RepoScope,
+        force: bool,
+    ) -> Result<(), LearningsError> {
+        let key = AttributeValue::S(learning_pk(id));
+        let item = self
+            .client
+            .get_item()
+            .table_name(table_name)
+            .key("pk", key.clone())
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|error| LearningsError::Storage(format!("read learning {id}: {error}")))?
+            .item
+            .ok_or(LearningsError::NotFound(id))?;
+        let record = item_to_learning(&item)?;
+        if record.id != id {
+            return Err(LearningsError::NotFound(id));
+        }
+        if !force && record.repo.is_some() {
+            return Err(LearningsError::AlreadyScoped(id));
+        }
+        // The text can determine legacy ownership. Pin both it and the
+        // original attribute so a concurrent assignment or deletion wins.
+        let update = self
+            .client
+            .update_item()
+            .table_name(table_name)
+            .key("pk", key)
+            .update_expression("SET repo = :repo")
+            .expression_attribute_names("#text", "text")
+            .expression_attribute_values(":text", AttributeValue::S(record.text))
+            .expression_attribute_values(":repo", AttributeValue::S(scope.to_string()));
+        let guarded = if let Some(old) = item.get("repo") {
+            update
+                .condition_expression("attribute_exists(pk) AND #text = :text AND repo = :old")
+                .expression_attribute_values(":old", old.clone())
+        } else {
+            update.condition_expression(
+                "attribute_exists(pk) AND #text = :text AND attribute_not_exists(repo)",
+            )
+        };
+        guarded
+            .send()
+            .await
+            .map_err(|error| LearningsError::Storage(format!("assign learning {id}: {error}")))?;
+        Ok(())
+    }
+
+    #[inline]
     async fn list_learnings(
         &self,
         table_name: &str,
     ) -> Result<Vec<LearningRecord>, LearningsError> {
-        let response = self
+        let mut pages = self
             .client
             .scan()
             .table_name(table_name)
@@ -183,18 +261,18 @@ impl DynamoDbLearningsClient for AwsDynamoDbLearningsClient {
                 ":learning_prefix",
                 AttributeValue::S("learning#".to_owned()),
             )
-            .send()
-            .await
-            .map_err(|error| {
+            .into_paginator()
+            .send();
+        let mut records = Vec::new();
+        while let Some(result) = pages.next().await {
+            let page = result.map_err(|error| {
                 LearningsError::Storage(format!("scan DynamoDB learnings: {error}"))
             })?;
-        let Some(items) = response.items else {
-            return Ok(Vec::new());
-        };
-        items
-            .iter()
-            .map(item_to_learning)
-            .collect::<Result<Vec<_>, _>>()
+            for item in page.items() {
+                records.push(item_to_learning(item)?);
+            }
+        }
+        Ok(records)
     }
 
     #[inline]

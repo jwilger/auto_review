@@ -780,63 +780,51 @@ auto-review learnings list --unscoped          # legacy rows with no repository
 auto-review learnings list --json | jq    # machine-readable
 ```
 
-Each learning is scoped to one repository (lowercased `owner/repo`) and records
-the PR it was taught on; `list` prints both, with `-` (or `null` in `--json`)
-when unknown. See the [CLI reference](./CLI.md#learnings) for the flags.
+### Assign legacy learnings
 
-(For a custom inspection query, `sqlite3` against the file
-works too — the schema is documented in
-`crates/ar-index/src/sqlite_learnings.rs`.)
+Back up the store and inspect `auto-review learnings list` before assignment.
+Opening an older SQLite store adds `repo` and `origin_pr`. It backfills the
+repository for old review corrections starting with “Repository owner/repo
+only.” DynamoDB infers that scope on read when the attribute is absent.
+Check those assignments too, since a chat user could have typed the same
+prefix. The table shows the original PR when known.
 
-**Upgrading an older SQLite store (gateway):** opening a store created before
-repository scoping adds the `repo` and `origin_pr` columns and assigns a
-repository to rows whose text starts with "Repository `<owner>/<repo>` only."
-(old review corrections). Other older rows stay unscoped and are excluded from
-review retrieval; the gateway logs one startup `warn` with an
-`unscoped_learnings` count while any remain. A row whose stored `repo` value is
-not a valid `owner/repo` counts as unscoped too and is logged with a `warn`
-when read. Review unscoped rows with `learnings list --unscoped`, then re-teach
-them with `@<bot> remember` on a PR in the right repository or remove them with
-`learnings forget`. Because that prefix could also have been typed by a
-commenter through chat `remember`, audit the backfilled rows with
-`learnings list` after upgrading and remove any that do not belong to their
-repository.
-
-**Upgrading a DynamoDB store (AgentCore):** the AgentCore runtime logs no
-`unscoped_learnings` count at startup, and `auto-review learnings list` and
-`learnings forget` only open the SQLite store, so neither works against a
-DynamoDB table. Nothing in the table is rewritten. When an item with no `repo`
-attribute is read, it is scoped from the same "Repository `<owner>/<repo>`
-only." text prefix; every other such item is unscoped and excluded from review
-retrieval. An item whose `repo` attribute is not a valid `owner/repo` counts as
-unscoped and is logged with a `warn` when read. Audit the legacy items with the
-AWS CLI. The result holds both the unscoped items and the prefix-scoped ones
-that need checking:
+Reviews skip rows marked `repo=unscoped`, including malformed repository
+names. The gateway logs their count at startup. AgentCore does not.
+Assign only guidance that belongs in the destination repository.
 
 ```bash
-aws dynamodb scan \
-  --table-name "$AGENTCORE_LEARNINGS_DYNAMODB_TABLE" \
-  --filter-expression 'begins_with(pk, :p) AND attribute_not_exists(repo)' \
-  --expression-attribute-values '{":p":{"S":"learning#"}}' \
-  --projection-expression 'pk, #t' \
-  --expression-attribute-names '{"#t":"text"}'
+auto-review learnings list --unscoped
+auto-review learnings assign --id 12 --repo acme/web
+auto-review learnings list --repo acme/web
 ```
 
-Re-teach the ones to keep with `@<bot> remember` on a PR in the right
-repository, which writes a new item with a `repo` attribute, then delete the
-old item by its `pk`:
+To correct an existing assignment, add `--force` to the single-ID command.
+The text, embedding and origin PR stay unchanged. If every remaining unscoped
+row belongs to one repository, migrate them together.
 
 ```bash
-aws dynamodb delete-item \
-  --table-name "$AGENTCORE_LEARNINGS_DYNAMODB_TABLE" \
-  --key '{"pk":{"S":"learning#<ID>"}}'
+auto-review learnings assign --all-unscoped --repo acme/web
+auto-review learnings list --unscoped
 ```
 
-`@<bot> forget <ID>` on a PR also removes a prefix-scoped legacy item of that
-PR's repository, but it cannot remove an unscoped item; use `delete-item` for
-those.
+Bulk assignment skips scoped rows. Each update checks the current scope.
+If an update fails, earlier assignments remain. Inspect the remaining rows
+before retrying.
 
-**Forget a single learning:**
+For AgentCore, use the same [CLI commands](./CLI.md#learnings) with the
+DynamoDB table and your configured AWS region. Listing needs `Scan`, single
+assignment needs `GetItem` and `UpdateItem`, and bulk needs all three.
+
+```bash
+unset AR_LEARNINGS_DB
+table="$AGENTCORE_LEARNINGS_DYNAMODB_TABLE"
+auto-review learnings list --learnings-dynamodb-table "$table" --unscoped
+auto-review learnings assign --learnings-dynamodb-table "$table" --id 12 --repo acme/web
+```
+
+### Forget a single SQLite learning
+
 ```bash
 auto-review learnings forget --id <ID>
 ```

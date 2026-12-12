@@ -11,6 +11,7 @@ mod commands;
 
 use anyhow::Result;
 use clap::Parser as _;
+use std::io::stderr;
 
 use cli::{
     AgentcoreCommand, AuthCommand, BenchCommand, Cli, Command, ConfigCommand, HistoryCommand,
@@ -25,12 +26,15 @@ async fn main() -> Result<()> {
         return ar_gateway::run_from_env(ar_gateway::StartupOptions { bare: args.bare }).await;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let logging = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    if matches!(cli.command, Command::Learnings(_)) {
+        logging.with_writer(stderr).init();
+    } else {
+        logging.init();
+    }
 
     match cli.command {
         #[expect(
@@ -54,6 +58,9 @@ async fn main() -> Result<()> {
         Command::Ops(OpsCommand::Status(args)) => commands::status(args).await,
         Command::History(HistoryCommand::ResetPr(args)) => commands::reset_pr(args).await,
         Command::History(HistoryCommand::Purge(args)) => commands::purge_history(args).await,
+        Command::Learnings(LearningsCommand::Assign(args)) => {
+            commands::assign_learnings(args).await
+        }
         Command::Learnings(LearningsCommand::List(args)) => commands::list_learnings(args).await,
         Command::Learnings(LearningsCommand::Forget(args)) => commands::forget_learning(args).await,
     }
