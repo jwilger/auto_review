@@ -591,3 +591,49 @@ async fn both_hosts_list_inline_review_comments_across_pages() -> TestResult {
     }
     Ok(())
 }
+
+#[expect(
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use Result for setup"
+)]
+#[tokio::test]
+async fn inline_review_comments_distinguish_full_and_capped_last_page() -> TestResult {
+    const PAGES: u32 = 30;
+    const ROWS: u32 = 100;
+    for capped in [true, false] {
+        let server = MockServer::start().await;
+        let host = installation_host(&server)?;
+        for page in 1..=PAGES {
+            let rows: Vec<_> = (0..ROWS)
+                .map(|id| json!({"id": (page - 1) * ROWS + id + 1, "body":"ok", "path":"a"}))
+                .collect();
+            let link = if page < PAGES || capped {
+                format!(
+                    r#"<https://api.github.com/comments?page={}>; rel="next""#,
+                    page + 1
+                )
+            } else {
+                r#"<https://api.github.com/comments?page=29>; rel="prev""#.to_owned()
+            };
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/5/comments"))
+                .and(query_param("page", page.to_string()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("link", link)
+                        .set_body_json(rows),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let result = host.list_inline_review_comments("o", "r", 5).await;
+        if capped {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?.len(), 3000);
+        }
+    }
+    Ok(())
+}
