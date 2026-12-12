@@ -457,7 +457,7 @@ impl ChatHandler<'_> {
                 .author_login
                 .eq_ignore_ascii_case(ctx.commenter_login),
         };
-        store
+        let inserted = store
             .record_feedback(
                 &FindingKey {
                     finding_id: row.finding.finding_id.clone(),
@@ -474,6 +474,9 @@ impl ChatHandler<'_> {
             )
             .await
             .map_err(|error| ChatError::Findings(error.to_string()))?;
+        if !inserted {
+            return self.post(ctx, &format!("No new feedback recorded for `ar:{id}`. Each person can use each verb once per posting.")).await;
+        }
         self.post(ctx, &format!("Recorded: {} for `ar:{id}`", verb.as_str()))
             .await
     }
@@ -2043,6 +2046,67 @@ mod tests {
             store.record_findings(&run, &findings).await?;
         }
         Ok(store)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert replies while propagating fixture errors"
+    )]
+    async fn feedback_only_acknowledges_new_rows() -> Result<(), Box<dyn Error>> {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        let store = feedback_fixture().await?;
+        let host = RecordingReviewHost::default();
+        let handler = ChatHandler {
+            findings: Some(&store),
+            host: &host,
+            llm: &Router::new(),
+            learnings: &InMemoryLearningsStore::new(),
+            dispatcher: None,
+        };
+        let pr = FindingPr {
+            provider: "forgejo".into(),
+            owner: "alice".into(),
+            repo: "widgets".into(),
+            pr_number: 42,
+        };
+        for (source, verb, expected, outcome) in [
+            (6, "addressed", "Recorded: addressed", "addressed"),
+            (7, "wontfix", "Recorded: wontfix", "dismissed_wont_fix"),
+            (
+                8,
+                "addressed",
+                "No new feedback recorded",
+                "dismissed_wont_fix",
+            ),
+            (
+                7,
+                "wontfix",
+                "No new feedback recorded",
+                "dismissed_wont_fix",
+            ),
+        ] {
+            let command = crate::parse_chat_command(
+                &format!("@auto-review {verb} ar:abcdef01"),
+                "auto-review",
+            );
+            handler
+                .handle(
+                    ChatContext {
+                        source_comment_id: Some(source),
+                        pr_author_login: Some("Alice"),
+                        ..ctx()
+                    },
+                    command,
+                )
+                .await?;
+            let rows = store.findings_for_pr(&pr).await?;
+            let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
+            let reply = &replies.last().ok_or("missing reply")?.3;
+            assert!(reply.starts_with(expected), "{reply}");
+            assert_eq!(rows.first().ok_or("missing row")?.outcome, outcome);
+        }
+        Ok(())
     }
 
     #[tokio::test]

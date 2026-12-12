@@ -179,12 +179,12 @@ pub trait FindingStore: Send + Sync {
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Remove runs and their findings and feedback strictly before the Unix cutoff.
     async fn purge_older_than(&self, cutoff: i64) -> Result<u64, sqlx::Error>;
-    /// Record a reply once. Author replies outrank other actors.
+    /// Return true only if a reply was inserted. Author replies outrank other actors.
     async fn record_feedback(
         &self,
         key: &FindingKey,
         feedback: &Feedback,
-    ) -> Result<(), sqlx::Error>;
+    ) -> Result<bool, sqlx::Error>;
     /// Record the run and its pending findings atomically, preserving state on retries.
     async fn record_findings(
         &self,

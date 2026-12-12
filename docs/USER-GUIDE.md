@@ -164,7 +164,9 @@ Use the eight hexadecimal digits from the finding on this PR. For example,
 first 500 characters of the optional reason. Omit the ID to list up to ten
 open findings. Missing, unknown and ambiguous IDs leave feedback unchanged.
 A repeat review can post the same finding again. Feedback applies to the
-latest posting. PR author feedback takes precedence over other comments.
+latest posting. Each person can record each verb once per posting. Repeating
+a verb leaves the existing feedback and reason unchanged, even after using a
+different verb. PR author feedback takes precedence over other comments.
 Feedback does not create a learning or resolve a host thread.
 
 AgentCore verifies the comment ID and body against the PR. Its findings

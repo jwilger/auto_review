@@ -241,8 +241,8 @@ impl<T: Database> FindingStore for T {
         &self,
         key: &FindingKey,
         feedback: &Feedback,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
             "INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
             actor_is_author,source_comment_id,reason,created_at)
             SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
@@ -259,7 +259,7 @@ impl<T: Database> FindingStore for T {
         .bind(sql_id(key.review_id)?)
         .execute(self.pool())
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     #[inline]
