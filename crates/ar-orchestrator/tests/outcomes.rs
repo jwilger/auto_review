@@ -806,3 +806,55 @@ async fn judgment_limit_is_shared_between_evaluators_and_heads() -> Result<(), B
     assert_eq!(submitted, 5);
     Ok(())
 }
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert provider calls while fixture errors propagate"
+)]
+async fn judge_requires_current_evidence() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate_with(&store, for_judge).await?;
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    let model = Arc::new(ScriptedProvider::new(vec![
+        r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#,
+    ]));
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    let judge = OutcomeJudge::new(&llm, 1);
+    // Retain the overlapping patch, but remove the independent path evidence.
+    server.reset().await;
+    let route = "/repos/o/r/compare/first...last";
+    Mock::given(method("GET"))
+        .and(path(route))
+        .and(header("accept", "application/vnd.github.v3.diff"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMPARE))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"merge_base_commit":{"sha":"first"},"files":[]})),
+        )
+        .mount(&server)
+        .await;
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    assert_eq!(model.call_count(), 0);
+    server.reset().await;
+    comparisons(&server).await;
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    assert_eq!(model.call_count(), 1);
+    assert_eq!(store.recorded_judgment_slots(&pr).await?, 1);
+    Ok(())
+}

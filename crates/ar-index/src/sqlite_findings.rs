@@ -253,6 +253,21 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error> {
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM judgment_slots WHERE provider=? AND owner=? AND repo=?
+             AND pr_number=?",
+        )
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(usize::try_from(spent).unwrap_or(usize::MAX))
+    }
+
+    #[inline]
     async fn reserve_judgment(
         &self,
         key: &FindingKey,

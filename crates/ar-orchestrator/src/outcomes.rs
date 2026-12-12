@@ -21,6 +21,24 @@ struct Comparison {
     path_evidence: HashMap<String, PathEvidence>,
     /// A comparison can identify edits without proving their absence.
     unverified: bool,
+    /// Valid rendering with matching edit totals when inventory is available.
+    valid_patch: bool,
+}
+
+impl Comparison {
+    /// Require independent evidence of a change even when a rendered hunk overlaps.
+    fn verified_file(&self, path: &str) -> Option<&FileHunks> {
+        if self.valid_patch
+            && matches!(
+                self.path_evidence.get(path),
+                Some(PathEvidence::Changed | PathEvidence::WholeFile)
+            )
+        {
+            self.files.get(path)
+        } else {
+            None
+        }
+    }
 }
 
 /// Store and reconciliation failures, distinct from a failed host comparison.
@@ -127,20 +145,13 @@ pub async fn evaluate_pr_outcomes(
     evaluate(host, store, key, final_head_sha, pr_state, None).await
 }
 
-/// Collect bounded evidence across heads and retain the snapshot for conditional writes.
-async fn evaluate(
-    host: &dyn ReviewHost,
-    store: &dyn FindingStore,
-    key: &FindingPr,
+/// Group eligible rows so each posted head needs just one comparison.
+fn group_by_head(
+    rows: Vec<StoredFinding>,
     final_head_sha: &str,
-    pr_state: &str,
-    judge: Option<&OutcomeJudge<'_>>,
-) -> Result<(), EvaluationError> {
-    let limit = judge.map_or(0, |configured| configured.limit);
-    let mut items = Vec::new();
-    let mut targets = Vec::new();
+) -> BTreeMap<String, Vec<StoredFinding>> {
     let mut groups = BTreeMap::<String, Vec<StoredFinding>>::new();
-    for row in store.findings_for_pr(key).await? {
+    for row in rows {
         if row.outcome_source.as_deref() == Some("feedback") {
             continue;
         }
@@ -151,28 +162,50 @@ async fn evaluate(
         }
         groups.entry(row.head_sha.clone()).or_default().push(row);
     }
+    groups
+}
+
+/// Collect bounded evidence across heads and retain the snapshot for conditional writes.
+async fn evaluate(
+    host: &dyn ReviewHost,
+    store: &dyn FindingStore,
+    key: &FindingPr,
+    final_head_sha: &str,
+    pr_state: &str,
+    judge: Option<&OutcomeJudge<'_>>,
+) -> Result<(), EvaluationError> {
+    let limit = judge.map_or(0, |configured| configured.limit);
+    let available = if limit == 0 {
+        0
+    } else {
+        limit.saturating_sub(store.recorded_judgment_slots(key).await?)
+    };
+    let mut items = Vec::new();
+    let mut targets = Vec::new();
+    let groups = group_by_head(store.findings_for_pr(key).await?, final_head_sha);
     let outcome_at = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
-        let candidates = if items.len() < limit {
+        let candidates = if items.len() < available {
             rows.iter().map(|row| row.finding.path.as_str()).collect()
         } else {
             HashSet::new()
         };
         let files = compare(host, key, &posted, final_head_sha, &candidates).await;
         for row in rows {
-            let outcome = observed_outcome(files.as_ref(), &row, final_head_sha);
+            let current = classify(files.as_ref(), &row);
+            let outcome = observed_outcome(current, &row, final_head_sha);
             let target = FindingKey {
                 finding_id: row.finding.finding_id.clone(),
                 review_id: row.review_id,
             };
-            let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
+            let needs_judge = judge.is_some() && matches!(current, Verdict::Pending);
             let unchanged_result = unchanged(&row, final_head_sha, pr_state, needs_judge, outcome);
-            if needs_judge && items.len() < limit {
+            if needs_judge && items.len() < available {
                 if let Some(item) = files
                     .as_ref()
-                    .and_then(|changes| changes.files.get(&row.finding.path))
+                    .and_then(|changes| changes.verified_file(&row.finding.path))
                     .and_then(|file| file.judge_item(row.finding))
                 {
                     if store
@@ -254,11 +287,12 @@ async fn compare(
                     compare_for_judgment(&diff.diff, diff.inventory.as_deref(), |path| {
                         candidates.contains(path)
                     });
+                let valid_patch =
+                    evidence.complete && !diff.diff.lines().any(|line| line == "GIT binary patch");
                 Comparison {
+                    valid_patch,
                     path_evidence: diff.path_evidence,
-                    unverified: !evidence.complete
-                        || diff.inventory.is_none()
-                        || diff.diff.lines().any(|line| line == "GIT binary patch"),
+                    unverified: !valid_patch || diff.inventory.is_none(),
                     files: evidence.files,
                 }
             })
@@ -300,12 +334,7 @@ async fn store_judgments(
 }
 
 /// A transient failure cannot invalidate an earlier comparison between immutable revisions.
-fn observed_outcome(
-    files: Option<&Comparison>,
-    row: &StoredFinding,
-    final_head_sha: &str,
-) -> Verdict {
-    let observed = classify(files, row);
+fn observed_outcome(observed: Verdict, row: &StoredFinding, final_head_sha: &str) -> Verdict {
     if matches!(observed, Verdict::Unknown)
         && row.final_head_sha.as_deref() == Some(final_head_sha)
         && row.outcome_source.as_deref() == Some("deterministic")

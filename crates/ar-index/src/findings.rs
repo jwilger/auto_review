@@ -174,6 +174,8 @@ pub trait FindingStore: Send + Sync {
     async fn record_run(&self, run: &ReviewRun) -> Result<(), sqlx::Error> {
         self.record_findings(run, &[]).await
     }
+    /// Count spent slots for work planning. Only a reservation authorizes a call.
+    async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error>;
     /// Spend one PR judgment slot before dispatch. A reservation survives
     /// feedback and process failure until the finding itself expires.
     async fn reserve_judgment(
