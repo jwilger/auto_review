@@ -64,6 +64,18 @@ impl Fixture {
         );
     }
 
+    async fn has_reply(&self, comments: &str, text: &str) -> bool {
+        self.requests().await.iter().any(|request| {
+            request.method.as_str() == "POST"
+                && request.url.path() == comments
+                && request.body_json::<Value>().is_ok_and(|json| {
+                    json.get("body")
+                        .and_then(Value::as_str)
+                        .is_some_and(|body| body.contains(text))
+                })
+        })
+    }
+
     #[expect(
         clippy::unwrap_used,
         reason = "The Forgejo webhook fixture must complete before checking review scheduling"
@@ -702,6 +714,22 @@ async fn signed_forgejo_and_poller_share_an_in_flight_re_review_route() {
     assert!(jobs.first().unwrap().base_sha.is_some());
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "A missing fixture entry fails this exact-shape check"
+)]
+async fn assert_duplicate_vote(fixture: &Fixture, comments: &str, mut payload: Value) {
+    // A new comment passes delivery deduplication but repeats the same vote.
+    let next_comment: u64 = 2048;
+    payload["comment"]["id"] = next_comment.into();
+    let response = fixture
+        .post_payload("issue_comment", payload, "same-vote")
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    eventually(|| fixture.has_reply(comments, "No new feedback recorded")).await;
+    fixture.idle().await;
+}
+
 async fn assert_forgejo_chat_comment_jobs(
     policy: &str,
     body: &str,
@@ -720,10 +748,6 @@ async fn assert_forgejo_chat_comment_jobs(
     .await;
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "shared signed webhook and poller integration fixture"
-)]
 #[expect(
     clippy::indexing_slicing,
     reason = "A missing fixture entry fails this exact-shape check"
@@ -781,26 +805,8 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     let mut payload = comment_payload();
     payload["comment"]["body"] = body.into();
     let cursors = SharedCommentCursors::default();
-    if poller_only.is_some() {
-        let comment = &payload["comment"];
-        poll_comment(
-            &fixture,
-            &chat,
-            &cursors,
-            comment,
-            poller_only == Some(true),
-        )
-        .await;
-        let key = PrKey {
-            owner: "o".into(),
-            repo: "r".into(),
-            pr_number: PR,
-        };
-        let id = comment["id"].as_u64().unwrap();
-        // Delay the signed webhook past the old 1,024-route retention limit.
-        for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
-            assert!(claim_chat_comment(&cursors, key.clone(), newer_id).await);
-        }
+    if let Some(inline) = poller_only {
+        poll_before_delayed_webhook(&fixture, &chat, &cursors, &payload, inline).await;
     }
     fixture.app = build_router(
         fixture
@@ -839,42 +845,41 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
         .all(|job| job.force && job.head_sha == "deadbeef"));
     assert_eq!(provider.call_count(), script.len());
     assert!(
-        fixture
-            .requests()
-            .await
-            .iter()
-            .any(|request| request.method.as_str() == "POST"
-                && request.url.path() == comments
-                && request.body_json::<Value>().unwrap()["body"]
-                    .as_str()
-                    .unwrap()
-                    .contains(reply)),
+        fixture.has_reply(comments, reply).await,
         "expected reply containing {reply:?}"
     );
     if recorded {
-        // A new comment passes delivery deduplication but repeats the same vote.
-        payload["comment"]["id"] = 2048_u64.into();
-        let response = fixture
-            .post_payload("issue_comment", payload, "same-vote")
-            .await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        eventually(|| async {
-            fixture.requests().await.iter().any(|request| {
-                request.method.as_str() == "POST"
-                    && request.url.path() == comments
-                    && request.body_json::<Value>().unwrap()["body"]
-                        .as_str()
-                        .unwrap()
-                        .contains("No new feedback recorded")
-            })
-        })
-        .await;
-        fixture.idle().await;
+        assert_duplicate_vote(&fixture, comments, payload).await;
     }
     let count = usize::from(recorded);
     assert!(fixture.state.metrics.render().contains(&format!(
         "auto_review_finding_feedback_total{{verb=\"incorrect\"}} {count}\n"
     )));
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "The signed comment fixture must include its numeric ID"
+)]
+async fn poll_before_delayed_webhook(
+    fixture: &Fixture,
+    chat: &crate::ChatDeps,
+    cursors: &SharedCommentCursors,
+    payload: &Value,
+    inline: bool,
+) {
+    let comment = &payload["comment"];
+    poll_comment(fixture, chat, cursors, comment, inline).await;
+    let key = PrKey {
+        owner: "o".into(),
+        repo: "r".into(),
+        pr_number: PR,
+    };
+    let id = comment["id"].as_u64().unwrap();
+    // Delay the signed webhook past the old 1,024-route retention limit.
+    for newer_id in id.saturating_add(1)..=id.saturating_add(1024) {
+        assert!(claim_chat_comment(cursors, key.clone(), newer_id).await);
+    }
 }
 
 #[expect(
