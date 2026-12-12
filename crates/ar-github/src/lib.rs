@@ -1268,11 +1268,12 @@ impl Client {
         }
         // At GitHub's 300-file boundary, the inventory can prove changes
         // but cannot establish the absence of other files.
-        let inventory = (metadata.files.len() < 300).then_some(metadata.files);
+        // A failed rendering likewise provides no coverage. Retain the
+        // verified file operations even when no textual patch is available.
+        let patch = self.get_compare_diff(owner, repo, base, head, token).await;
+        let inventory = (patch.is_ok() && metadata.files.len() < 300).then_some(metadata.files);
         Ok(ar_forge::OutcomeDiff {
-            diff: self
-                .get_compare_diff(owner, repo, base, head, token)
-                .await?,
+            diff: patch.unwrap_or_default(),
             inventory,
             path_evidence,
         })

@@ -61,7 +61,7 @@ fn inventory(base: &str) -> serde_json::Value {
             file("mode", "modified", 0, 0),
             file("binary", "modified", 0, 0),
         ],
-        "missing" | "capped" => vec![
+        "missing" | "capped" | "lost" => vec![
             file("a", "modified", 1, 1),
             file("far", "modified", 1, 1),
             file("gone", "removed", 0, 1),
@@ -273,7 +273,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         run.review_id = id;
         run.head_sha = head.into();
         run.posted_at = id.cast_signed().saturating_add(10);
-        if matches!(head, "missing" | "capped") {
+        if matches!(head, "missing" | "capped" | "lost") {
             store
                 .record_findings(&run, &["far", "gone", "old", "new", "created"].map(finding))
                 .await?;
@@ -308,7 +308,11 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "pending",
         "pending",
         "not_addressed",
-        "unknown",
+        "unknown", // ordinary line edit with failed rendering
+        "pending", // removal
+        "pending", // rename source
+        "pending", // rename target
+        "pending", // file-level edit
         "not_addressed",
         "unknown",
         "unknown",
