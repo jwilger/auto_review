@@ -1191,17 +1191,24 @@ async fn bind_comment_ids(
     review_id: u64,
     posted: &mut [PostedFinding],
 ) {
+    use core::time::Duration;
+    use tokio::time::timeout;
+
     let bot = bot_login.trim();
     if posted.is_empty() || bot.is_empty() {
         return;
     }
-    let comments = match args
+    // Some hosts query each historical review separately. Bound the whole scan.
+    let readback = args
         .host
-        .list_inline_review_comments(args.owner, args.repo, args.pr_number)
-        .await
-    {
-        Ok(comments) => comments,
-        Err(err) => {
+        .list_inline_review_comments(args.owner, args.repo, args.pr_number);
+    let comments = match timeout(Duration::from_secs(5), readback).await {
+        Ok(Ok(comments)) => comments,
+        Err(_) => {
+            tracing::warn!(review_id, "timed out listing posted inline comments");
+            return;
+        }
+        Ok(Err(err)) => {
             tracing::warn!(error = %err, review_id, "failed to list posted inline comments");
             return;
         }

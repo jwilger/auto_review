@@ -1917,6 +1917,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     enum Readback {
         Folded,
         Shuffled,
+        Stalled,
         #[default]
         Unavailable,
     }
@@ -2250,9 +2251,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+            use core::future::pending;
+
             match self.readback {
                 Readback::Unavailable => Err(ar_forge::HostError::new("listing failed")),
                 Readback::Folded => Ok(Vec::new()),
+                Readback::Stalled => pending().await,
                 Readback::Shuffled => {
                     let requests = self.review_requests.lock().unwrap();
                     let comments = &requests[0].3.comments;
@@ -4574,12 +4578,19 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
     #[tokio::test]
     async fn dispatcher_binds_inline_comments_only_for_the_published_bot_review() {
+        use tokio::time::timeout;
+
         let (pr, _) = pr_repo_with_pushes(
             &[],
             &[&[("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n")]],
             &[],
         );
-        for readback in [Readback::Unavailable, Readback::Folded, Readback::Shuffled] {
+        for readback in [
+            Readback::Unavailable,
+            Readback::Folded,
+            Readback::Shuffled,
+            Readback::Stalled,
+        ] {
             let mut host = RecordingReviewHost::default()
                 .with_head_clone_url(&pr.url)
                 .with_pr_base_sha(&pr.base_sha)
@@ -4598,10 +4609,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("findings.db");
             let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
-            InlineDispatcher::new_with_host(Arc::new(host), Arc::new(llm))
-                .with_findings(Arc::new(store))
-                .dispatch(job_at(&pr.head_sha))
-                .await;
+            let dispatcher = InlineDispatcher::new_with_host(Arc::new(host), Arc::new(llm))
+                .with_findings(Arc::new(store));
+            timeout(
+                Duration::from_secs(15),
+                dispatcher.dispatch(job_at(&pr.head_sha)),
+            )
+            .await
+            .expect("a stalled readback must not block publication");
             let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
                 .await
                 .unwrap();
@@ -4612,7 +4627,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .unwrap();
             match readback {
-                Readback::Unavailable | Readback::Folded => assert_eq!(ids, [None; 3]),
+                Readback::Unavailable | Readback::Folded | Readback::Stalled => {
+                    assert_eq!(ids, [None; 3]);
+                }
                 Readback::Shuffled => assert_eq!(ids, [Some(14), Some(13), None]),
             }
         }
