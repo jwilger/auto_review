@@ -965,6 +965,7 @@ mod tests {
             "auto_review_chat_commands_received_total",
             "auto_review_chat_handler_unconfigured_total",
             "auto_review_jobs_dispatched_total",
+            "auto_review_outcome_judge_calls_total",
             "auto_review_poll_chat_failures_total",
             "auto_review_poll_cycles_total",
             "auto_review_poll_history_failures_total",
@@ -999,9 +1000,12 @@ mod tests {
         // Counter families with labels: a # TYPE line, then one sample per
         // label value (pinned by their own tests), so no bare `name 0` line.
         const EXPECTED_LABELLED: &[&str] = &[
+            "auto_review_finding_feedback_total",
+            "auto_review_finding_outcomes_total",
             "auto_review_findings_posted_by_category_total",
             "auto_review_findings_posted_total",
             "auto_review_local_diff_fallbacks_total",
+            "auto_review_outcome_evaluations_total",
         ];
         const HISTOGRAMS: &[&str] = &[
             "auto_review_review_cost_usd",
