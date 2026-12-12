@@ -55,6 +55,24 @@ groups:
             )
           )
 
+      # Rolling averages weighted by successful reviews across gateways.
+      # Empty windows have no mean or quantile (NaN).
+      - record: auto_review:findings_per_review:1d
+        expr: |
+          sum(increase(auto_review_review_findings_per_review_sum[1d]))
+            / sum(increase(auto_review_review_findings_per_review_count[1d]))
+
+      - record: auto_review:review_cost_usd_mean:1d
+        expr: |
+          sum(increase(auto_review_review_cost_usd_sum[1d]))
+            / sum(increase(auto_review_review_cost_usd_count[1d]))
+
+      - record: auto_review:review_cost_usd_p95:1d
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            increase(auto_review_review_cost_usd_bucket[1d])
+          ))
+
   - name: auto_review.alerts
     rules:
       # Sustained signature failures imply either secret-rotation

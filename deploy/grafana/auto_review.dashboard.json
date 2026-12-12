@@ -324,6 +324,35 @@
           }
         }
       }
+    },
+    {
+      "type": "row",
+      "title": "Cost & volume",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 51},
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Estimated cost per successful review (24h)",
+      "description": "Rolling mean and estimated p95 in USD. The highest finite bucket caps p95 at $5.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 52},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:review_cost_usd_mean:1d", "legendFormat": "mean", "refId": "A"},
+        {"expr": "auto_review:review_cost_usd_p95:1d", "legendFormat": "p95", "refId": "B"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Posted findings per successful review (24h)",
+      "description": "Rolling mean across all gateways, including reviews with zero posted findings.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 52},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:findings_per_review:1d", "legendFormat": "mean", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
     }
   ],
   "refresh": "30s",
