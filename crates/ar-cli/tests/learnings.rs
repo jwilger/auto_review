@@ -196,6 +196,10 @@ async fn dynamo_adopts_only_unscoped_items_across_pages() -> TestResult {
         .received_requests()
         .await
         .ok_or("recording disabled")?;
+    for scan in requests.iter().take(2) {
+        let page: serde_json::Value = serde_json::from_slice(&scan.body)?;
+        assert_eq!(page.get("ConsistentRead"), Some(&json!(true)));
+    }
     let update: serde_json::Value =
         serde_json::from_slice(&requests.last().ok_or("no update")?.body)?;
     let condition = update

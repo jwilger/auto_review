@@ -295,6 +295,8 @@ impl DynamoDbLearningsClient for AwsDynamoDbLearningsClient {
         let mut pages = self
             .client
             .scan()
+            // A new review must see completed ownership changes.
+            .consistent_read(true)
             .table_name(table_name)
             .filter_expression("begins_with(pk, :learning_prefix)")
             .expression_attribute_values(

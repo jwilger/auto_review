@@ -815,6 +815,9 @@ before retrying.
 For AgentCore, use the same [CLI commands](./CLI.md#learnings) with the
 DynamoDB table and your configured AWS region. Listing needs `Scan`, single
 assignment needs `GetItem` and `UpdateItem`, and bulk needs all three.
+Learning scans use strongly consistent reads so new reviews and listings
+see completed assignments. Budget for the extra read capacity. A scan can
+still overlap a migration, so pause reviews while moving sensitive guidance.
 
 ```bash
 unset AR_LEARNINGS_DB
