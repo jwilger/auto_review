@@ -1838,6 +1838,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum StaleRequest {
         ChangedHead,
+        ChangedRequest,
         Dismissible,
         GuardFailure,
         Incomplete,
@@ -2206,6 +2207,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 }
                 Some(StaleRequest::GuardFailure) => *self.fail_next_guard.lock().unwrap() = true,
                 Some(StaleRequest::ChangedHead) => self.set_pr_head_sha("changed"),
+                Some(StaleRequest::ChangedRequest) => {
+                    let mut reviews = self.list_pull_reviews(owner, repo, pr_number).await?;
+                    reviews[0].id = 23;
+                    return Ok(reviews);
+                }
                 _ => {}
             }
             self.list_pull_reviews(owner, repo, pr_number).await
@@ -2899,6 +2905,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             (StaleRequest::Incomplete, vec![], Some(Comment)),
             (StaleRequest::GuardFailure, vec![], Some(Comment)),
             (StaleRequest::ChangedHead, vec![], None),
+            (StaleRequest::ChangedRequest, vec![], Some(Comment)),
         ] {
             let host = Arc::new(RecordingReviewHost {
                 stale_request: Some(request),
