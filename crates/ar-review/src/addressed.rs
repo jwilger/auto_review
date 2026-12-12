@@ -38,7 +38,10 @@ impl FileHunks {
                 file.whole_file = Some(Region::FileDeleted);
                 break;
             }
-            if line.starts_with("rename from ") || line.starts_with("Binary files ") {
+            if line.starts_with("rename from ")
+                || line.starts_with("Binary files ")
+                || line == "GIT binary patch"
+            {
                 file.whole_file = Some(Region::Touched);
             }
         }

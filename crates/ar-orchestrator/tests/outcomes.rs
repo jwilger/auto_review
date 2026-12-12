@@ -48,7 +48,10 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         cost_usd: 0.015,
     };
     store
-        .record_findings(&run, &["near", "far", "gone", "old"].map(finding))
+        .record_findings(
+            &run,
+            &["near", "far", "gone", "old", "binary", "literal"].map(finding),
+        )
         .await?;
     store
         .record_feedback(
@@ -103,6 +106,12 @@ diff --git a/old b/new
 similarity index 100%
 rename from old
 rename to new
+diff --git a/binary b/binary
+Binary files a/binary and b/binary differ
+diff --git a/literal b/literal
+GIT binary patch
+literal 0
+HcmV?d00001
 ";
     for (base, response) in [
         ("first", ResponseTemplate::new(200).set_body_string(diff)),
@@ -126,6 +135,8 @@ rename to new
     let expected = [
         "pending",
         "addressed",
+        "pending",
+        "pending",
         "pending",
         "pending",
         "not_addressed",
