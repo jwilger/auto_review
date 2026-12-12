@@ -22,21 +22,19 @@ mod tests {
     #[expect(clippy::expect_used, reason = "assert public host response")]
     async fn inline_review_comments_page_without_inventory_headers() {
         let (server, client) = setup("15.0.0", json!({})).await;
-        let first: Vec<_> = (1..=50)
-            .map(|id| json!({"id":id, "comments_count":0}))
-            .collect();
-        reviews(
-            &server,
-            "1",
-            ResponseTemplate::new(200).set_body_json(first),
-        )
-        .await;
-        reviews(
-            &server,
-            "2",
-            ResponseTemplate::new(200).set_body_json(json!([{"id":51}])),
-        )
-        .await;
+        // The instance can silently clamp the requested 50 rows to one.
+        for (page, rows) in [
+            ("1", json!([{"id":1,"comments_count":0}])),
+            ("2", json!([{"id":51}])),
+            ("3", json!([])),
+        ] {
+            reviews(
+                &server,
+                page,
+                ResponseTemplate::new(200).set_body_json(rows),
+            )
+            .await;
+        }
         review_comments(
             &server,
             51,

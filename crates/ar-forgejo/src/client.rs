@@ -50,7 +50,7 @@ const PAGINATION_PAGE_SIZE: usize = 50;
 
 /// Submission reconciliation requires explicit proof of completeness.
 enum ReviewListing {
-    /// Use conventional short-page termination when headers are unavailable.
+    /// Read through an empty page when headers are unavailable and limits can be clamped.
     InlineComments,
     /// Fail closed without pagination metadata.
     Submission,
@@ -864,7 +864,7 @@ impl Client {
                 continue;
             }
             if expected_total.is_none() && matches!(listing, ReviewListing::InlineComments) {
-                if visible < PAGINATION_PAGE_SIZE {
+                if visible == 0 {
                     return Ok(all);
                 }
                 continue;
