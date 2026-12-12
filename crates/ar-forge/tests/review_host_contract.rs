@@ -176,3 +176,17 @@ async fn default_bot_login_is_an_error() {
 
     assert!(error.message().contains("bot login"), "{error}");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "this integration test exercises the public trait object"
+)]
+async fn default_inline_review_comments_is_an_error() {
+    let host: &dyn ar_forge::ReviewHost = &FakeHost;
+
+    assert!(host
+        .list_inline_review_comments("owner", "repo", 7)
+        .await
+        .is_err());
+}

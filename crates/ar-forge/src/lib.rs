@@ -351,6 +351,20 @@ pub trait ReviewHost: Send + Sync {
         pr_number: u64,
     ) -> Result<Vec<ChangedFile>, HostError>;
 
+    /// List inline review comments by all authors, including replies.
+    /// Callers can match the author against [`Self::bot_login`].
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<InlineReviewComment>, HostError> {
+        Err(HostError::new(format!(
+            "inline review comments not available for {owner}/{repo}#{pr_number}"
+        )))
+    }
+
     async fn list_pr_review_comments(
         &self,
         owner: &str,
@@ -609,6 +623,28 @@ pub struct PullReviewSummary {
     pub state: String,
     #[serde(default)]
     pub user: PrReviewCommentUser,
+}
+
+/// A posted review comment with its file anchor and thread metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "both workspace forge adapters construct this record by struct literal"
+)]
+pub struct InlineReviewComment {
+    /// Login, or empty when the account has been deleted.
+    pub author: String,
+    pub body: String,
+    pub id: u64,
+    pub in_reply_to: Option<u64>,
+    /// One-based start, absent when the host has no current line.
+    pub line: Option<u64>,
+    /// Inclusive end, only present for ranges.
+    pub line_end: Option<u64>,
+    pub path: String,
+    /// GitHub REST does not expose thread resolution.
+    pub resolved: Option<bool>,
+    pub review_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
