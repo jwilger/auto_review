@@ -2018,10 +2018,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 return Err(ar_forge::HostError::new("response lost after dismissal"));
             }
             if self.stale_request == Some(StaleRequest::Refused) {
-                return Err(ar_forge::HostError::dismissal_response(
-                    403,
-                    "dismissal refused",
-                ));
+                return Err(ar_forge::HostError::refused_dismissal("dismissal refused"));
             }
             Ok(())
         }

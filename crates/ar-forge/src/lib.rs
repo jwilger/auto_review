@@ -21,19 +21,6 @@ impl HostError {
         self.refused
     }
 
-    /// Preserve an explicit dismissal refusal. A timeout, rate limit or
-    /// server error leaves the outcome unknown.
-    #[inline]
-    pub fn dismissal_response(status: u16, message: impl Into<String>) -> Self {
-        let mut error = Self::new(message);
-        let lower = error.message.to_ascii_lowercase();
-        error.refused = status == 403
-            && !lower.contains("rate limit")
-            && !lower.contains("rate-limit")
-            && !lower.contains("too many requests");
-        error
-    }
-
     #[must_use = "reading the message has no side effect"]
     #[inline]
     pub fn message(&self) -> &str {
@@ -45,6 +32,15 @@ impl HostError {
         Self {
             message: message.into(),
             refused: false,
+        }
+    }
+
+    /// Use only for a complete response explicitly denying permission to dismiss.
+    #[inline]
+    pub fn refused_dismissal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: true,
         }
     }
 }

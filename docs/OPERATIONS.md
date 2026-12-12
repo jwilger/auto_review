@@ -918,10 +918,12 @@ described in the [user guide](./USER-GUIDE.md#merge-recommendation).
 There is no operator ceiling or `AR_APPROVAL_MAX_MODE` environment variable.
 
 Check dismissal permissions before rollout. If the host explicitly denies
-dismissal of the bot's previous change request, `on` and `shadow` allow a logged clearing
-approval. The host can count it as an approval despite its explanatory
+dismissal of the bot's previous change request, `on` and `shadow` allow a
+logged clearing approval. The host can count it as an approval despite its explanatory
 text. Timeouts, rate limits and server errors leave the review as a comment.
-With `off`, manual intervention may be needed to clear the block.
+The bot requires a complete HTTP 403 response with a recognized permission
+message. An unfamiliar, missing or truncated response leaves the old block
+for manual verification, as does a denied dismissal in `off`.
 
 ## 9.1 Forgejo review-comment resolution gap
 
