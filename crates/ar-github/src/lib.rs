@@ -478,6 +478,12 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .map_err(|error| host_error(&error))
     }
 
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "github"
+    }
+
     #[inline]
     async fn resolve_owned_review_thread(
         &self,
@@ -2292,7 +2298,7 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
             (None, None) => String::new(),
         };
         body.push_str("\n\n#### `");
-        body.push_str(&comment.path);
+        body.push_str(&comment.path.replace("<!--", r"<\!--"));
         body.push('`');
         body.push_str(&location);
         body.push_str("\n\n");

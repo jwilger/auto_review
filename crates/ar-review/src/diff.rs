@@ -10,7 +10,10 @@
 //! A more sophisticated strategy (importance-rank hunks, summarize
 //! remainder) is a Milestone 2 follow-up; this is the pragmatic floor.
 
+use crate::ignored::{extract_diff_path, split_diff_sections};
+use crate::scope::file_edits;
 use core::iter;
+use std::path::Path;
 
 /// Default cap. Roughly ~25k tokens in worst-case English; well below
 /// even a small reasoning model's context window.
@@ -20,6 +23,43 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 100_000;
 /// verifier). Cheap-tier models often have
 /// 32K-token windows; 40 KiB stays comfortably inside.
 pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
+
+/// Collect at most three consecutive new-side lines, including context.
+/// A patch may end mid-range. Prefer the checkout over a partial anchor.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn anchor_text(
+    diff: &str,
+    workspace: Option<&Path>,
+    finding: &ar_prompts::ReviewFinding,
+) -> String {
+    let start = finding.line_start;
+    let end = finding
+        .line_end
+        .unwrap_or(start)
+        .clamp(start, start.saturating_add(2));
+    let mut lines = Vec::new();
+    if let Some(section) = split_diff_sections(diff)
+        .into_iter()
+        .find(|section| extract_diff_path(section).as_deref() == Some(finding.path.as_str()))
+    {
+        file_edits(section, |number, text| {
+            if (start..=end).contains(&number) {
+                lines.push(text);
+            }
+        });
+    }
+    if lines.len() != (start..=end).count() {
+        if let Some(file) = workspace.and_then(|root| {
+            crate::read_file(root, &finding.path, Some(start), Some(end), usize::MAX).ok()
+        }) {
+            return file.content.trim().to_owned();
+        }
+    }
+    lines.join("\n").trim().to_owned()
+}
 
 /// Cap `body` at `max_bytes` for inclusion in an LLM prompt.
 ///

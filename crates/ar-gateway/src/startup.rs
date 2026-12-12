@@ -1726,8 +1726,10 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     if let Some(max) = review_concurrency {
         tracing::info!(max, "review concurrency cap enabled (per provider)");
     }
+    let feedback_hint = parse_env::<bool>("AR_FINDING_FEEDBACK_HINT").unwrap_or(true);
     let with_shared_review_state = |builder: SpawningDispatcher| {
         let configured_builder = builder
+            .with_finding_feedback_hint(feedback_hint)
             .with_history(Arc::clone(&history))
             .with_learnings(Arc::clone(&learnings))
             .with_vector_store(Arc::clone(&vector_store))

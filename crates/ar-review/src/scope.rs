@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 /// Reviewable line and file-level edits in a file patch.
 #[derive(Default)]
-struct FileEdits {
+pub struct FileEdits {
     /// Added lines in the new file.
     added: Vec<u32>,
     /// Removed lines in the old file.
@@ -48,7 +48,9 @@ impl<'diff> PrScope<'diff> {
         Self(
             split_diff_sections(diff)
                 .into_iter()
-                .filter_map(|section| Some((extract_diff_path(section)?, file_edits(section))))
+                .filter_map(|section| {
+                    Some((extract_diff_path(section)?, file_edits(section, |_, _| {})))
+                })
                 .collect(),
         )
     }
@@ -68,7 +70,7 @@ fn range_start(range: &str, prefix: char) -> Option<u32> {
 }
 
 /// Walk hunk lines, advancing each side only when that side contains the line.
-fn file_edits(section: &str) -> FileEdits {
+pub fn file_edits<'line>(section: &'line str, mut visit: impl FnMut(u32, &'line str)) -> FileEdits {
     let mut edits = FileEdits {
         file_delta: has_file_delta(section),
         ..FileEdits::default()
@@ -88,6 +90,9 @@ fn file_edits(section: &str) -> FileEdits {
         let Some(&mut (ref mut old, ref mut new)) = position.as_mut() else {
             continue;
         };
+        if let Some(content) = line.strip_prefix(['+', ' ']) {
+            visit(*new, content);
+        }
         match line.as_bytes().first().copied() {
             Some(b'+') => {
                 edits.added.push(*new);

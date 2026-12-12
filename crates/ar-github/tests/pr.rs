@@ -1197,7 +1197,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
         commit_id: "head-sha".to_owned(),
         event: ar_forge::ReviewEvent::RequestChanges,
         comments: vec![ar_forge::ReviewComment {
-            path: "src/lib.rs".to_owned(),
+            path: "src/<!-- lib.rs".to_owned(),
             body: "Outside the diff.".to_owned(),
             old_position: None,
             new_position: Some(900),
@@ -1210,7 +1210,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
             "commit_id": "head-sha",
             "event": "REQUEST_CHANGES",
             "comments": [
-                {"path": "src/lib.rs", "line": 900, "side": "RIGHT", "body": "Outside the diff."}
+                {"path": "src/<!-- lib.rs", "line": 900, "side": "RIGHT", "body": "Outside the diff."}
             ]
         })))
         .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
@@ -1223,7 +1223,7 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/pulls/7/reviews"))
         .and(body_json(serde_json::json!({
-            "body": "Summary\n\n---\n\n**Inline comments that GitHub could not anchor to the diff:**\n\n#### `src/lib.rs` line 900\n\nOutside the diff.",
+            "body": "Summary\n\n---\n\n**Inline comments that GitHub could not anchor to the diff:**\n\n#### `src/<\\!-- lib.rs` line 900\n\nOutside the diff.",
             "commit_id": "head-sha",
             "event": "REQUEST_CHANGES"
         })))

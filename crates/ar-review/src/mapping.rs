@@ -1,12 +1,14 @@
 //! Map validated review output to a repository-host review request.
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
-use crate::diff::char_boundary_prefix;
+use crate::diff::{anchor_text, char_boundary_prefix};
+use crate::fingerprint::{finding_id, fp_anchor, fp_text};
 use crate::outstanding::FAILED_METADATA;
-use crate::threads::ThreadStatus;
+use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
+use std::path::Path;
 
 /// Cap on the rendered review body posted to Forgejo. Forgejo
 /// accepts large review bodies but a multi-MB markdown blob from
@@ -41,6 +43,135 @@ const FINDING_TITLE_MAX_BYTES: usize = 120;
 )]
 pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
 
+/// Coordinates shared by all inline comments in a review.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) struct Posting<'review> {
+    /// Local comparison provenance, when available.
+    pub comparison: Option<&'review str>,
+    /// Reviewed patch, never the incremental walkthrough.
+    pub diff: &'review str,
+    /// Reviewed commit.
+    pub head_sha: &'review str,
+    /// Advertise reply commands.
+    pub hint: bool,
+    /// Repository name including its owner.
+    pub owner_repo: &'review str,
+    /// Pull request number.
+    pub pr: u64,
+    /// Host namespace.
+    pub provider: &'review str,
+    /// Fallback source for anchors outside the patch.
+    pub workspace: Option<&'review Path>,
+}
+
+/// One inline finding in the order submitted to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PostedFinding {
+    /// Model classification.
+    pub category: ar_prompts::FindingCategory,
+    /// Versioned code fingerprint.
+    pub fp_anchor: String,
+    /// Versioned description fingerprint.
+    pub fp_text: String,
+    /// PR-head-specific identity.
+    pub id: String,
+    /// Last line when the model supplied a range.
+    pub line_end: Option<u32>,
+    /// First line.
+    pub line_start: u32,
+    /// First 280 Unicode characters of the original message.
+    pub message_excerpt: String,
+    /// Repository-relative path.
+    pub path: String,
+    /// Posted severity.
+    pub severity: ReviewSeverity,
+    /// Original title, possibly blank.
+    pub title: String,
+}
+
+/// Append trusted metadata only after capping and escaping model output.
+fn stamp(
+    comment: &mut ReviewComment,
+    finding: &ReviewFinding,
+    posting: &Posting<'_>,
+) -> PostedFinding {
+    if let Some(base) = posting.comparison {
+        stamp_comparison(comment, base);
+    }
+    let code = anchor_text(posting.diff, posting.workspace, finding);
+    let anchor = fp_anchor(&finding.path, finding.category.as_str(), &code);
+    let description = if finding.title.trim().is_empty() {
+        &finding.message
+    } else {
+        &finding.title
+    };
+    let text = fp_text(&finding.path, description);
+    let id = finding_id(
+        posting.provider,
+        posting.owner_repo,
+        posting.pr,
+        posting.head_sha,
+        &anchor,
+        &text,
+    );
+    if posting.hint {
+        comment.body.push_str(&feedback_hint(&id));
+    }
+    let marker = format!("\n\n<!-- auto-review:finding v1 id={id} a={anchor} t={text} -->");
+    comment.body.push_str(&marker);
+    PostedFinding {
+        category: finding.category,
+        fp_anchor: anchor,
+        fp_text: text,
+        id,
+        line_end: finding.line_end,
+        line_start: finding.line_start,
+        message_excerpt: finding.message.chars().take(280).collect(),
+        path: finding.path.clone(),
+        severity: finding.severity,
+        title: finding.title.clone(),
+    }
+}
+
+/// Human-readable reference preceding a v1 marker.
+fn feedback_hint(id: &str) -> String {
+    format!("\n\n<sub>ar:{id:.8} \u{b7} reply @auto-review addressed | wontfix | incorrect</sub>")
+}
+
+/// Strip only a complete trailing v1 marker and its matching optional hint.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn strip_marker(body: &str) -> &str {
+    let Some((content, suffix)) = body.rsplit_once("\n\n<!-- auto-review:finding v1 id=") else {
+        return body;
+    };
+    let Some((id, rest)) = suffix.split_once(" a=") else {
+        return body;
+    };
+    let Some((anchor, text)) = rest
+        .strip_suffix(" -->")
+        .and_then(|fields| fields.split_once(" t="))
+    else {
+        return body;
+    };
+    if id.len() == 32
+        && anchor.len() == 12
+        && text.len() == 12
+        && [id, anchor, text]
+            .iter()
+            .all(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return content.strip_suffix(&feedback_hint(id)).unwrap_or(content);
+    }
+    body
+}
+
 /// Map a validated [`ReviewOutput`] to a Forgejo [`CreateReviewRequest`].
 ///
 /// Conventions:
@@ -67,9 +198,18 @@ pub fn map_review(
     head_sha: &str,
     metadata_blocks: bool,
 ) -> CreateReviewRequest {
-    let (mut request, _) = map_review_with_evidence(
+    let (mut request, _, _) = map_review_with_evidence(
         out,
-        head_sha,
+        &Posting {
+            comparison: None,
+            diff: "",
+            head_sha,
+            hint: true,
+            owner_repo: "",
+            pr: 0,
+            provider: "forgejo",
+            workspace: None,
+        },
         metadata_blocks,
         &[],
         &ThreadStatus::default(),
@@ -87,13 +227,14 @@ pub fn map_review(
 )]
 pub(super) fn map_review_with_evidence(
     out: &ReviewOutput,
-    head_sha: &str,
+    posting: &Posting<'_>,
     metadata_blocks: bool,
     uncertain: &[ReviewFinding],
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
-) -> (CreateReviewRequest, MergeRecommendation) {
+) -> (CreateReviewRequest, MergeRecommendation, Vec<PostedFinding>) {
+    let mut posted = Vec::new();
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
     let mut suggestions = Vec::new();
@@ -115,6 +256,7 @@ pub(super) fn map_review_with_evidence(
             if uncertain.contains(finding) {
                 comment.body.push_str(UNCERTAINTY_FOOTER);
             }
+            posted.push(stamp(&mut comment, finding, posting));
             comments.push(comment);
         }
     }
@@ -164,11 +306,12 @@ pub(super) fn map_review_with_evidence(
     (
         CreateReviewRequest {
             body: summary,
-            commit_id: head_sha.to_owned(),
+            commit_id: posting.head_sha.to_owned(),
             event,
             comments,
         },
         recommendation,
+        posted,
     )
 }
 
@@ -222,6 +365,7 @@ pub(super) fn render_body(out: &ReviewOutput, mut body: String) -> String {
         body.push_str(out.mermaid.trim());
         body.push_str("\n```");
     }
+    body = body.replace("<!--", r"<\!--");
     if body.len() > REVIEW_BODY_MAX_BYTES {
         let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
         let prefix_bytes = char_boundary_prefix(&body, prefix_budget).len();
@@ -262,7 +406,7 @@ fn append_withheld_paths(body: &mut String, mut paths: Vec<String>) {
 pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
     ReviewComment {
         path: finding.path.clone(),
-        body: finding_body(finding),
+        body: finding_body(finding).replace("<!--", r"<\!--"),
         old_position: (finding.side == FindingSide::Old).then_some(finding.line_start),
         new_position: (finding.side != FindingSide::Old).then_some(finding.line_start),
     }
@@ -270,13 +414,14 @@ pub(super) fn finding_to_comment(finding: &ReviewFinding) -> ReviewComment {
 
 /// Render the content shared by inline and summary findings.
 fn finding_body(finding: &ReviewFinding) -> String {
-    let message = if finding.message.len() > FINDING_MESSAGE_MAX_BYTES {
+    let escaped = finding.message.replace("<!--", r"<\!--");
+    let message = if escaped.len() > FINDING_MESSAGE_MAX_BYTES {
         format!(
             "{}… [truncated]",
-            char_boundary_prefix(&finding.message, FINDING_MESSAGE_MAX_BYTES)
+            char_boundary_prefix(&escaped, FINDING_MESSAGE_MAX_BYTES)
         )
     } else {
-        finding.message.clone()
+        escaped
     };
     let label = severity_label(finding.severity);
     let title = sanitize_title(&finding.title);
@@ -355,6 +500,96 @@ fn severity_label(severity: ReviewSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn moved_anchor_uses_context_and_limits_the_range_to_three_lines() {
+        let patch = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,4 +1,4 @@\n-old\n+ first\n second\n third\n fourth\n";
+        let code = anchor_text(patch, None, &finding(ReviewSeverity::Error, 1, Some(4)));
+        assert_eq!(code, "first\nsecond\nthird");
+        let moved = patch.replace("+1,4", "+21,4");
+        assert_eq!(
+            anchor_text(&moved, None, &finding(ReviewSeverity::Error, 21, Some(24))),
+            code
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture setup errors must fail the test"
+    )]
+    fn missing_context_uses_checkout() {
+        let root = tempfile::tempdir().expect("temporary checkout");
+        fs::create_dir_all(root.path().join("src")).expect("source directory");
+        fs::write(
+            root.path().join("src/x.rs"),
+            "before\n  start\nend  \nafter",
+        )
+        .expect("write source");
+        let patch = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,0 +2 @@\n+  start\n";
+        assert_eq!(
+            anchor_text(
+                patch,
+                Some(root.path()),
+                &finding(ReviewSeverity::Error, 2, Some(3))
+            ),
+            "start\nend"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "missing expected findings must fail the test"
+    )]
+    fn posted_matches_unique_inline_comments_even_without_hints() {
+        let mut blocker = finding(ReviewSeverity::Error, 2, Some(3));
+        blocker.message = "\u{2600}".repeat(300);
+        let out = output(
+            "",
+            vec![
+                blocker.clone(),
+                blocker,
+                finding(ReviewSeverity::Warning, 1, None),
+                finding(ReviewSeverity::Error, 0, None),
+            ],
+        );
+        let posting = Posting {
+            comparison: None,
+            diff: "",
+            head_sha: "abc",
+            hint: false,
+            owner_repo: "o/r",
+            pr: 7,
+            provider: "github",
+            workspace: None,
+        };
+        let (req, _, posted) = map_review_with_evidence(
+            &out,
+            &posting,
+            false,
+            &[],
+            &ThreadStatus::default(),
+            Vec::new(),
+            ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
+        );
+        assert_eq!(posted.len(), 1);
+        let entry = posted.first().expect("posted finding");
+        assert_eq!(req.comments.len(), 1);
+        let comment = req.comments.first().expect("inline comment");
+        assert_eq!(entry.message_excerpt, "\u{2600}".repeat(280));
+        assert_eq!(
+            entry.id,
+            finding_id("github", "o/r", 7, "abc", &entry.fp_anchor, &entry.fp_text)
+        );
+        assert!(comment.body.contains(&entry.id));
+        assert!(!comment.body.contains("<sub>"));
+        assert_eq!(
+            strip_marker(&comment.body),
+            finding_to_comment(out.findings.first().expect("blocker")).body
+        );
+    }
 
     fn output(summary: &str, findings: Vec<ReviewFinding>) -> ReviewOutput {
         ReviewOutput {
@@ -713,7 +948,7 @@ mod tests {
             category: ar_prompts::FindingCategory::Correctness,
         };
         let req = output_to_review_request(&output("ok", vec![finding]), "x");
-        let comment_body = &req.comments[0].body;
+        let comment_body = strip_marker(&req.comments[0].body);
         assert!(comment_body.contains("[truncated]"));
         assert!(
             comment_body.len() < FINDING_MESSAGE_MAX_BYTES + 64,
