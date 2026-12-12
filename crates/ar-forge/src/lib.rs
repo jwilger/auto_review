@@ -7,19 +7,31 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("repository host error: {message}")]
 pub struct HostError {
-    /// A failed prerequisite prevented sending the write.
-    before_write: bool,
     /// Human-readable failure description, rendered by `Display`.
     message: String,
+    /// Only a confirmed permission refusal can authorize a clearing approval.
+    refused: bool,
 }
 
 impl HostError {
-    /// Mark a failed prerequisite so callers cannot mistake it for a refused mutation.
-    #[must_use = "the returned error identifies an unattempted write"]
+    /// Whether the host explicitly refused to dismiss the request.
+    #[must_use = "an unknown outcome cannot authorize a clearing approval"]
     #[inline]
-    pub fn before_write(mut self) -> Self {
-        self.before_write = true;
-        self
+    pub fn dismissal_refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Preserve an explicit dismissal refusal. A timeout, rate limit or
+    /// server error leaves the outcome unknown.
+    #[inline]
+    pub fn dismissal_response(status: u16, message: impl Into<String>) -> Self {
+        let mut error = Self::new(message);
+        let lower = error.message.to_ascii_lowercase();
+        error.refused = status == 403
+            && !lower.contains("rate limit")
+            && !lower.contains("rate-limit")
+            && !lower.contains("too many requests");
+        error
     }
 
     #[must_use = "reading the message has no side effect"]
@@ -31,16 +43,9 @@ impl HostError {
     #[inline]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
-            before_write: false,
             message: message.into(),
+            refused: false,
         }
-    }
-
-    /// Whether the client knows that the write was never attempted.
-    #[must_use = "the result distinguishes skipped writes from refusals"]
-    #[inline]
-    pub fn write_skipped(&self) -> bool {
-        self.before_write
     }
 }
 
@@ -246,8 +251,7 @@ pub trait ReviewHost: Send + Sync {
         let _: &str = message;
         Err(HostError::new(format!(
             "review dismissal not available for {owner}/{repo}#{pr_number} review {review_id}"
-        ))
-        .before_write())
+        )))
     }
 
     /// Replace the body of an existing top-level issue/PR comment.

@@ -580,7 +580,7 @@ On Forgejo and GitHub, automatic approval for merge readiness requires
 `approval.mode: on` on the trusted base branch and a deterministic Ready
 recommendation. The default `shadow` reports eligibility. Every mode keeps
 blocking findings and failed checks blocking. Before commenting, the bot
-attempts to dismiss its own stale change request. A failed dismissal can
+attempts to dismiss its own stale change request. An explicit refusal can
 trigger a logged, explicitly labeled clearing approval in `on` or `shadow`
 even when human review is recommended. Branch protection can count that
 approval. Automatic approval is forbidden in `off`, for self-authored PRs

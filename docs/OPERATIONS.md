@@ -917,10 +917,11 @@ Configure `critical_paths`, `allowed_authors`, `exclude_authors`,
 described in the [user guide](./USER-GUIDE.md#merge-recommendation).
 There is no operator ceiling or `AR_APPROVAL_MAX_MODE` environment variable.
 
-Check dismissal permissions before rollout. If dismissal of the bot's
-previous change request fails, `on` and `shadow` allow a logged clearing
+Check dismissal permissions before rollout. If the host explicitly denies
+dismissal of the bot's previous change request, `on` and `shadow` allow a logged clearing
 approval. The host can count it as an approval despite its explanatory
-text. With `off`, manual intervention may be needed to clear the block.
+text. Timeouts, rate limits and server errors leave the review as a comment.
+With `off`, manual intervention may be needed to clear the block.
 
 ## 9.1 Forgejo review-comment resolution gap
 

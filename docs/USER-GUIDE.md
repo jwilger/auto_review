@@ -345,7 +345,7 @@ resolve its own addressed threads and edit the PR title and body to add or
 remove override markers. Chat approvals have a separate allowlist.
 
 Before commenting on a non-blocking review, the bot tries to dismiss its
-own latest outstanding change request. If dismissal fails, `shadow` and
+own latest outstanding change request. If the host refuses dismissal, `shadow` and
 `on` can post a labeled **clearing approval** instead. This only clears
 the old block. The host can still count it toward branch protection, even
 when the bot recommends human review. The automatic reviewer never approves

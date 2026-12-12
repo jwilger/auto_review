@@ -23,11 +23,11 @@ approves for merge readiness, and only on a deterministic Ready result.
 All modes request changes for blocking reviews.
 
 Before posting a non-blocking comment, dismiss the bot's own stale change
-request after rechecking its identity. If dismissal fails, log the failure
+request after rechecking its identity. If the host denies dismissal, log it
 and submit an approval explicitly labeled as clearing only that request.
 Never approve automatically in `off`, for the bot's own PRs, or with
-unknown identities or an invalid policy. A lookup failure alone does
-not authorize a clearing approval.
+unknown identities or an invalid policy. A lookup failure, rate limit, server
+error or lost response cannot authorize a clearing approval.
 
 ## Consequences
 

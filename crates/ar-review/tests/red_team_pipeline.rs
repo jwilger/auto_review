@@ -132,7 +132,7 @@ impl ar_review::ReviewHost for RecordingHost {
         );
         *self.dismissed.lock().expect("dismissal") = true;
         if self.stale == Some(false) {
-            return Err(ar_forge::HostError::new("refused"));
+            return Err(ar_forge::HostError::dismissal_response(403, "refused"));
         }
         Ok(())
     }

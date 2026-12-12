@@ -82,9 +82,7 @@ impl ReviewHost for PublicationHost<'_> {
         review_id: u64,
         message: &str,
     ) -> Result<(), HostError> {
-        self.check(owner, repo, pr_number)
-            .await
-            .map_err(HostError::before_write)?;
+        self.check(owner, repo, pr_number).await?;
         self.host
             .dismiss_review(owner, repo, pr_number, review_id, message)
             .await

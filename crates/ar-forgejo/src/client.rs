@@ -89,6 +89,8 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("invalid base URL: {0}")]
     InvalidBaseUrl(String),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -1052,7 +1054,16 @@ impl ar_forge::ReviewHost for Client {
         json_status(self.http.post(url), &Dismiss { message })
             .await
             .map(|_| ())
-            .map_err(|error| host_error(&error))
+            .map_err(|error| {
+                if let Error::Api { status, body } = error {
+                    ar_forge::HostError::dismissal_response(
+                        status,
+                        format!("API error {status}: {body}"),
+                    )
+                } else {
+                    host_error(&error)
+                }
+            })
     }
 
     #[inline]
@@ -1388,6 +1399,16 @@ where
     let status = resp.status();
     if !status.is_success() {
         let total = resp.content_length().and_then(|n| usize::try_from(n).ok());
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (resp.headers().contains_key("retry-after")
+                || resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
         // Preserve the refusal even if the server interrupts the response.
         let mut prefix = Vec::new();
         while let Ok(Some(chunk)) = resp.chunk().await {
@@ -1782,6 +1803,7 @@ mod tests {
             .dismiss_review("o", "r", 7, 43, "fixed")
             .await
             .expect_err("expected 403");
+        assert!(err.dismissal_refused());
         assert!(err.message().contains("403"));
         assert!(err.message().contains("[+3976 bytes]"));
         assert!(err.message().len() < 1200);

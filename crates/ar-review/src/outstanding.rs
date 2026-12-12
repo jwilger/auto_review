@@ -33,16 +33,16 @@ pub enum Cleared {
     Unchanged,
 }
 
-/// Only a failed dismissal of a confirmed request permits a clearing approval.
+/// Only an explicitly refused dismissal of a confirmed request permits a clearing approval.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
 pub(super) enum DismissFailure {
-    /// Could not confirm a prior request.
-    Lookup(HostError),
-    /// The dismissal call failed.
+    /// The host explicitly denied dismissal.
     Refused(HostError),
+    /// Could not confirm a prior request or the outcome of a write.
+    Unconfirmed(HostError),
 }
 
 /// Lookup and dismissal errors are separate from review submission.
@@ -67,7 +67,7 @@ pub async fn clear_stale_change_request(
     try_dismiss(host, owner, repo, pr, assessed_review_id, head_sha)
         .await
         .map_err(|failure| match failure {
-            DismissFailure::Lookup(error) | DismissFailure::Refused(error) => error,
+            DismissFailure::Unconfirmed(error) | DismissFailure::Refused(error) => error,
         })
 }
 
@@ -95,14 +95,14 @@ pub(super) async fn try_dismiss(
                 "could not identify bot for review dismissal"
             );
         })
-        .map_err(DismissFailure::Lookup)?;
+        .map_err(DismissFailure::Unconfirmed)?;
     let reviews = host
         .list_pull_reviews_for_update(owner, repo, pr)
         .await
         .inspect_err(|_| {
             tracing::warn!(owner, repo, pr, "could not look up stale change request");
         })
-        .map_err(DismissFailure::Lookup)?;
+        .map_err(DismissFailure::Unconfirmed)?;
     let Some(review) = latest_bot_review(reviews, &bot_login) else {
         return Ok(Cleared::Unchanged);
     };
@@ -122,10 +122,10 @@ pub(super) async fn try_dismiss(
             );
         })
         .map_err(|error| {
-            if error.write_skipped() {
-                DismissFailure::Lookup(error)
-            } else {
+            if error.dismissal_refused() {
                 DismissFailure::Refused(error)
+            } else {
+                DismissFailure::Unconfirmed(error)
             }
         })?;
     Ok(Cleared::Dismissed)

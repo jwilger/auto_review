@@ -1843,6 +1843,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         GuardFailure,
         Incomplete,
         Refused,
+        ResponseLost,
     }
 
     #[derive(Default)]
@@ -2013,8 +2014,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         ) -> Result<(), ar_forge::HostError> {
             assert!(self.review_requests.lock().unwrap().is_empty());
             self.dismissals.lock().unwrap().push(review_id);
+            if self.stale_request == Some(StaleRequest::ResponseLost) {
+                return Err(ar_forge::HostError::new("response lost after dismissal"));
+            }
             if self.stale_request == Some(StaleRequest::Refused) {
-                return Err(ar_forge::HostError::new("dismissal refused"));
+                return Err(ar_forge::HostError::dismissal_response(
+                    403,
+                    "dismissal refused",
+                ));
             }
             Ok(())
         }
@@ -2902,6 +2909,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         for (request, dismissed, event) in [
             (StaleRequest::Dismissible, vec![22], Some(Comment)),
             (StaleRequest::Refused, vec![22], Some(Approved)),
+            (StaleRequest::ResponseLost, vec![22], Some(Comment)),
             (StaleRequest::Incomplete, vec![], Some(Comment)),
             (StaleRequest::GuardFailure, vec![], Some(Comment)),
             (StaleRequest::ChangedHead, vec![], None),

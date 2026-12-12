@@ -105,6 +105,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("JWT error: {0}")]
     Jwt(#[from] JwtError),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -280,7 +282,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
                 &self.installation_token,
             )
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(dismissal_error)
     }
 
     #[inline]
@@ -1800,6 +1802,16 @@ impl Client {
             return Ok(());
         }
 
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (response.headers().contains_key("retry-after")
+                || response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
         // Keep the HTTP refusal even if the proxy cuts its response short.
         // One extra byte tells cap_for_error whether to mark truncation.
         let mut prefix = Vec::new();
@@ -2278,6 +2290,15 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
 /// keeping its `Display` text as the message.
 fn host_error(error: &Error) -> ar_forge::HostError {
     ar_forge::HostError::new(error.to_string())
+}
+
+/// A failed write does not by itself imply refusal.
+fn dismissal_error(error: Error) -> ar_forge::HostError {
+    if let Error::Api { status, body } = error {
+        ar_forge::HostError::dismissal_response(status, format!("API error {status}: {body}"))
+    } else {
+        host_error(&error)
+    }
 }
 
 /// Whether `error` is GitHub refusing a diff media type because the diff is

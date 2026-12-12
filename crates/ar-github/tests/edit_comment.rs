@@ -252,6 +252,9 @@ async fn dismiss_review_uses_installation_tokens_and_caps_errors() -> TestResult
         .await
         .err()
         .ok_or("403")?;
+    if !err.dismissal_refused() {
+        return Err("expected a refusal".into());
+    }
     assert_capped(&err, 403);
     Ok(())
 }
@@ -284,6 +287,36 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
             if !refusal.message().contains("403") || !refusal.message().contains("denied") {
                 return Err("interrupted response lost its refusal".into());
             }
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test")]
+#[tokio::test]
+async fn dismissal_requires_a_confirmed_permission_refusal() -> TestResult {
+    let github = MockServer::start().await;
+    let host = installation_host(&github)?;
+    for response in [
+        ResponseTemplate::new(403).insert_header("retry-after", "10"),
+        ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0"),
+        ResponseTemplate::new(403).set_body_string("secondary rate limit exceeded"),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(503),
+    ] {
+        let _mock = Mock::given(method("PUT"))
+            .and(path("/repos/o/r/pulls/7/reviews/42/dismissals"))
+            .respond_with(response)
+            .expect(1)
+            .mount_as_scoped(&github)
+            .await;
+        let error = host
+            .dismiss_review("o", "r", 7, 42, "fixed")
+            .await
+            .err()
+            .ok_or("expected a failure")?;
+        if error.dismissal_refused() {
+            return Err("unexpected refusal".into());
         }
     }
     Ok(())
