@@ -5,7 +5,7 @@ use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
 use serde_json::{json, Value};
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "Bearer installation-token";
@@ -527,6 +527,64 @@ async fn resolve_refuses_unowned_roots_and_requires_positive_confirmation() -> T
             .await
             .is_err());
         server.verify().await;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::default_numeric_fallback,
+    clippy::panic_in_result_fn,
+    clippy::tests_outside_test_module,
+    reason = "integration assertions use JSON wire numbers and Result for setup"
+)]
+#[tokio::test]
+async fn both_hosts_list_inline_review_comments_across_pages() -> TestResult {
+    for per_repository in [false, true] {
+        let server = MockServer::start().await;
+        let host = review_host(&server, per_repository).await?;
+        let first: Vec<_> = (1..=100)
+            .map(|id| {
+                json!({"id": id, "body": "finding", "path": "lib.rs", "line": 12,
+                    "start_line": 9, "user": {"login": "bot"}, "pull_request_review_id": 7})
+            })
+            .collect();
+        let second = vec![
+            json!({"id": 101, "body": "reply", "path": "lib.rs", "line": 11,
+                "start_line": null, "user": {"login": "human"}, "in_reply_to_id": 1,
+                "pull_request_review_id": 8}),
+            json!({"id": 102, "body": "outdated", "path": "old.rs", "line": null,
+                "start_line": null, "original_line": 2, "user": null}),
+        ];
+        for (page, rows) in [("1", first), ("2", second)] {
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls/5/comments"))
+                .and(header("authorization", TOKEN))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let rows = host.list_inline_review_comments("o", "r", 5).await?;
+        assert_eq!(rows.len(), 102);
+        let root = rows.first().ok_or("missing root")?;
+        assert_eq!(root.id, 1);
+        assert_eq!(root.body, "finding");
+        assert_eq!(root.author, "bot");
+        assert_eq!(root.path, "lib.rs");
+        assert_eq!((root.line, root.line_end), (Some(9), Some(12)));
+        assert_eq!(root.review_id, Some(7));
+        assert_eq!(root.in_reply_to, None);
+        assert_eq!(root.resolved, None);
+        let reply = rows.get(100).ok_or("missing reply")?;
+        assert_eq!((reply.line, reply.line_end), (Some(11), None));
+        assert_eq!(reply.in_reply_to, Some(1));
+        assert_eq!(reply.author, "human");
+        let outdated = rows.last().ok_or("missing outdated")?;
+        assert_eq!((outdated.line, outdated.line_end), (None, None));
+        assert_eq!(outdated.author, "");
     }
     Ok(())
 }

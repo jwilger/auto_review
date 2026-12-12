@@ -401,6 +401,18 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        self.client
+            .list_inline_review_comments(owner, repo, pr_number, &self.installation_token)
+            .await
+    }
+
+    #[inline]
     async fn list_pr_review_comments(
         &self,
         owner: &str,
@@ -1552,6 +1564,58 @@ impl Client {
             }
         }
         Ok(all)
+    }
+
+    /// Read inline anchors from the PR-wide endpoint, including replies.
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        token: &str,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Comment {
+            body: String,
+            id: u64,
+            in_reply_to_id: Option<u64>,
+            line: Option<u64>,
+            path: String,
+            pull_request_review_id: Option<u64>,
+            start_line: Option<u64>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let mut all = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{number}/comments?page={page}&per_page=100"
+                ))
+                .map_err(|error| host_error(&error))?;
+            let rows: Vec<Comment> = self
+                .get_with_installation_token(url, token)
+                .await
+                .map_err(|error| host_error(&error))?;
+            let complete = rows.len() < 100;
+            all.extend(rows.into_iter().map(|row| ar_forge::InlineReviewComment {
+                author: row.user.map_or_else(String::new, |user| user.login),
+                body: row.body,
+                id: row.id,
+                in_reply_to: row.in_reply_to_id,
+                line: row.line.map(|end| row.start_line.unwrap_or(end)),
+                line_end: row.start_line.and(row.line),
+                path: row.path,
+                resolved: None,
+                review_id: row.pull_request_review_id,
+            }));
+            if complete {
+                return Ok(all);
+            }
+        }
+        Err(ar_forge::HostError::new(
+            "incomplete GitHub inline comment pagination",
+        ))
     }
 
     /// List a pull request's conversation comments, up to 30 pages of 100.

@@ -488,6 +488,19 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .list_inline_review_comments(owner, repo, pr_number, &token)
+            .await
+    }
+
+    #[inline]
     async fn list_pr_review_comments(
         &self,
         owner: &str,
