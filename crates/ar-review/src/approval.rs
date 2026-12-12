@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Additional repository restrictions. Built-in sensitive paths always apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 #[expect(
     clippy::module_name_repetitions,

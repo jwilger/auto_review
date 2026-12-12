@@ -68,7 +68,7 @@ A change exactly at the limit passes. The bot defers to a human if the host
 file list reaches its pagination cap, if a short first page could be full
 under Forgejo’s server limit, or if a truncated local delta prevents
 checking a line limit. A missing config uses defaults. If the bot cannot fetch
-or parse the base config, it defers to a human. Invalid approval values also
+or parse the base config, it defers to a human. Unknown approval keys and invalid values also
 defer to a human while preserving the other repository settings.
 
 ## Reading inline comments
