@@ -1372,11 +1372,26 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     use ar_index::FindingStore as _;
     /// Seconds in a day.
     const SECS_PER_DAY: i64 = 86_400;
-    // The gateway trims the environment value before resolving its sibling file.
-    let history_db = match args.history_db.to_str().map(str::trim) {
-        Some("") => anyhow::bail!("history database path cannot be blank"),
-        Some(path) => Path::new(path),
-        None => &args.history_db,
+    // Only environment settings have the gateway's whitespace normalization.
+    // Explicit flags are literal file names, even when they start with a space.
+    let history_path = match args.history_db {
+        Some(path) => path,
+        None => PathBuf::from(
+            env::var("AR_HISTORY_DB")
+                .context("set --history-db or AR_HISTORY_DB")?
+                .trim(),
+        ),
+    };
+    let history_db = history_path.as_path();
+    anyhow::ensure!(
+        !history_db.as_os_str().is_empty(),
+        "history database path cannot be blank"
+    );
+    let findings_path = match args.findings_db {
+        Some(path) => (path != Path::new(":memory:")).then_some(path),
+        None => {
+            ar_index::resolve_findings_path(history_db, env::var("AR_FINDINGS_DB").ok().as_deref())
+        }
     };
     let store = ar_orchestrator::SqliteReviewHistory::open(history_db)
         .await
@@ -1389,7 +1404,7 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     let older_than_days = i64::try_from(args.older_than_days).unwrap_or(i64::MAX);
     let cutoff = now.saturating_sub(older_than_days.saturating_mul(SECS_PER_DAY));
 
-    let findings = match ar_index::resolve_findings_path(history_db, args.findings_db.as_deref()) {
+    let findings = match findings_path {
         Some(path) if path.try_exists()? => Some(path),
         Some(_) | None => None,
     };
@@ -3325,8 +3340,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            findings_db: None,
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3364,8 +3379,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            findings_db: None,
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3402,8 +3417,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            findings_db: None,
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: true,
         };

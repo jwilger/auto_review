@@ -3,6 +3,7 @@
 
 use core::error::Error;
 use sqlx::sqlite::SqliteConnectOptions;
+use std::fs;
 use std::process::Command;
 
 #[expect(
@@ -99,5 +100,57 @@ async fn t6_history_purge_memory_ignores_sibling_file() -> Result<(), Box<dyn Er
         .fetch_one(&pool)
         .await?;
     assert_eq!(count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test setup errors propagate separately"
+)]
+async fn t6_history_purge_respects_literal_paths() -> Result<(), Box<dyn Error>> {
+    for explicit_findings in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut pools = Vec::new();
+        for name in [" archive", "archive"] {
+            let folder = dir.path().join(name);
+            fs::create_dir_all(&folder)?;
+            let file = folder.join("findings.db");
+            ar_index::SqliteFindingStore::open(&file).await?;
+            let pool =
+                sqlx::SqlitePool::connect_with(SqliteConnectOptions::new().filename(&file)).await?;
+            sqlx::query(
+                "INSERT INTO review_runs VALUES ('github','o','r',1,1,'sha',1,0,0,0,0,0,0,0.1)",
+            )
+            .execute(&pool)
+            .await?;
+            pools.push(pool);
+        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+        cmd.current_dir(dir.path())
+            .env_remove("AR_FINDINGS_DB")
+            .env("AR_HISTORY_DB", "archive/history.db")
+            .args([
+                "history",
+                "purge",
+                "--older-than-days",
+                "90",
+                "--history-db",
+                " archive/history.db",
+            ]);
+        if explicit_findings {
+            cmd.args(["--findings-db", " archive/findings.db"]);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success(), "{output:?}");
+        for (pool, expected) in pools.into_iter().zip([0, 1]) {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs")
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(count, expected, "explicit_findings={explicit_findings}");
+        }
+        assert!(dir.path().join(" archive/history.db").exists());
+        assert!(!dir.path().join("archive/history.db").exists());
+    }
     Ok(())
 }
