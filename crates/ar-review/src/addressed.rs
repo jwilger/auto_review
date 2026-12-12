@@ -62,6 +62,52 @@ impl FileHunks {
     }
 }
 
+/// An incomplete response cannot prove that later edits are absent.
+fn complete_hunks(section: &str) -> Option<()> {
+    let mut remaining = None;
+    for line in section.lines().skip(1) {
+        if line == "GIT binary patch" && remaining.is_none() {
+            return Some(());
+        }
+        if line.starts_with("@@") {
+            if remaining.is_some_and(|counts| counts != (0, 0)) {
+                return None;
+            }
+            let mut parts = line.strip_prefix("@@ ")?.split_ascii_whitespace();
+            let old = hunk_count(parts.next()?.strip_prefix('-')?)?;
+            let new = hunk_count(parts.next()?.strip_prefix('+')?)?;
+            if parts.next()? != "@@" || (old == 0 && new == 0) {
+                return None;
+            }
+            remaining = Some((old, new));
+            continue;
+        }
+        if let Some(&mut (ref mut old, ref mut new)) = remaining.as_mut() {
+            match *line.as_bytes().first()? {
+                b'+' => *new = new.checked_sub(1)?,
+                b'-' => *old = old.checked_sub(1)?,
+                b' ' => {
+                    *old = old.checked_sub(1)?;
+                    *new = new.checked_sub(1)?;
+                }
+                b'\\' if line == r"\ No newline at end of file" => (),
+                _ => return None,
+            }
+        }
+    }
+    remaining
+        .is_none_or(|counts| counts == (0, 0))
+        .then_some(())
+}
+
+/// Unified diffs omit the count for a single line.
+fn hunk_count(range: &str) -> Option<u32> {
+    let (start_text, count_text) = range.split_once(',').unwrap_or((range, "1"));
+    let start = start_text.parse::<u32>().ok()?;
+    let count = count_text.parse::<u32>().ok()?;
+    (count == 0 || start > 0).then_some(count)
+}
+
 /// Index a Git compare diff once by posted path. A copy leaves its source
 /// intact. A rename moves the anchor even if its text is unchanged.
 /// An empty comparison is valid, but an unusable body or an unreadable
@@ -74,6 +120,7 @@ pub fn compare_files(diff: &str) -> Option<HashMap<String, FileHunks>> {
     }
     let mut files = HashMap::<String, FileHunks>::new();
     for section in split_diff_sections(diff) {
+        complete_hunks(section)?;
         let mut headers = section.lines().take_while(|line| !line.starts_with("@@ "));
         // A finding on a removed path can be addressed by restoring
         // that path. Keep the destination as well as the rename source.

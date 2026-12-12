@@ -364,6 +364,20 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<String, ar_forge::HostError> {
+        self.client
+            .get_outcome_diff(owner, repo, base, head, &self.installation_token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -1204,6 +1218,33 @@ impl Client {
         }
 
         Ok(Some(body))
+    }
+
+    /// GitHub's three-dot diff only describes the posted coordinates if
+    /// that immutable SHA is the actual merge base.
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+        token: &str,
+    ) -> Result<String, Error> {
+        let url = self.url(&format!(
+            "repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
+        ))?;
+        let metadata: serde_json::Value = self.get_with_installation_token(url, token).await?;
+        if metadata
+            .pointer("/merge_base_commit/sha")
+            .and_then(serde_json::Value::as_str)
+            != Some(base)
+        {
+            return Err(Error::Api {
+                status: 200,
+                body: "posted revision is not the comparison base".to_owned(),
+            });
+        }
+        self.get_compare_diff(owner, repo, base, head, token).await
     }
 
     /// Fetch a pull request.

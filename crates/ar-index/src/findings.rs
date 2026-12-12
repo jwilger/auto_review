@@ -127,6 +127,9 @@ pub struct ReviewRun {
 #[non_exhaustive]
 pub struct StoredFinding {
     pub comment_id: Option<u64>,
+    /// Version 1 stores posted-head coordinates. Earlier rows may use either side.
+    #[sqlx(default)]
+    pub coordinate_version: u32,
     pub final_head_sha: Option<String>,
     #[sqlx(flatten)]
     pub finding: Finding,

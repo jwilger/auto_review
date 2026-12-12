@@ -18,6 +18,9 @@ fn classify(files: Option<&HashMap<String, FileHunks>>, row: &StoredFinding) -> 
     let Some(file) = changes.get(&finding.path) else {
         return Verdict::NotAddressed;
     };
+    if row.coordinate_version != 1 {
+        return Verdict::Pending;
+    }
     match region_touched(file, finding.line_start, finding.line_end, DEFAULT_CONTEXT) {
         Region::Untouched => Verdict::NotAddressed,
         Region::Touched | Region::FileDeleted => Verdict::Pending,
@@ -59,13 +62,26 @@ pub async fn evaluate_pr_outcomes(
         let files = if posted == final_head_sha {
             Some(HashMap::new())
         } else {
-            host.get_compare_diff(&key.owner, &key.repo, &posted, final_head_sha)
+            host.get_outcome_diff(&key.owner, &key.repo, &posted, final_head_sha)
                 .await
                 .ok()
                 .and_then(|diff| compare_files(&diff))
         };
         for row in rows {
-            let outcome = classify(files.as_ref(), &row);
+            // A transient failure cannot invalidate a successful comparison
+            // between the same two immutable revisions.
+            let outcome = if files.is_none()
+                && row.final_head_sha.as_deref() == Some(final_head_sha)
+                && row.outcome_source.as_deref() == Some("deterministic")
+            {
+                match row.outcome.as_str() {
+                    "pending" => Verdict::Pending,
+                    "not_addressed" => Verdict::NotAddressed,
+                    _ => Verdict::Unknown,
+                }
+            } else {
+                classify(files.as_ref(), &row)
+            };
             if row.final_head_sha.as_deref() == Some(final_head_sha)
                 && row.pr_state_at_eval.as_deref() == Some(pr_state)
                 && row.outcome_source.as_deref() == Some("deterministic")

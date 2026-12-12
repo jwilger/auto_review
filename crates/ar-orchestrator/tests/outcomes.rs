@@ -8,7 +8,7 @@ use ar_index::findings::{
 use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_orchestrator::outcomes::evaluate_pr_outcomes;
 use core::error::Error;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const COMPARE: &str = "diff --git a/near b/near
@@ -42,6 +42,40 @@ GIT binary patch
 literal 0
 HcmV?d00001
 ";
+
+/// GitHub serves metadata and a diff on the same route.
+async fn comparisons(server: &MockServer) {
+    for (base, response) in [
+        ("first", ResponseTemplate::new(200).set_body_string(COMPARE)),
+        (
+            "partial",
+            ResponseTemplate::new(200).set_body_string("diff --git a/far b/far\n@@ -10 +10 @@\n"),
+        ),
+        ("rewritten", ResponseTemplate::new(200).set_body_string("")),
+        ("lost", ResponseTemplate::new(404)),
+        (
+            "invalid",
+            ResponseTemplate::new(200).set_body_string("<html>Redirected</html>"),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/compare/{base}...last")))
+            .and(header("accept", "application/vnd.github.v3.diff"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        let merge_base = if base == "rewritten" { "older" } else { base };
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/compare/{base}...last")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"merge_base_commit":{"sha":merge_base}})),
+            )
+            .mount(server)
+            .await;
+    }
+}
 
 /// A finding on lines 10–12 at each posted head.
 fn finding(file: &str) -> Finding {
@@ -106,7 +140,14 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         .await?;
     run.findings_posted = 1;
     run.errors = 1;
-    for (id, head) in [(2, "first"), (3, "lost"), (4, "last"), (5, "invalid")] {
+    for (id, head) in [
+        (2, "first"),
+        (3, "lost"),
+        (4, "last"),
+        (5, "invalid"),
+        (6, "partial"),
+        (7, "rewritten"),
+    ] {
         run.review_id = id;
         run.head_sha = head.into();
         run.posted_at = id.cast_signed().saturating_add(10);
@@ -123,21 +164,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
 async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
     let server = MockServer::start().await;
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
-    for (base, response) in [
-        ("first", ResponseTemplate::new(200).set_body_string(COMPARE)),
-        ("lost", ResponseTemplate::new(404)),
-        (
-            "invalid",
-            ResponseTemplate::new(200).set_body_string("<html>Redirected</html>"),
-        ),
-    ] {
-        Mock::given(method("GET"))
-            .and(path(format!("/repos/o/r/compare/{base}...last")))
-            .respond_with(response)
-            .expect(2)
-            .mount(&server)
-            .await;
-    }
+    comparisons(&server).await;
     let store = InMemoryFindingStore::new().await?;
     let pr = populate(&store).await?;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
@@ -155,6 +182,8 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "not_addressed",
         "unknown",
         "not_addressed",
+        "unknown",
+        "unknown",
         "unknown",
     ];
     assert_eq!(rows.len(), expected.len());
@@ -196,8 +225,78 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
             .received_requests()
             .await
             .ok_or("missing requests")?
-            .len(),
-        6
+            .iter()
+            .filter(|request| request
+                .headers
+                .get("accept")
+                .is_some_and(|value| value == "application/vnd.github.v3.diff"))
+            .count(),
+        8
     );
+    server.reset().await;
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    assert_eq!(
+        format!("{seeded:?}"),
+        format!("{:?}", store.findings_for_pr(&pr).await?)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert the public outcome after restoring an old database"
+)]
+async fn legacy_changed_files_need_judgment() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("old.sqlite");
+    let original = ar_index::SqliteFindingStore::open(&db).await?;
+    let pr = populate(&original).await?;
+    drop(original);
+    let pool = sqlx::SqlitePool::connect(db.to_str().ok_or("path")?).await?;
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_findings') WHERE name='coordinate_version')").fetch_one(&pool).await? {
+        sqlx::query("ALTER TABLE review_findings DROP COLUMN coordinate_version").execute(&pool).await?;
+    }
+    pool.close().await;
+    let store = ar_index::SqliteFindingStore::open(&db).await?;
+    let server = MockServer::start().await;
+    comparisons(&server).await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    let rows = store.findings_for_pr(&pr).await?;
+    let far = rows
+        .iter()
+        .find(|row| row.review_id == 2)
+        .ok_or("legacy row")?;
+    assert_eq!(far.outcome, "pending");
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert direct comparison for a rewritten Forgejo branch"
+)]
+async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/o/r/compare/rewritten..last.diff"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/far b/far\ndeleted file mode 100644\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let host = ar_forgejo::Client::new(&server.uri(), "test")?;
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    let rows = store.findings_for_pr(&pr).await?;
+    let removed = rows
+        .iter()
+        .find(|row| row.head_sha == "rewritten")
+        .ok_or("rewritten")?;
+    assert_eq!(removed.outcome, "pending");
     Ok(())
 }

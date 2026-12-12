@@ -217,8 +217,8 @@ impl<T: Database> FindingStore for T {
         for finding in findings {
             sqlx::query(
                 "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
-                finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(finding_id,review_id) DO NOTHING",
+                finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt,coordinate_version)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1) ON CONFLICT(finding_id,review_id) DO NOTHING",
             )
             .bind(&run.pr.provider)
             .bind(&run.pr.owner)
@@ -288,6 +288,19 @@ async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Erro
         .connect_with(options.foreign_keys(true))
         .await?;
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    // Serialize the version check and the schema change across openers.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let versioned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_findings') WHERE name='coordinate_version')",
+    ).fetch_one(&mut *tx).await?;
+    if !versioned {
+        sqlx::query(
+            "ALTER TABLE review_findings ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(pool)
 }
 

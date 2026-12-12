@@ -330,6 +330,19 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Compare from the posted tree, never from a different merge base.
+    /// Hosts whose compare route uses a merge base must override this.
+    #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<String, HostError> {
+        self.get_compare_diff(owner, repo, base, head).await
+    }
+
     async fn get_pr_diff(
         &self,
         owner: &str,

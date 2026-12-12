@@ -178,6 +178,27 @@ impl Client {
             .map_err(|()| Error::InvalidBaseUrl("failed to set clone password".into()))?;
         Ok(url.to_string())
     }
+    /// The web route takes two dots for direct tree comparisons.
+    async fn compare_range(&self, owner: &str, repo: &str, range: &str) -> Result<String, Error> {
+        let url = self
+            .base
+            .join(&format!("{owner}/{repo}/compare/{range}.diff"))?;
+        let resp = self
+            .http
+            .get(url)
+            .header(ACCEPT, "text/plain")
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: cap_for_error(&body),
+            });
+        }
+        Ok(body)
+    }
 
     /// Create a review on a pull request, optionally with inline line comments.
     ///
@@ -315,24 +336,8 @@ impl Client {
         base: &str,
         head: &str,
     ) -> Result<String, Error> {
-        let url = self
-            .base
-            .join(&format!("{owner}/{repo}/compare/{base}...{head}.diff"))?;
-        let resp = self
-            .http
-            .get(url)
-            .header(ACCEPT, "text/plain")
-            .send()
-            .await?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&body),
-            });
-        }
-        Ok(body)
+        self.compare_range(owner, repo, &format!("{base}...{head}"))
+            .await
     }
 
     /// Fetch a file's raw contents from the repo at `ref_` (a branch, tag, or
@@ -1149,6 +1154,19 @@ impl ar_forge::ReviewHost for Client {
         issue_number: u64,
     ) -> Result<Option<ar_forge::IssueSummary>, ar_forge::HostError> {
         self.get_issue(owner, repo, issue_number)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<String, ar_forge::HostError> {
+        self.compare_range(owner, repo, &format!("{base}..{head}"))
             .await
             .map_err(|error| host_error(&error))
     }
