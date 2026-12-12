@@ -11,7 +11,7 @@ use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_orchestrator::outcomes::evaluate_pr_outcomes;
 use core::error::Error;
 use tokio::sync::Notify;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const COMPARE: &str = "diff --git a/near b/near
@@ -417,6 +417,21 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .expect(1)
         .mount(&server)
         .await;
+    for (sha, changed, mode) in [("first", "1", "100644"), ("last", "2", "100755")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/repos/o/r/git/trees/{sha}")))
+            .and(query_param("recursive", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "truncated": false,
+                "tree":[
+                    {"type":"blob","path":"binary","sha":"a".repeat(40),"mode":"100644"},
+                    {"type":"blob","path":"far","sha":changed.repeat(40),"mode":"100644"},
+                    {"type":"blob","path":"gone","sha":"c".repeat(40),"mode":mode}
+                ]
+            })))
+            .mount(&server)
+            .await;
+    }
     let host = ar_forgejo::Client::new(&server.uri(), "test")?;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
     let rows = store.findings_for_pr(&pr).await?;
@@ -435,6 +450,17 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .find(|row| row.finding.path == "near")
         .ok_or("changed near")?;
     assert_eq!(changed.outcome, "pending");
+    for (name, expected) in [
+        ("binary", "not_addressed"),
+        ("gone", "unknown"),
+        ("old", "unknown"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.finding.path == name)
+            .ok_or("unverified file")?;
+        assert_eq!(row.outcome, expected, "{name}");
+    }
     Ok(())
 }
 
@@ -444,7 +470,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
     reason = "assert stored outcomes while setup errors propagate"
 )]
 async fn failed_overlap_preserves_the_judge_queue() -> Result<(), Box<dyn Error>> {
-    for failed_sha in ["last", "previous"] {
+    for failed_sha in ["last", "previous", "next"] {
         let store = InMemoryFindingStore::new().await?;
         let pr = populate(&store).await?;
         let down = MockServer::start().await;
@@ -474,7 +500,15 @@ async fn failed_overlap_preserves_the_judge_queue() -> Result<(), Box<dyn Error>
         let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
         comparisons(&server).await;
         evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
-        failed.await?;
+        let result = failed.await;
+        if failed_sha == "last" {
+            result?;
+        } else {
+            assert_eq!(
+                result.err().map(|err| err.to_string()).as_deref(),
+                Some("final head conflict: refresh the pull request before retrying")
+            );
+        }
         let rows = store.findings_for_pr(&pr).await?;
         let near = rows
             .iter()
@@ -482,6 +516,14 @@ async fn failed_overlap_preserves_the_judge_queue() -> Result<(), Box<dyn Error>
             .ok_or("missing near")?;
         assert_eq!(near.final_head_sha.as_deref(), Some("last"));
         assert_eq!(near.outcome, "pending");
+        if failed_sha == "next" {
+            evaluate_pr_outcomes(&unavailable, &store, &pr, "next", "merged").await?;
+            let retried = store.findings_for_pr(&pr).await?;
+            assert!(retried
+                .iter()
+                .filter(|row| row.outcome_source.as_deref() != Some("feedback"))
+                .all(|row| row.final_head_sha.as_deref() == Some("next")));
+        }
     }
     Ok(())
 }

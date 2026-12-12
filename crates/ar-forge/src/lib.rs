@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use core::iter::once;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("repository host error: {message}")]
@@ -343,6 +344,7 @@ pub trait ReviewHost: Send + Sync {
         Ok(OutcomeDiff {
             diff: self.get_compare_diff(owner, repo, base, head).await?,
             inventory: None,
+            unchanged_paths: HashSet::new(),
         })
     }
 
@@ -565,6 +567,8 @@ pub struct OutcomeDiff {
     pub diff: String,
     /// First-page comparison inventory when the provider offers one.
     pub inventory: Option<Vec<ChangedFile>>,
+    /// Paths independently confirmed to have identical blobs and modes.
+    pub unchanged_paths: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

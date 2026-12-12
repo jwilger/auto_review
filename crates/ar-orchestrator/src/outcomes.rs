@@ -5,7 +5,7 @@ use ar_index::findings::{
     Evaluation, EvaluationSource, FindingKey, FindingPr, FindingStore, StoredFinding, Verdict,
 };
 use ar_review::addressed::{compare_files, region_touched, FileHunks, Region, DEFAULT_CONTEXT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 /// A diff without an independent inventory may end at a file boundary.
@@ -14,8 +14,23 @@ use std::time::SystemTime;
 struct Comparison {
     /// Changes positively identified in the diff.
     files: HashMap<String, FileHunks>,
+    /// Positive identity evidence even when the diff might be partial.
+    unchanged_paths: HashSet<String>,
+
     /// A comparison can identify edits without proving their absence.
     unverified: bool,
+}
+
+/// Store and reconciliation failures, distinct from a failed host comparison.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EvaluationError {
+    /// Another evaluation or a new review invalidated the original snapshot.
+    #[error("final head conflict: refresh the pull request before retrying")]
+    HeadConflict,
+    /// The store could not read or update a finding.
+    #[error(transparent)]
+    Store(#[from] sqlx::Error),
 }
 
 /// Decide which findings still need judgment. A failed compare provides no
@@ -31,7 +46,11 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
     };
     let finding = &row.finding;
     let Some(file) = changes.files.get(&finding.path) else {
-        return untouched;
+        return if changes.unchanged_paths.contains(&finding.path) {
+            Verdict::NotAddressed
+        } else {
+            untouched
+        };
     };
     if row.coordinate_version != 1 {
         return Verdict::Pending;
@@ -50,7 +69,8 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
 /// consumes pending rows before gateway close events (MEAS-09) use both.
 ///
 /// # Errors
-/// Returns the first store error. A retry can safely resume after partial writes.
+/// Returns a store error or a head conflict. Refresh the authoritative
+/// pull request before retrying after a conflict or partial writes.
 #[inline]
 #[expect(
     clippy::module_name_repetitions,
@@ -62,7 +82,7 @@ pub async fn evaluate_pr_outcomes(
     key: &FindingPr,
     final_head_sha: &str,
     pr_state: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), EvaluationError> {
     let mut groups = BTreeMap::<String, Vec<StoredFinding>>::new();
     for row in store.findings_for_pr(key).await? {
         if row.outcome_source.as_deref() == Some("feedback")
@@ -86,6 +106,7 @@ pub async fn evaluate_pr_outcomes(
                 .and_then(|diff| {
                     Some(Comparison {
                         files: compare_files(&diff.diff, diff.inventory.as_deref())?,
+                        unchanged_paths: diff.unchanged_paths,
                         unverified: diff.inventory.is_none()
                             || diff.diff.lines().any(|line| line == "GIT binary patch"),
                     })
@@ -137,6 +158,14 @@ pub async fn evaluate_pr_outcomes(
                 )
                 .await?;
         }
+    }
+    // A conditional no-op may mean feedback, a judgment or a conflicting
+    // head. Check the entire PR in one read, including rows skipped above.
+    if store.findings_for_pr(key).await?.iter().any(|row| {
+        row.outcome_source.as_deref() != Some("feedback")
+            && row.final_head_sha.as_deref() != Some(final_head_sha)
+    }) {
+        return Err(EvaluationError::HeadConflict);
     }
     Ok(())
 }

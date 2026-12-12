@@ -9,6 +9,7 @@ use crate::types::{
     PrReviewComment, PullRequestSummary, PullReviewSummary, WebhookSummary,
 };
 use crate::{cap_error_prefix, cap_for_error, host_error, probe, ERROR_BODY_LIMIT};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::time::Duration;
@@ -146,6 +147,47 @@ impl Client {
         self.authenticated_user
             .get_or_try_init(|| async { probe(json_get(&self.http, self.url("user")?)).await })
             .await
+    }
+
+    /// One recursive page per revision. An exact match is positive
+    /// evidence even on a truncated page. Missing entries prove nothing.
+    async fn blob_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Option<BTreeMap<String, (String, String)>> {
+        #[derive(Deserialize)]
+        struct Tree {
+            tree: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(rename = "type")]
+            kind: String,
+            mode: String,
+            path: String,
+            sha: String,
+        }
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/git/trees/{sha}?recursive=true"
+            ))
+            .ok()?;
+        let page: Tree = json_get(&self.http, url).await.ok()?;
+        let mut files = BTreeMap::new();
+        for entry in page.tree {
+            if entry.kind == "blob"
+                && matches!(entry.mode.as_str(), "100644" | "100755" | "120000")
+                && matches!(entry.sha.len(), 40 | 64)
+                && entry.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && entry.sha.bytes().any(|byte| byte != b'0')
+                && files.insert(entry.path, (entry.sha, entry.mode)).is_some()
+            {
+                return None;
+            }
+        }
+        Some(files)
     }
 
     /// Probe the server version once, retrying on transport, HTTP, or timeout errors.
@@ -1166,13 +1208,26 @@ impl ar_forge::ReviewHost for Client {
         base: &str,
         head: &str,
     ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
-        self.compare_range(owner, repo, &format!("{base}..{head}"))
+        let diff = self
+            .compare_range(owner, repo, &format!("{base}..{head}"))
             .await
-            .map(|diff| ar_forge::OutcomeDiff {
-                diff,
-                inventory: None,
-            })
-            .map_err(|error| host_error(&error))
+            .map_err(|error| host_error(&error))?;
+        let mut unchanged_paths = HashSet::new();
+        if let (Some(before), Some(after)) = (
+            self.blob_page(owner, repo, base).await,
+            self.blob_page(owner, repo, head).await,
+        ) {
+            for (path, blob) in before {
+                if after.get(&path) == Some(&blob) {
+                    unchanged_paths.insert(path);
+                }
+            }
+        }
+        Ok(ar_forge::OutcomeDiff {
+            diff,
+            inventory: None,
+            unchanged_paths,
+        })
     }
 
     #[inline]
