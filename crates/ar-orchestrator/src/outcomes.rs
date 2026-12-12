@@ -234,7 +234,7 @@ async fn evaluate(
                 review_id: row.review_id,
             };
             let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
-            let unchanged_result = unchanged(&row, final_head_sha, pr_state, needs_judge, outcome);
+            let unchanged_result = unchanged(&row, final_head_sha, needs_judge, outcome);
             if let Some(configured) =
                 judge.filter(|_| available > 0 && matches!(current, Verdict::Pending))
             {
@@ -291,6 +291,9 @@ async fn evaluate(
             .flush(configured, store, final_head_sha, pr_state, outcome_at)
             .await?;
     }
+    store
+        .refresh_evaluation_state(key, final_head_sha, pr_state)
+        .await?;
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.
     if store.findings_for_pr(key).await?.iter().any(|row| {
@@ -387,17 +390,17 @@ fn observed_outcome(observed: Verdict, row: &StoredFinding, final_head_sha: &str
 fn unchanged(
     row: &StoredFinding,
     final_head_sha: &str,
-    pr_state: &str,
     needs_judge: bool,
     outcome: Verdict,
 ) -> bool {
-    if row.final_head_sha.as_deref() != Some(final_head_sha)
-        || row.pr_state_at_eval.as_deref() != Some(pr_state)
-    {
+    if row.final_head_sha.as_deref() != Some(final_head_sha) {
         return false;
     }
+    if row.outcome_source.as_deref() == Some("skipped") {
+        return matches!(outcome, Verdict::Unknown | Verdict::Pending);
+    }
     if needs_judge {
-        return row.outcome_source.as_deref() == Some("skipped");
+        return false;
     }
     row.outcome_source.as_deref() == Some("deterministic")
         && matches!(

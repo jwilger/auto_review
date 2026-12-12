@@ -176,6 +176,14 @@ pub trait FindingStore: Send + Sync {
     }
     /// Count spent slots for work planning. Only a reservation authorizes a call.
     async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error>;
+    /// Refresh the state of automatic evaluations on this exact head without
+    /// changing their source, reason, or original evaluation time.
+    async fn refresh_evaluation_state(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<(), sqlx::Error>;
     /// Spend one PR judgment slot before dispatch. A reservation survives
     /// feedback and process failure until the finding itself expires.
     async fn reserve_judgment(

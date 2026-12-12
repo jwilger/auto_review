@@ -744,12 +744,18 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
         .all(|row| row.outcome != "pending"));
     assert_eq!(model.call_count(), 0);
     let judge = OutcomeJudge::new(&llm, 1);
-    for () in [(), ()] {
+    let mut judged_at = None;
+    for state in ["open", "merged"] {
         judge
-            .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+            .evaluate_pr_outcomes(&host, &store, &pr, "last", state)
             .await?;
         let rows = store.findings_for_pr(&pr).await?;
-        assert_eq!(rows.first().ok_or("no rows")?.outcome, "addressed");
+        let paid = rows.first().ok_or("no rows")?;
+        assert_eq!(paid.outcome, "addressed");
+        assert_eq!(paid.pr_state_at_eval.as_deref(), Some(state));
+        assert_eq!(paid.outcome_reason.as_deref(), Some("fixed"));
+        assert_eq!(paid.outcome_at, *judged_at.get_or_insert(paid.outcome_at));
+        assert_eq!(model.call_count(), 1);
         assert_eq!(rows.get(2).ok_or("no removal")?.outcome, "unknown");
     }
     compare_to(&server, "later").await;
@@ -858,6 +864,13 @@ async fn judge_requires_current_evidence() -> Result<(), Box<dyn Error>> {
     let failed_near = failed_rows.first().ok_or("missing failed comparison")?;
     assert_eq!(failed_near.outcome, "unknown");
     assert_eq!(failed_near.outcome_source.as_deref(), Some("skipped"));
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    let twice = store.findings_for_pr(&pr).await?;
+    let repeated = twice.first().ok_or("missing repeated failure")?;
+    assert_eq!(repeated.outcome_source.as_deref(), Some("skipped"));
+    assert_eq!(repeated.outcome_at, failed_near.outcome_at);
     assert_eq!(model.call_count(), 0);
     let route = "/repos/o/r/compare/first...last";
     Mock::given(method("GET"))

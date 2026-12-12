@@ -268,6 +268,30 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn refresh_evaluation_state(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE review_findings SET pr_state_at_eval=?
+             WHERE provider=? AND owner=? AND repo=? AND pr_number=? AND final_head_sha=?
+             AND outcome_source IS NOT 'feedback' AND pr_state_at_eval IS NOT ?",
+        )
+        .bind(state)
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .bind(head)
+        .bind(state)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[inline]
     async fn reserve_judgment(
         &self,
         key: &FindingKey,
@@ -347,7 +371,8 @@ impl<T: Database> FindingStore for T {
               AND (final_head_sha IS ? OR final_head_sha IS ?)
               AND (final_head_sha IS NOT ? OR
                    (outcome_source IS NOT 'llm_judge' AND
-                    (? <> 'deterministic' OR ? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
+                    (? <> 'deterministic' OR ? <> 'unknown' OR
+                     (outcome_source IS NOT 'skipped' AND outcome NOT IN ('pending', 'not_addressed')))))",
         )
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
