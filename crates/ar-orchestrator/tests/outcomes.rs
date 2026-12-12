@@ -39,8 +39,12 @@ diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 diff --git a/literal b/literal
 GIT binary patch
-literal 0
-HcmV?d00001
+literal 6
+NcmYdHD@iS4000Or0uulL
+
+literal 7
+OcmYdFP0KGzWdHyQ?E-WF
+
 ";
 
 /// GitHub serves metadata and a diff on the same route.
@@ -56,6 +60,11 @@ async fn comparisons(server: &MockServer) {
             "cut",
             ResponseTemplate::new(200)
                 .set_body_string("diff --git a/far b/far\nindex ab12..cd34 100644\n"),
+        ),
+        (
+            "cutbinary",
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/other b/other\nGIT binary patch\n"),
         ),
         ("lost", ResponseTemplate::new(404)),
         (
@@ -153,6 +162,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         (6, "partial"),
         (7, "rewritten"),
         (8, "cut"),
+        (9, "cutbinary"),
     ] {
         run.review_id = id;
         run.head_sha = head.into();
@@ -188,6 +198,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "not_addressed",
         "unknown",
         "not_addressed",
+        "unknown",
         "unknown",
         "unknown",
         "unknown",
@@ -238,7 +249,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
                 .get("accept")
                 .is_some_and(|value| value == "application/vnd.github.v3.diff"))
             .count(),
-        10
+        12
     );
     server.reset().await;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;

@@ -62,12 +62,43 @@ impl FileHunks {
     }
 }
 
+/// Git binary records have a length header, one or more base85 lines,
+/// and a blank terminator. A reverse record can follow the forward one.
+fn complete_binary_patch(section: &str) -> Option<()> {
+    let (_, body) = section.split_once("\nGIT binary patch\n")?;
+    let records = body.strip_suffix("\n\n")?.split("\n\n");
+    for (index, record) in records.enumerate() {
+        let (header, data) = record.split_once('\n')?;
+        let size = header
+            .strip_prefix("literal ")
+            .or_else(|| header.strip_prefix("delta "))?;
+        size.parse::<u64>().ok()?;
+        if index > 1 || data.is_empty() {
+            return None;
+        }
+        for line in data.lines() {
+            let (prefix, encoded) = line.as_bytes().split_first()?;
+            let bytes = match *prefix {
+                b'A'..=b'Z' => prefix.checked_sub(b'A')?.checked_add(1)?,
+                b'a'..=b'z' => prefix.checked_sub(b'a')?.checked_add(27)?,
+                _ => return None,
+            };
+            if encoded.len() != usize::from(bytes.div_ceil(4)).checked_mul(5)?
+                || !encoded.iter().all(u8::is_ascii_graphic)
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 /// An incomplete response cannot prove that later edits are absent.
 fn complete_hunks(section: &str) -> Option<()> {
     let mut remaining = None;
     for line in section.lines().skip(1) {
         if line == "GIT binary patch" && remaining.is_none() {
-            return Some(());
+            return complete_binary_patch(section);
         }
         if line.starts_with("@@") {
             if remaining.is_some_and(|counts| counts != (0, 0)) {
