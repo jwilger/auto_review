@@ -18,7 +18,7 @@ maintenance.
 | `bench` | Fixture benchmark commands. |
 | `ops` | Operational diagnostics and status. |
 | `history` | Review-history maintenance. |
-| `learnings` | Learning-store audit and deletion. |
+| `learnings` | Audit, assign and delete learnings. |
 
 ## Bootstrap commands
 
@@ -51,6 +51,7 @@ auto-review ops status --gateway-url https://reviewer.example.com
 |---|---|
 | `config validate` | Parses `.auto_review.yaml`; add `--strict` to reject unknown top-level keys. |
 | `learnings list` | Lists every persistent learning with its repository and origin PR, optionally as JSON. |
+| `learnings assign` | Assigns one learning or every unscoped learning to a repository. |
 | `learnings forget` | Deletes one learning by id, in any repository. |
 | `history reset-pr` | Clears the last-reviewed SHA for one PR so the next review is fresh. |
 | `history purge` | Deletes review-history rows older than N days. |
@@ -59,16 +60,29 @@ auto-review ops status --gateway-url https://reviewer.example.com
 
 Learnings are scoped to one repository, written as lowercased `owner/repo`.
 `learnings list` prints each learning's repository and the PR it was taught
-on; the text table shows `-` for either when it is unknown, and `--json` emits
-`repo` and `origin_pr` as `null`. Two flags narrow the list, and they cannot be
-combined:
+on. The table shows `repo=unscoped` for a missing or malformed scope and
+`pr=-` for an unknown PR. With `--json`, each line is an object with `repo`
+and `origin_pr` set to `null` when unknown. Choose at most one filter.
 
 | Flag | Lists |
 |---|---|
 | `--repo OWNER/REPO` | Only learnings of that repository. The value is matched case-insensitively. |
 | `--unscoped` | Only legacy learnings with no repository. Reviews never retrieve these, and the gateway logs their count once at startup. |
 
-`learnings forget --id N` is the operator path and removes any learning,
+For `list` and `assign`, select one store with `--learnings-db PATH` (or
+`AR_LEARNINGS_DB`) or `--learnings-dynamodb-table TABLE`. Unset
+`AR_LEARNINGS_DB` before selecting DynamoDB.
+
+```bash
+auto-review learnings assign --id 12 --repo owner/repo
+auto-review learnings assign --all-unscoped --repo owner/repo
+```
+
+Assignment changes only the repository. Use `--force` with `--id` to reassign
+a scoped learning. Bulk assignment skips scoped learnings and rejects
+`--force`. [Audit the store before migration](./OPERATIONS.md#assign-legacy-learnings).
+
+`learnings forget --id N` is the SQLite operator path and removes any learning,
 including unscoped ones. The chat `forget` command only removes learnings of
 the repository it is posted in.
 

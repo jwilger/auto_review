@@ -2,17 +2,32 @@
 
 use crate::learnings::{
     rank_in_scope, removable_in_scope, LearningRecord, LearningSource, LearningsError,
-    LearningsFilter, LearningsStore, ScoredLearning,
+    LearningsFilter, LearningsStore, ScopeAssignment, ScoredLearning,
 };
 use crate::repo_scope::{parse_legacy_correction_repo, RepoScope};
 use alloc::sync::Arc;
 use async_trait::async_trait;
+use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
 use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
 use std::collections::HashMap;
 
 #[async_trait]
 pub trait DynamoDbLearningsClient: Send + Sync {
     async fn allocate_id(&self, table_name: &str) -> Result<u64, LearningsError>;
+
+    /// Clients without operator support fail closed.
+    #[inline]
+    async fn assign_learning(
+        &self,
+        _table_name: &str,
+        _id: u64,
+        _scope: &RepoScope,
+        _force: bool,
+    ) -> Result<(), LearningsError> {
+        Err(LearningsError::Storage(
+            "client does not support assignment".into(),
+        ))
+    }
 
     async fn list_learnings(&self, table_name: &str)
         -> Result<Vec<LearningRecord>, LearningsError>;
@@ -25,6 +40,20 @@ pub trait DynamoDbLearningsClient: Send + Sync {
     ) -> Result<(), LearningsError>;
 
     async fn remove_learning(&self, table_name: &str, pk: &str) -> Result<bool, LearningsError>;
+
+    /// Delete only if the current owner matches at the time of deletion.
+    /// Another client can reassign a learning even if this client cannot.
+    #[inline]
+    async fn remove_scoped(
+        &self,
+        _table_name: &str,
+        _id: u64,
+        _scope: &RepoScope,
+    ) -> Result<bool, LearningsError> {
+        Err(LearningsError::Storage(
+            "client does not support atomic scoped deletion".into(),
+        ))
+    }
 }
 
 /// [`LearningsStore`] kept in one `DynamoDB` table behind a
@@ -107,28 +136,32 @@ impl LearningsStore for DynamoDbLearningsStore {
 
     #[inline]
     async fn remove(&self, id: u64, scope: Option<&RepoScope>) -> Result<(), LearningsError> {
-        if scope.is_some() {
-            // A legacy item's scope comes from its text, which a
-            // DynamoDB condition expression cannot evaluate, so check
-            // ownership on the decoded record before deleting.
-            let owned = self
-                .client
-                .list_learnings(&self.table_name)
-                .await?
-                .iter()
-                .any(|record| record.id == id && removable_in_scope(record, scope));
-            if !owned {
-                return Err(LearningsError::NotFound(id));
+        let removed = match scope {
+            Some(owner) => {
+                self.client
+                    .remove_scoped(&self.table_name, id, owner)
+                    .await?
             }
-        }
-        if !self
-            .client
-            .remove_learning(&self.table_name, &learning_pk(id))
-            .await?
-        {
+            None => {
+                self.client
+                    .remove_learning(&self.table_name, &learning_pk(id))
+                    .await?
+            }
+        };
+        if !removed {
             return Err(LearningsError::NotFound(id));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ScopeAssignment for DynamoDbLearningsStore {
+    #[inline]
+    async fn assign(&self, id: u64, scope: &RepoScope, force: bool) -> Result<(), LearningsError> {
+        self.client
+            .assign_learning(&self.table_name, id, scope, force)
+            .await
     }
 }
 
@@ -144,6 +177,57 @@ impl AwsDynamoDbLearningsClient {
     #[must_use = "wrapping the client has no side effects; the wrapper is the only result"]
     pub fn new(client: aws_sdk_dynamodb::Client) -> Self {
         Self { client }
+    }
+
+    /// Fetch the raw and decoded scope together before a conditional write.
+    async fn read_snapshot(
+        &self,
+        table_name: &str,
+        id: u64,
+    ) -> Result<LearningSnapshot, LearningsError> {
+        let key = AttributeValue::S(learning_pk(id));
+        let mut item = self
+            .client
+            .get_item()
+            .table_name(table_name)
+            .key("pk", key)
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|error| LearningsError::Storage(format!("read learning {id}: {error}")))?
+            .item
+            .ok_or(LearningsError::NotFound(id))?;
+        let record = item_to_learning(&item)?;
+        if record.id != id {
+            return Err(LearningsError::NotFound(id));
+        }
+        Ok(LearningSnapshot {
+            record,
+            raw_repo: item.remove("repo"),
+        })
+    }
+}
+
+/// A legacy item's owner can be inferred from its text. Check the original
+/// text and raw repo attribute atomically on either kind of mutation.
+struct LearningSnapshot {
+    /// Exact stored value before normalization.
+    raw_repo: Option<AttributeValue>,
+    /// Decoded learning with its effective owner.
+    record: LearningRecord,
+}
+
+impl LearningSnapshot {
+    /// Require the item and both scope inputs to be unchanged.
+    fn guard(self) -> (&'static str, HashMap<String, AttributeValue>) {
+        let mut values = HashMap::from([(":text".to_owned(), AttributeValue::S(self.record.text))]);
+        let condition = if let Some(old) = self.raw_repo {
+            values.insert(":old".to_owned(), old);
+            "attribute_exists(pk) AND #text = :text AND repo = :old"
+        } else {
+            "attribute_exists(pk) AND #text = :text AND attribute_not_exists(repo)"
+        };
+        (condition, values)
     }
 }
 
@@ -170,31 +254,61 @@ impl DynamoDbLearningsClient for AwsDynamoDbLearningsClient {
     }
 
     #[inline]
+    async fn assign_learning(
+        &self,
+        table_name: &str,
+        id: u64,
+        scope: &RepoScope,
+        force: bool,
+    ) -> Result<(), LearningsError> {
+        let snapshot = self.read_snapshot(table_name, id).await?;
+        if !force && snapshot.record.repo.is_some() {
+            return Err(LearningsError::AlreadyScoped(id));
+        }
+        let (condition, values) = snapshot.guard();
+        self.client
+            .update_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(learning_pk(id)))
+            .update_expression("SET repo = :repo")
+            .condition_expression(condition)
+            .expression_attribute_names("#text", "text")
+            .set_expression_attribute_values(Some(values))
+            .expression_attribute_values(":repo", AttributeValue::S(scope.to_string()))
+            .send()
+            .await
+            .map_err(|error| LearningsError::Storage(format!("assign learning {id}: {error}")))?;
+        Ok(())
+    }
+
+    #[inline]
     async fn list_learnings(
         &self,
         table_name: &str,
     ) -> Result<Vec<LearningRecord>, LearningsError> {
-        let response = self
+        let mut pages = self
             .client
             .scan()
+            // A new review must see completed ownership changes.
+            .consistent_read(true)
             .table_name(table_name)
             .filter_expression("begins_with(pk, :learning_prefix)")
             .expression_attribute_values(
                 ":learning_prefix",
                 AttributeValue::S("learning#".to_owned()),
             )
-            .send()
-            .await
-            .map_err(|error| {
+            .into_paginator()
+            .send();
+        let mut records = Vec::new();
+        while let Some(result) = pages.next().await {
+            let page = result.map_err(|error| {
                 LearningsError::Storage(format!("scan DynamoDB learnings: {error}"))
             })?;
-        let Some(items) = response.items else {
-            return Ok(Vec::new());
-        };
-        items
-            .iter()
-            .map(item_to_learning)
-            .collect::<Result<Vec<_>, _>>()
+            for item in page.items() {
+                records.push(item_to_learning(item)?);
+            }
+        }
+        Ok(records)
     }
 
     #[inline]
@@ -231,6 +345,43 @@ impl DynamoDbLearningsClient for AwsDynamoDbLearningsClient {
             .attributes
             .as_ref()
             .is_some_and(|attributes| !attributes.is_empty()))
+    }
+
+    #[inline]
+    async fn remove_scoped(
+        &self,
+        table_name: &str,
+        id: u64,
+        scope: &RepoScope,
+    ) -> Result<bool, LearningsError> {
+        let snapshot = self.read_snapshot(table_name, id).await?;
+        if !removable_in_scope(&snapshot.record, Some(scope)) {
+            return Ok(false);
+        }
+        let (condition, values) = snapshot.guard();
+        match self
+            .client
+            .delete_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(learning_pk(id)))
+            .condition_expression(condition)
+            .expression_attribute_names("#text", "text")
+            .set_expression_attribute_values(Some(values))
+            .send()
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(DeleteItemError::is_conditional_check_failed_exception) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(LearningsError::Storage(format!(
+                "delete DynamoDB learning: {error}"
+            ))),
+        }
     }
 }
 
@@ -507,6 +658,24 @@ mod tests {
             let mut items = self.items.lock().unwrap();
             let before = items.len();
             items.retain(|item| attr_string(item, "pk").as_deref() != Some(pk));
+            Ok(items.len() != before)
+        }
+
+        async fn remove_scoped(
+            &self,
+            _table_name: &str,
+            id: u64,
+            scope: &RepoScope,
+        ) -> Result<bool, LearningsError> {
+            let mut items = self
+                .items
+                .lock()
+                .map_err(|err| LearningsError::Storage(err.to_string()))?;
+            let before = items.len();
+            items.retain(|item| {
+                !item_to_learning(item)
+                    .is_ok_and(|record| record.id == id && removable_in_scope(&record, Some(scope)))
+            });
             Ok(items.len() != before)
         }
     }

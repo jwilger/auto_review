@@ -10,7 +10,7 @@
 
 use crate::learnings::{
     rank_in_scope, LearningRecord, LearningSource, LearningsError, LearningsFilter, LearningsStore,
-    ScoredLearning,
+    ScopeAssignment, ScoredLearning,
 };
 use crate::repo_scope::{parse_legacy_correction_repo, RepoScope};
 use async_trait::async_trait;
@@ -208,6 +208,38 @@ impl LearningsStore for SqliteLearningsStore {
         .map_err(|error| LearningsError::Storage(error.to_string()))?;
         if result.rows_affected() == 0 {
             return Err(LearningsError::NotFound(id));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ScopeAssignment for SqliteLearningsStore {
+    #[inline]
+    async fn assign(&self, id: u64, scope: &RepoScope, force: bool) -> Result<(), LearningsError> {
+        let key = i64::try_from(id).map_err(|_overflow| LearningsError::NotFound(id))?;
+        let current =
+            sqlx::query_scalar::<_, Option<String>>("SELECT repo FROM learnings WHERE id = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| LearningsError::Storage(error.to_string()))?
+                .ok_or(LearningsError::NotFound(id))?;
+        if !force && current.as_deref().and_then(RepoScope::parse).is_some() {
+            return Err(LearningsError::AlreadyScoped(id));
+        }
+        // Match the exact value inspected, including malformed scopes and NULL.
+        let result = sqlx::query("UPDATE learnings SET repo = ? WHERE id = ? AND repo IS ?")
+            .bind(scope.to_string())
+            .bind(key)
+            .bind(current)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| LearningsError::Storage(error.to_string()))?;
+        if result.rows_affected() == 0 {
+            return Err(LearningsError::Storage(format!(
+                "learning {id} changed during assignment"
+            )));
         }
         Ok(())
     }

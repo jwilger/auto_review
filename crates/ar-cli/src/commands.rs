@@ -1,9 +1,10 @@
 //! Implementations of the CLI subcommands.
 
 use crate::cli::{
-    AgentcoreServeArgs, DoctorArgs, ForgetLearningArgs, InitArgs, ListLearningsArgs,
-    ListWebhooksArgs, PurgeHistoryArgs, RegisterWebhookArgs, ResetPrArgs, ReviewOnceArgs,
-    StatusArgs, TestWebhookArgs, UnregisterWebhookArgs, ValidateConfigArgs,
+    AgentcoreServeArgs, AssignLearningsArgs, DoctorArgs, ForgetLearningArgs, InitArgs,
+    LearningStoreArgs, ListLearningsArgs, ListWebhooksArgs, PurgeHistoryArgs, RegisterWebhookArgs,
+    ResetPrArgs, ReviewOnceArgs, StatusArgs, TestWebhookArgs, UnregisterWebhookArgs,
+    ValidateConfigArgs,
 };
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -18,6 +19,7 @@ use ar_forgejo::{
     Client, CreateAccessTokenRequest, CreateWebhookRequest, InitClient, WebhookConfig,
 };
 use ar_github::{AppReviewHost, GitHubAppJwt};
+use ar_index::learnings::ScopeAssignment;
 use ar_index::{LearningRecord, LearningsStore};
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
 use ar_orchestrator::{
@@ -1212,7 +1214,49 @@ pub fn build_webhook_url(gateway_url: &str) -> String {
     format!("{trimmed}{WEBHOOK_PATH}")
 }
 
-/// Print the learnings in the SQLite store. Operators use this to
+/// Open only the selected backend, with a label for the human table.
+async fn operator_store(args: LearningStoreArgs) -> Result<(Box<dyn ScopeAssignment>, PathBuf)> {
+    if let Some(path) = args.learnings_db {
+        let store = ar_index::SqliteLearningsStore::open(&path)
+            .await
+            .with_context(|| format!("open learnings db at {}", path.display()))?;
+        return Ok((Box::new(store), path));
+    }
+    let table = args
+        .learnings_dynamodb_table
+        .context("missing learnings table")?;
+    let config = aws_config::load_from_env().await;
+    let store =
+        ar_index::DynamoDbLearningsStore::new(aws_sdk_dynamodb::Client::new(&config), &table);
+    Ok((Box::new(store), table.into()))
+}
+
+/// Assign one learning or migrate the unscoped rows. Each write checks
+/// ownership again because another operator may be migrating concurrently.
+#[expect(
+    clippy::print_stdout,
+    reason = "confirm the operator's assignment on stdout"
+)]
+pub async fn assign_learnings(args: AssignLearningsArgs) -> Result<()> {
+    let (store, _) = operator_store(args.store).await?;
+    if args.all_unscoped {
+        let rows = store.list(ar_index::LearningsFilter::Unscoped).await?;
+        for row in &rows {
+            store
+                .assign(row.id, &args.repo, false)
+                .await
+                .with_context(|| format!("assign learning {}", row.id))?;
+        }
+        println!("Assigned {} learnings to {}.", rows.len(), args.repo);
+    } else {
+        let id = args.id.context("missing learning id")?;
+        store.assign(id, &args.repo, args.force).await?;
+        println!("Assigned learning {id} to {}.", args.repo);
+    }
+    Ok(())
+}
+
+/// Print the learnings in the selected store. Operators use this to
 /// audit what `@<bot> remember` and review corrections have been
 /// writing, to see which repository each learning belongs to, and to
 /// find the `id` `learnings forget` needs. `--repo` and `--unscoped`
@@ -1222,19 +1266,18 @@ pub fn build_webhook_url(gateway_url: &str) -> String {
     reason = "`learnings list` exists to print the stored learnings to stdout"
 )]
 pub async fn list_learnings(args: ListLearningsArgs) -> Result<()> {
-    let store = ar_index::SqliteLearningsStore::open(&args.learnings_db)
-        .await
-        .with_context(|| format!("open learnings db at {}", args.learnings_db.display()))?;
-    let learnings = store.list(args.filter()).await.context("list learnings")?;
-    for line in render_learnings(&learnings, args.json, &args.learnings_db)? {
+    let filter = args.filter();
+    let (store, label) = operator_store(args.store).await?;
+    let learnings = store.list(filter).await.context("list learnings")?;
+    for line in render_learnings(&learnings, args.json, &label)? {
         println!("{line}");
     }
     Ok(())
 }
 
 /// Render `learnings` as NDJSON rows (`json`) or as a human-readable
-/// table. Unscoped learnings show `-` for their repository in the table
-/// and `null` in JSON; the same goes for an unknown origin PR.
+/// table. Unscoped learnings show `unscoped` for their repository in the table
+/// and `null` in JSON. An unknown origin PR appears as `-` or `null`.
 fn render_learnings(
     learnings: &[LearningRecord],
     json: bool,
@@ -1282,7 +1325,7 @@ fn render_learnings(
         let repo = learning
             .repo
             .as_ref()
-            .map_or_else(|| "-".to_owned(), ToString::to_string);
+            .map_or_else(|| "unscoped".to_owned(), ToString::to_string);
         let pr = learning
             .origin_pr
             .map_or_else(|| "-".to_owned(), |pr| pr.to_string());
@@ -3013,7 +3056,10 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: false,
             repo: None,
             unscoped: false,
@@ -3048,7 +3094,10 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: true,
             repo: None,
             unscoped: false,
@@ -3110,7 +3159,7 @@ mod tests {
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
     #[test]
-    fn learnings_text_rows_show_repo_or_dash_and_origin_pr() {
+    fn learnings_text_rows_show_repo_or_unscoped_and_origin_pr() {
         let rows = render_learnings(
             &[
                 learning_record(1, Some(ar_index::RepoScope::new("acme", "widget")), Some(7)),
@@ -3130,7 +3179,7 @@ mod tests {
             .iter()
             .find(|row| row.contains("id=2 "))
             .expect("row for id 2");
-        assert!(second.contains("repo=-"), "row: {second}");
+        assert!(second.contains("repo=unscoped"), "row: {second}");
         assert!(second.contains("pr=-"), "row: {second}");
     }
 
@@ -3149,7 +3198,10 @@ mod tests {
         // Touch the db so list_learnings can open it.
         ar_index::SqliteLearningsStore::open(&path).await.unwrap();
         let args = ListLearningsArgs {
-            learnings_db: path,
+            store: LearningStoreArgs {
+                learnings_db: Some(path),
+                learnings_dynamodb_table: None,
+            },
             json: false,
             repo: None,
             unscoped: false,

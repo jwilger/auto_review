@@ -116,10 +116,21 @@ pub struct ScoredLearning {
               does not appear; ar-chat and ar-gateway match on it under that name"
 )]
 pub enum LearningsError {
+    #[error("learning {0} is already scoped; use --force to reassign it")]
+    AlreadyScoped(u64),
     #[error("learning {0} not found")]
     NotFound(u64),
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+/// Operator access to a persistent store. Review and chat callers only need
+/// the narrower [`LearningsStore`] interface.
+#[async_trait]
+pub trait ScopeAssignment: LearningsStore {
+    /// Change only the repository of an existing learning. Without force,
+    /// reject scoped rows, including inferred legacy corrections.
+    async fn assign(&self, id: u64, scope: &RepoScope, force: bool) -> Result<(), LearningsError>;
 }
 
 #[async_trait]

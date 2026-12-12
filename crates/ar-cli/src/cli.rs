@@ -390,6 +390,9 @@ pub enum HistoryCommand {
 )]
 #[derive(Subcommand, Debug)]
 pub enum LearningsCommand {
+    /// Assign a repository to one learning or all unscoped learnings.
+    Assign(AssignLearningsArgs),
+
     /// List every learning stored in the persistent
     /// `LearningsStore`. Operators currently can only audit
     /// learnings by inspecting Forgejo PR threads (where
@@ -520,10 +523,8 @@ pub struct ReviewOnceArgs {
 )]
 #[derive(clap::Args, Debug)]
 pub struct ListLearningsArgs {
-    /// Path to the gateway's SQLite learnings database. Reads
-    /// `AR_LEARNINGS_DB` by default.
-    #[arg(long, env = "AR_LEARNINGS_DB")]
-    pub learnings_db: PathBuf,
+    #[command(flatten)]
+    pub store: LearningStoreArgs,
 
     /// Emit the result as one JSON object per line for piping
     /// into `jq`. Otherwise renders a human-readable table.
@@ -539,6 +540,43 @@ pub struct ListLearningsArgs {
     /// excluded from review retrieval.
     #[arg(long, conflicts_with = "repo")]
     pub unscoped: bool,
+}
+
+/// Choose exactly one persistent learnings backend.
+#[derive(clap::Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct LearningStoreArgs {
+    /// Path to the gateway's SQLite learnings database.
+    #[arg(long, env = "AR_LEARNINGS_DB")]
+    pub learnings_db: Option<PathBuf>,
+
+    /// `AgentCore` `DynamoDB` learnings table.
+    #[arg(long)]
+    pub learnings_dynamodb_table: Option<String>,
+}
+
+/// Operator migration of legacy learnings.
+#[derive(clap::Args, Debug)]
+pub struct AssignLearningsArgs {
+    /// Assign all unscoped learnings without touching scoped ones.
+    #[arg(long, conflicts_with = "id", required_unless_present = "id")]
+    pub all_unscoped: bool,
+
+    /// Allow changing an existing repository for a single id.
+    #[arg(long, requires = "id", conflicts_with = "all_unscoped")]
+    pub force: bool,
+
+    /// Assign only this learning.
+    #[arg(long)]
+    pub id: Option<u64>,
+
+    /// Repository that should retrieve the learning.
+    #[arg(long, value_name = "OWNER/REPO", value_parser = parse_repo_scope)]
+    pub repo: RepoScope,
+
+    /// Database to migrate.
+    #[command(flatten)]
+    pub store: LearningStoreArgs,
 }
 
 impl ListLearningsArgs {
@@ -1455,7 +1493,7 @@ mod tests {
         match cli.command {
             Command::Learnings(LearningsCommand::List(parsed)) => {
                 assert_eq!(
-                    parsed.learnings_db.to_string_lossy(),
+                    parsed.store.learnings_db.expect("db").to_string_lossy(),
                     "/var/lib/auto_review/learnings.db"
                 );
                 assert!(!parsed.json);
