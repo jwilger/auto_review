@@ -120,7 +120,7 @@ pub async fn evaluate_pr_outcomes(
                 continue;
             }
             store
-                .set_outcome(
+                .set_outcome_if_current(
                     &FindingKey {
                         finding_id: row.finding.finding_id,
                         review_id: row.review_id,
@@ -133,6 +133,7 @@ pub async fn evaluate_pr_outcomes(
                         outcome_source: EvaluationSource::Deterministic,
                         pr_state_at_eval: pr_state.to_owned(),
                     },
+                    row.final_head_sha.as_deref(),
                 )
                 .await?;
         }

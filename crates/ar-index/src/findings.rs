@@ -174,11 +174,22 @@ pub trait FindingStore: Send + Sync {
     }
     /// Bind an inline comment to a posted marker.
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error>;
-    /// Update an automatic outcome unless a human has supplied one.
+    /// Set the first automatic outcome or update one on the same head.
+    #[inline]
     async fn set_outcome(
         &self,
         key: &FindingKey,
         evaluation: &Evaluation,
+    ) -> Result<(), sqlx::Error> {
+        self.set_outcome_if_current(key, evaluation, None).await
+    }
+    /// Change heads only when the stored SHA is still the one observed
+    /// before comparison. Preserve feedback and same-head judgments.
+    async fn set_outcome_if_current(
+        &self,
+        key: &FindingKey,
+        evaluation: &Evaluation,
+        observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error>;
 }
 

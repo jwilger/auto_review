@@ -255,15 +255,17 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
-    async fn set_outcome(
+    async fn set_outcome_if_current(
         &self,
         key: &FindingKey,
         evaluation: &Evaluation,
+        observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
             final_head_sha=?, pr_state_at_eval=?
             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+              AND (final_head_sha IS ? OR final_head_sha IS ?)
               AND (? <> 'deterministic' OR final_head_sha IS NOT ? OR
                    (outcome_source IS NOT 'llm_judge' AND
                     (? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
@@ -276,6 +278,8 @@ impl<T: Database> FindingStore for T {
         .bind(&evaluation.pr_state_at_eval)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(observed_final_head)
+        .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome_source)
         .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome)
