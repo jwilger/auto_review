@@ -75,6 +75,9 @@ const READINESS_PAGE_SIZE: usize = 100;
 /// Cached installation tokens are refreshed this long before they expire.
 const TOKEN_REFRESH_MARGIN: TimeDuration = TimeDuration::minutes(5);
 
+/// Largest response prefix retained in an API error, in bytes.
+const ERROR_BODY_LIMIT: usize = 1024;
+
 #[expect(
     clippy::error_impl_error,
     reason = "ar-cli (commands), ar-gateway and this crate's integration tests name this type \
@@ -1787,21 +1790,32 @@ impl Client {
         T: Serialize,
     {
         let auth_value = Self::installation_auth_header(installation_token)?;
-        let response = request
+        let mut response = request
             .header(AUTHORIZATION, auth_value)
             .json(body)
             .send()
             .await?;
         let status = response.status();
-        let response_body = response.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&response_body),
-            });
+        if status.is_success() {
+            return Ok(());
         }
 
-        Ok(())
+        // Keep the HTTP refusal even if the proxy cuts its response short.
+        // One extra byte tells cap_for_error whether to mark truncation.
+        let mut prefix = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let remaining = ERROR_BODY_LIMIT
+                .saturating_add(1)
+                .saturating_sub(prefix.len());
+            prefix.extend(chunk.iter().take(remaining));
+            if prefix.len() > ERROR_BODY_LIMIT {
+                break;
+            }
+        }
+        Err(Error::Api {
+            status: status.as_u16(),
+            body: cap_for_error(&String::from_utf8_lossy(&prefix)),
+        })
     }
 }
 
@@ -2118,12 +2132,10 @@ pub fn with_clone_credentials(clone_url: &str, installation_token: &str) -> Resu
 /// char boundary so a multi-byte character straddling the cap cannot panic
 /// the slice.
 fn cap_for_error(body: &str) -> String {
-    /// Largest body prefix, in bytes, kept in an error message.
-    const MAX: usize = 1024;
-    if body.len() <= MAX {
+    if body.len() <= ERROR_BODY_LIMIT {
         return body.to_owned();
     }
-    let mut cut = MAX;
+    let mut cut = ERROR_BODY_LIMIT;
     while cut > 0 && !body.is_char_boundary(cut) {
         cut = cut.saturating_sub(1);
     }

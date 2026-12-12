@@ -10,7 +10,6 @@ use crate::error::ReviewError;
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{finding_to_comment, map_review_with_evidence};
-use crate::outstanding::FAILED_METADATA;
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
@@ -330,7 +329,8 @@ fn append_pre_merge_checks(body: &mut String, validation: &PrMetadataValidation)
     if !body.is_empty() {
         body.push_str("\n\n");
     }
-    body.push_str(FAILED_METADATA);
+    body.push_str("## Pre-merge checks\n\n");
+    body.push_str("- PR metadata quality: failed\n");
     body.push_str("- Rationale: ");
     body.push_str(validation.rationale.trim());
     body.push_str("\n- Offending text: ");

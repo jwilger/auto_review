@@ -255,3 +255,36 @@ async fn dismiss_review_uses_installation_tokens_and_caps_errors() -> TestResult
     assert_capped(&err, 403);
     Ok(())
 }
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test")]
+#[tokio::test]
+async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    let statuses: [u16; 2] = [200, 403];
+    for status in statuses {
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::new(&format!("http://{}", server.local_addr()?), "app-jwt")?;
+        let host = InstallationReviewHost::new(client, "installation-token");
+        let serve = async {
+            let (mut stream, _) = server.accept().await?;
+            let mut request = Vec::new();
+            BufReader::new(&mut stream)
+                .read_until(b'}', &mut request)
+                .await?;
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\n{}",
+                "e".repeat(2048)
+            );
+            stream.write_all(response.as_bytes()).await
+        };
+        let (written, result) = tokio::join!(serve, host.dismiss_review("o", "r", 7, 42, "fixed"));
+        written?;
+        if status == 200 {
+            result?;
+        } else {
+            assert_capped(&result.err().ok_or("403")?, status);
+        }
+    }
+    Ok(())
+}
