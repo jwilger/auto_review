@@ -562,6 +562,7 @@ pub struct ChangedFile {
 pub enum PathEvidence {
     Changed,
     Unchanged,
+    WholeFile,
 }
 
 /// Direct tree comparison and optional independent evidence of coverage.

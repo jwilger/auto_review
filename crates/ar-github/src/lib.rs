@@ -1243,20 +1243,38 @@ impl Client {
             "repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
         ))?;
         let metadata: Metadata = self.get_with_installation_token(url, token).await?;
-        // The first page lists at most 300 files. At that boundary a
-        // complete inventory and a truncated one are indistinguishable.
-        if metadata.merge_base_commit.sha != base || metadata.files.len() >= 300 {
+        if metadata.merge_base_commit.sha != base {
             return Err(Error::Api {
                 status: 200,
-                body: "unverified base or incomplete comparison inventory".to_owned(),
+                body: "unverified comparison base".to_owned(),
             });
         }
+        let mut path_evidence = HashMap::new();
+        for entry in &metadata.files {
+            let evidence = match entry.status.as_str() {
+                "renamed" => {
+                    if let Some(source) = entry.previous_filename.as_ref() {
+                        path_evidence.insert(source.clone(), ar_forge::PathEvidence::WholeFile);
+                    }
+                    ar_forge::PathEvidence::WholeFile
+                }
+                "removed" | "added" | "copied" => ar_forge::PathEvidence::WholeFile,
+                "modified" | "changed" => ar_forge::PathEvidence::Changed,
+                _ => continue,
+            };
+            path_evidence
+                .entry(entry.filename.clone())
+                .or_insert(evidence);
+        }
+        // At GitHub's 300-file boundary, the inventory can prove changes
+        // but cannot establish the absence of other files.
+        let inventory = (metadata.files.len() < 300).then_some(metadata.files);
         Ok(ar_forge::OutcomeDiff {
             diff: self
                 .get_compare_diff(owner, repo, base, head, token)
                 .await?,
-            inventory: Some(metadata.files),
-            path_evidence: HashMap::new(),
+            inventory,
+            path_evidence,
         })
     }
 

@@ -61,17 +61,28 @@ fn inventory(base: &str) -> serde_json::Value {
             file("mode", "modified", 0, 0),
             file("binary", "modified", 0, 0),
         ],
-        "missing" => vec![file("a", "modified", 1, 1), file("far", "modified", 1, 1)],
+        "missing" | "capped" => vec![
+            file("a", "modified", 1, 1),
+            file("far", "modified", 1, 1),
+            file("gone", "removed", 0, 1),
+            file("new", "renamed", 0, 0),
+            file("created", "modified", 1, 1),
+        ],
         "short" => vec![file("far", "modified", 2, 2)],
         "rename" => vec![file("b", "renamed", 0, 0)],
         "literal" | "cut" | "partial" => vec![file("far", "modified", 0, 0)],
         _ => vec![file("other", "added", 0, 0)],
     };
+    if base == "capped" {
+        for n in files.len()..300 {
+            files.push(file(&format!("extra{n}"), "added", 1, 0));
+        }
+    }
     for entry in &mut files {
         match entry["status"].as_str() {
             Some("renamed") => {
                 entry["previous_filename"] =
-                    serde_json::json!(if base == "first" { "old" } else { "a" });
+                    serde_json::json!(if base == "rename" { "a" } else { "old" });
             }
             Some("copied") => entry["previous_filename"] = serde_json::json!("source"),
             _ => (),
@@ -152,6 +163,7 @@ OcmYdFP0KGzWdHyQ?E-WF
             ResponseTemplate::new(200)
                 .set_body_string("diff --git a/far b/far\n@@ -1 +1 @@\n-x\n+y\n"),
         ),
+        ("capped", ResponseTemplate::new(200).set_body_string("")),
         ("lost", ResponseTemplate::new(404)),
         (
             "invalid",
@@ -256,11 +268,18 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         (15, "rename"),
         (16, "missing"),
         (17, "short"),
+        (18, "capped"),
     ] {
         run.review_id = id;
         run.head_sha = head.into();
         run.posted_at = id.cast_signed().saturating_add(10);
-        store.record_findings(&run, &[finding("far")]).await?;
+        if matches!(head, "missing" | "capped") {
+            store
+                .record_findings(&run, &["far", "gone", "old", "new", "created"].map(finding))
+                .await?;
+        } else {
+            store.record_findings(&run, &[finding("far")]).await?;
+        }
     }
     Ok(run.pr)
 }
@@ -302,8 +321,18 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "unknown",
         "pending",
         "unknown",
-        "unknown",
-        "unknown",
+        // Missing sections and inventory cap each exercise the same five paths.
+        "unknown", // far, missing
+        "pending", // gone
+        "pending", // old
+        "pending", // new
+        "pending", // created
+        "unknown", // far, incomplete hunk inventory
+        "unknown", // far, capped
+        "pending", // gone
+        "pending", // old
+        "pending", // new
+        "pending", // created
     ];
     assert_eq!(rows.len(), expected.len());
     for (row, outcome) in rows.iter().zip(expected) {
@@ -350,7 +379,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
                 .get("accept")
                 .is_some_and(|value| value == "application/vnd.github.v3.diff"))
             .count(),
-        28
+        30
     );
     server.reset().await;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;

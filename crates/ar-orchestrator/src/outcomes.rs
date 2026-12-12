@@ -44,16 +44,18 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
         Verdict::NotAddressed
     };
     let finding = &row.finding;
+    let evidence = changes.path_evidence.get(&finding.path).copied();
+    if evidence == Some(PathEvidence::WholeFile)
+        || (evidence == Some(PathEvidence::Changed)
+            && (finding.line_start == 0 || row.coordinate_version != 1))
+    {
+        return Verdict::Pending;
+    }
     let Some(file) = changes.files.get(&finding.path) else {
-        return match changes.path_evidence.get(&finding.path).copied() {
-            Some(PathEvidence::Unchanged) => Verdict::NotAddressed,
-            Some(PathEvidence::Changed)
-                if finding.line_start == 0 || row.coordinate_version != 1 =>
-            {
-                Verdict::Pending
-            }
-            Some(PathEvidence::Changed) => Verdict::Unknown,
-            None => untouched,
+        return if evidence == Some(PathEvidence::Unchanged) {
+            Verdict::NotAddressed
+        } else {
+            untouched
         };
     };
     if row.coordinate_version != 1 {
