@@ -1,0 +1,71 @@
+//! Retention exercised through the operator's CLI.
+#![cfg(test)]
+
+use core::error::Error;
+use sqlx::sqlite::SqliteConnectOptions;
+use std::process::Command;
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions fail the test while setup errors propagate"
+)]
+#[tokio::test]
+async fn t6_history_purge_covers_findings() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("custom.db");
+    ar_index::SqliteFindingStore::open(&db).await?;
+    let pool = sqlx::SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true),
+    )
+    .await?;
+    sqlx::raw_sql(
+        "INSERT INTO review_runs VALUES
+        ('github','o','r',1,1,'sha',1,0,0,0,0,0,0,0.1),
+        ('github','o','r',1,2,'sha',4102444800,0,0,0,0,0,0,0.1);
+        INSERT INTO review_findings (finding_id,fp_anchor,fp_text,provider,owner,repo,pr_number,
+          review_id,head_sha,path,line_start,severity,category,title,message_excerpt,posted_at)
+          SELECT 'id','a','t',provider,owner,repo,pr_number,review_id,head_sha,'p',1,
+            'warning','correctness','title','excerpt',posted_at FROM review_runs;
+        INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
+          actor_is_author,source_comment_id,created_at)
+          SELECT provider,finding_id,review_id,'addressed','a',1,42,posted_at FROM review_findings;",
+    )
+    .execute(&pool)
+    .await?;
+    for dry in [true, false] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_auto-review"));
+        cmd.env("AR_FINDINGS_DB", &db)
+            .env("AR_HISTORY_DB", dir.path().join("history.db"))
+            .args(["history", "purge", "--older-than-days", "90"]);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success(), "{output:?}");
+        let remaining: Vec<i64> =
+            sqlx::query_scalar("SELECT posted_at FROM review_runs ORDER BY posted_at")
+                .fetch_all(&pool)
+                .await?;
+        let feedback: Vec<i64> =
+            sqlx::query_scalar("SELECT created_at FROM finding_feedback ORDER BY created_at")
+                .fetch_all(&pool)
+                .await?;
+        let findings: Vec<i64> =
+            sqlx::query_scalar("SELECT posted_at FROM review_findings ORDER BY posted_at")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(feedback, remaining);
+        assert_eq!(findings, remaining);
+        assert_eq!(
+            remaining,
+            if dry {
+                vec![1, 4_102_444_800]
+            } else {
+                vec![4_102_444_800]
+            }
+        );
+    }
+    Ok(())
+}

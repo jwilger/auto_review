@@ -1368,6 +1368,7 @@ pub async fn forget_learning(args: ForgetLearningArgs) -> Result<()> {
     reason = "`history purge` reports what it dropped (or would drop) on stdout"
 )]
 pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
+    use ar_index::FindingStore as _;
     /// Seconds in a day.
     const SECS_PER_DAY: i64 = 86_400;
     let store = ar_orchestrator::SqliteReviewHistory::open(&args.history_db)
@@ -1403,6 +1404,20 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(path) =
+        ar_index::resolve_findings_path(&args.history_db, args.findings_db.as_deref())
+    {
+        if path.try_exists()? {
+            let findings = ar_index::SqliteFindingStore::open(&path)
+                .await
+                .with_context(|| format!("open findings db at {}", path.display()))?;
+            let runs = findings
+                .purge_older_than(cutoff)
+                .await
+                .context("purge review runs and findings")?;
+            println!("Purged {runs} review run(s) and their findings and feedback.");
+        }
+    }
     let dropped = store
         .purge_older_than(cutoff)
         .await
@@ -3309,6 +3324,7 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
+            findings_db: None,
             history_db: path.clone(),
             older_than_days: 90,
             dry_run: false,
@@ -3347,6 +3363,7 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
+            findings_db: None,
             history_db: path.clone(),
             older_than_days: 90,
             dry_run: false,
@@ -3384,6 +3401,7 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
+            findings_db: None,
             history_db: path.clone(),
             older_than_days: 90,
             dry_run: true,

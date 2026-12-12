@@ -627,6 +627,10 @@ pub struct ForgetLearningArgs {
 )]
 #[derive(clap::Args, Debug)]
 pub struct PurgeHistoryArgs {
+    /// Findings file. Defaults to findings.db next to the history database.
+    #[arg(long, env = "AR_FINDINGS_DB")]
+    pub findings_db: Option<String>,
+
     /// Path to the gateway's SQLite review-history database.
     /// Reads `AR_HISTORY_DB` by default — same env var the
     /// gateway uses, so an operator on the gateway host runs
