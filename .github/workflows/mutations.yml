@@ -1,0 +1,59 @@
+name: Mutation testing
+
+on:
+  pull_request:
+  schedule:
+    - cron: '23 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutations-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      # A survivor on one shard must not cancel the remaining workspace.
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'schedule' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]' || '[0]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      # Tool review for flake.lock nixpkgs c555305170f8bdcc9d420912c04cdf3d6d61d08c
+      # pkgs/by-name/ca/cargo-mutants/package.nix pins source and vendored Cargo
+      # hashes. The source hash matches Martin Pool's maintained MIT project at
+      # https://github.com/sourcefrog/cargo-mutants/tree/8ab1dc786a1f61a4e370416cc6c68b81a704e917
+      # (verified v27.1.0 tag). Standard Rust build, no upstream build.rs or
+      # installer, Nix package tests disabled. Recheck changes on pin updates.
+      # Reviewed discovery, diff, lab, process and output code. It reads source,
+      # runs Cargo and repository tests in scratch copies and rotates mutants.out.
+      # Nix/Cargo fetch inputs. The tool itself has no telemetry or remote writes.
+      # Logs and missed-mutant annotations stay in Actions. No secrets supplied.
+      - name: Test changed lines on PRs or a full workspace shard nightly
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Empty diffs and changes with no matching mutants succeed upstream.
+            git diff "$BASE_SHA...HEAD" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+            scope=(--in-diff "$RUNNER_TEMP/pr.diff")
+          else
+            scope=(--shard "$SHARD" --sharding round-robin)
+          fi
+          nix develop .#ci --command nix shell --inputs-from . nixpkgs#cargo-mutants \
+            --command cargo mutants --workspace "${scope[@]}" \
+            --test-tool nextest --cargo-arg=--locked --cargo-test-arg=--no-tests=pass
