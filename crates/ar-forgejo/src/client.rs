@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 use url::{form_urlencoded, Url};
 
 #[expect(
@@ -1062,10 +1063,10 @@ impl ar_forge::ReviewHost for Client {
     async fn file_list_may_be_capped(&self, count: usize) -> bool {
         // A short first page can still be full on a server with a lower limit.
         if count > 0 && count < PAGINATION_PAGE_SIZE {
-            return self
-                .review_inventory_page_limit()
-                .await
-                .map_or(true, |limit| count >= limit);
+            return match timeout(crate::PROBE_TIMEOUT, self.review_inventory_page_limit()).await {
+                Ok(Ok(limit)) => count >= limit,
+                Ok(Err(_)) | Err(_) => true,
+            };
         }
         usize::try_from(PAGINATION_MAX_PAGES)
             .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
@@ -1478,6 +1479,33 @@ mod tests {
 
         let diff = client.get_pr_diff("o", "r", 7).await.expect("diff");
         assert!(diff.contains("+hi"));
+    }
+
+    #[tokio::test]
+    async fn stalled_file_page_check_defers_to_human() {
+        use ar_forge::ReviewHost as _;
+        use core::time::Duration;
+        use tokio::time::{pause, timeout};
+
+        let (server, client) = mock_client().await;
+        let limit: usize = 50;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(60))
+                    .set_body_json(serde_json::json!({"max_response_items": limit})),
+            )
+            .mount(&server)
+            .await;
+        pause();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(11), client.file_list_may_be_capped(24)).await,
+                Ok(true)
+            ),
+            "a stalled settings probe must not block publication"
+        );
     }
 
     #[tokio::test]
