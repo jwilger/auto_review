@@ -208,6 +208,10 @@ async fn evaluate(
     pr_state: &str,
     judge: Option<&OutcomeJudge<'_>>,
 ) -> Result<(), EvaluationError> {
+    let snapshot = store
+        .begin_evaluation(key, final_head_sha, pr_state)
+        .await?;
+    let groups = group_by_head(snapshot, final_head_sha);
     let limit = judge.map_or(0, |configured| configured.limit);
     let mut available = if limit == 0 {
         0
@@ -215,7 +219,6 @@ async fn evaluate(
         limit.saturating_sub(store.recorded_judgment_slots(key).await?)
     };
     let mut batch = Batch::default();
-    let groups = group_by_head(store.findings_for_pr(key).await?, final_head_sha);
     let outcome_at = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
@@ -291,9 +294,6 @@ async fn evaluate(
             .flush(configured, store, final_head_sha, pr_state, outcome_at)
             .await?;
     }
-    store
-        .refresh_evaluation_state(key, final_head_sha, pr_state)
-        .await?;
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.
     if store.findings_for_pr(key).await?.iter().any(|row| {

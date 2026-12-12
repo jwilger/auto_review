@@ -49,6 +49,25 @@ diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 ";
 
+/// Hold the first response until the concurrent close has committed.
+struct DelayedJudge {
+    provider: ScriptedProvider,
+    release: Notify,
+    started: Notify,
+}
+
+#[async_trait::async_trait]
+impl ar_llm::LlmProvider for DelayedJudge {
+    async fn complete(
+        &self,
+        req: ar_llm::CompleteRequest,
+    ) -> Result<ar_llm::CompleteResponse, ar_llm::Error> {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.provider.complete(req).await
+    }
+}
+
 /// Interrupt the evaluator after the first successful batch.
 struct PauseSecond {
     first: ScriptedProvider,
@@ -968,5 +987,55 @@ async fn judge_persists_each_batch() -> Result<(), Box<dyn Error>> {
         10
     );
     assert_eq!(rows.first().ok_or("missing near")?.outcome, "addressed");
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert concurrent outcomes while fixture errors propagate"
+)]
+async fn judge_finishing_after_merge_keeps_closed_state() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    for state in ["closed", "merged"] {
+        let store = InMemoryFindingStore::new().await?;
+        let pr = populate_with(&store, for_judge).await?;
+        let model = Arc::new(DelayedJudge {
+            provider: ScriptedProvider::new(vec![
+                r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#,
+            ]),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let llm = ar_llm::Router::new()
+            .with(ar_llm::ModelTier::Cheap, Arc::<DelayedJudge>::clone(&model));
+        let judge = OutcomeJudge::new(&llm, 1);
+        let open = judge.evaluate_pr_outcomes(&host, &store, &pr, "last", "open");
+        tokio::pin!(open);
+        tokio::select! {
+            () = model.started.notified() => (),
+            result = &mut open => {
+                result?;
+                return Err("missing open judgment".into());
+            }
+        }
+        judge
+            .evaluate_pr_outcomes(&host, &store, &pr, "last", state)
+            .await?;
+        model.release.notify_one();
+        open.await?;
+        let rows = store.findings_for_pr(&pr).await?;
+        let near = rows.first().ok_or("missing near")?;
+        assert_eq!(near.outcome, "addressed");
+        assert_eq!(near.outcome_reason.as_deref(), Some("fixed"));
+        assert_eq!(near.pr_state_at_eval.as_deref(), Some(state));
+        assert!(rows
+            .iter()
+            .filter(|row| row.outcome_source.as_deref() != Some("feedback"))
+            .all(|row| row.pr_state_at_eval.as_deref() == Some(state)));
+        assert_eq!(model.provider.call_count(), 1);
+    }
     Ok(())
 }

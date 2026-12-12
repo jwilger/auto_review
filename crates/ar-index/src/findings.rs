@@ -153,6 +153,15 @@ pub struct StoredFinding {
 /// State shared by review dispatch and operator maintenance.
 #[async_trait]
 pub trait FindingStore: Send + Sync {
+    /// Register state and snapshot findings atomically before external work.
+    /// A later evaluation of the same head owns its state, even if an older
+    /// model response arrives last.
+    async fn begin_evaluation(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Return only this provider and PR, in posting order.
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Remove runs and their findings and feedback strictly before the Unix cutoff.
@@ -176,14 +185,6 @@ pub trait FindingStore: Send + Sync {
     }
     /// Count spent slots for work planning. Only a reservation authorizes a call.
     async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error>;
-    /// Refresh the state of automatic evaluations on this exact head without
-    /// changing their source, reason, or original evaluation time.
-    async fn refresh_evaluation_state(
-        &self,
-        pr: &FindingPr,
-        head: &str,
-        state: &str,
-    ) -> Result<(), sqlx::Error>;
     /// Spend one PR judgment slot before dispatch. A reservation survives
     /// feedback and process failure until the finding itself expires.
     async fn reserve_judgment(
