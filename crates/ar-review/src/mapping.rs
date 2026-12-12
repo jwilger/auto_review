@@ -522,7 +522,7 @@ mod tests {
         clippy::assert_is_empty,
         reason = "the emptiness assertion stays as written; this lint-only change leaves assertions unedited"
     )]
-    fn clean_output_is_an_approved_review_to_supersede_stale_request_changes() {
+    fn clean_output_defaults_to_comment() {
         let req = output_to_review_request(&output("lgtm", vec![]), "deadbeef");
         assert_eq!(req.event, ReviewEvent::Comment);
         assert!(req.comments.is_empty());

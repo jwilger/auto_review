@@ -663,6 +663,9 @@ async fn load_prior_pr_discussion(
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
     for review in reviews {
+        if review.comments_count == Some(0) {
+            continue;
+        }
         comments.extend(
             host.list_pull_review_comments(owner, repo, pr_number, review.id)
                 .await?,
@@ -3732,7 +3735,7 @@ mod tests {
         clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
-    async fn clean_approval_strips_a_prior_override_marker_from_the_pr() {
+    async fn non_blocking_comment_strips_a_prior_override_marker_from_the_pr() {
         // A PR previously force-approved (marked) now passes cleanly: the
         // pipeline must strip the override marker from the title/body via PATCH
         // so the marker no longer rides into the merge commit.
@@ -3775,7 +3778,7 @@ mod tests {
         let reasoning = Arc::new(CannedProvider::new(vec![
             r#"{"summary":"clean now","findings":[]}"#,
         ]));
-        // No Cheap tier -> no metadata validation -> clean approval.
+        // No Cheap tier -> no metadata validation -> non-blocking review.
         let llm = Router::new().with(ModelTier::Reasoning, reasoning);
 
         let marked_title = crate::override_marker::apply_title_marker("fix: handle empty input");
@@ -3818,7 +3821,7 @@ mod tests {
         let patch = received
             .iter()
             .find(|request| request.method.as_str() == "PATCH")
-            .expect("clean approval must PATCH to strip the marker");
+            .expect("non-blocking review must PATCH to strip the marker");
         let patch_body: serde_json::Value =
             serde_json::from_slice(&patch.body).expect("patch json");
         assert_eq!(
@@ -3853,7 +3856,7 @@ mod tests {
         clippy::min_ident_chars,
         reason = "short bindings are read by this test's assertions; renaming them would edit those assertions"
     )]
-    async fn clean_approval_without_a_marker_does_not_patch_the_pr() {
+    async fn non_blocking_comment_without_a_marker_does_not_patch_the_pr() {
         let server = MockServer::start().await;
         mount_empty_owned_thread_inventory(&server, 12).await;
         Mock::given(method("GET"))

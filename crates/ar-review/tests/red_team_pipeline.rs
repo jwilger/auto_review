@@ -213,6 +213,10 @@ impl ar_review::ReviewHost for RecordingHost {
         _pr_number: u64,
         _review_id: u64,
     ) -> Result<Vec<ar_forge::PrReviewComment>, ar_forge::HostError> {
+        assert!(
+            self.stale.is_none(),
+            "no comment reads on known-empty reviews"
+        );
         Ok(Vec::new())
     }
 
