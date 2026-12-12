@@ -46,7 +46,7 @@ use core::error::Error;
 use core::future::ready;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Byte cap on the diff snippet we feed into freeform-chat prompts.
 /// Cheap-tier models tend to have smaller context windows than the
@@ -397,36 +397,44 @@ impl ChatHandler<'_> {
             })
             .await
             .map_err(|error| ChatError::Findings(error.to_string()))?;
-        let selected = finding_ref.and_then(|id| {
-            let mut matches = rows
-                .iter()
-                .rev()
-                .filter(|row| row.finding.finding_id.get(..8) == Some(id));
-            let latest = matches.next()?;
-            matches
-                .all(|row| row.finding.finding_id == latest.finding.finding_id)
-                .then_some((id, latest))
-        });
+        // Newest posting wins for a repeated finding. Distinct full IDs
+        // sharing a marker make that marker unusable in both paths.
+        let mut markers = HashMap::new();
+        let mut ordered = Vec::new();
+        for row in rows.iter().rev() {
+            let Some(short) = row.finding.finding_id.get(..8) else {
+                continue;
+            };
+            let latest = markers.entry(short).or_insert_with(|| {
+                ordered.push(short);
+                Some(row)
+            });
+            if latest.is_some_and(|other| other.finding.finding_id != row.finding.finding_id) {
+                *latest = None;
+            }
+        }
+        let selected = finding_ref.and_then(|id| Some((id, markers.get(id).copied()??)));
         let Some((id, row)) = selected else {
-            let mut seen = HashSet::new();
-            let ids = rows
+            let ids = ordered
                 .iter()
-                .rev()
-                .filter_map(|entry| {
-                    let short = entry.finding.finding_id.get(..8)?;
-                    (seen.insert(short)
-                        && entry.outcome == "pending"
-                        && entry.thread_resolved != Some(true))
-                    .then(|| format!("`ar:{short}`"))
+                .filter_map(|short| {
+                    let entry = markers.get(short).copied()??;
+                    (entry.outcome == "pending" && entry.thread_resolved != Some(true))
+                        .then(|| format!("`ar:{short}`"))
                 })
                 .take(10)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let notice = if markers.values().any(Option::is_none) {
+                " Some IDs are ambiguous and cannot be selected."
+            } else {
+                ""
+            };
             return self
                 .post(
                     ctx,
                     &format!(
-                        "Specify a unique finding on this PR. Open findings: {}",
+                        "Specify a unique finding on this PR.{notice} Open findings: {}",
                         if ids.is_empty() { "none" } else { &ids }
                     ),
                 )
@@ -1989,13 +1997,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert replies while propagating fixture errors"
-    )]
-    async fn feedback_only_changes_the_referenced_finding_on_this_pr() -> Result<(), Box<dyn Error>>
-    {
+    async fn feedback_fixture() -> Result<ar_index::InMemoryFindingStore, Box<dyn Error>> {
         use ar_index::{
             findings::{Finding, FindingPr, ReviewRun},
             FindingStore as _,
@@ -2005,6 +2007,8 @@ mod tests {
             ("widgets", 42, 1, "abcdef01"),
             ("widgets", 43, 2, "deadbeef"),
             ("other", 42, 3, "ffeeddaa"),
+            ("widgets", 42, 4, "001122330"),
+            ("widgets", 42, 5, "001122331"),
         ] {
             let run = ReviewRun {
                 pr: FindingPr {
@@ -2025,7 +2029,7 @@ mod tests {
                 cost_usd: 0.015,
             };
             let findings = [Finding {
-                finding_id: format!("{id}{}", "0".repeat(24)),
+                finding_id: format!("{id:0<32}"),
                 fp_anchor: "anchor".into(),
                 fp_text: "text".into(),
                 path: "a.rs".into(),
@@ -2038,6 +2042,18 @@ mod tests {
             }];
             store.record_findings(&run, &findings).await?;
         }
+        Ok(store)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "assert replies while propagating fixture errors"
+    )]
+    async fn feedback_only_changes_the_referenced_finding_on_this_pr() -> Result<(), Box<dyn Error>>
+    {
+        use ar_index::{findings::FindingPr, FindingStore as _};
+        let store = feedback_fixture().await?;
         let host = RecordingReviewHost::default();
         let handler = ChatHandler {
             findings: Some(&store),
@@ -2056,6 +2072,7 @@ mod tests {
             (1, "incorrect ar:deadbeef"),
             (2, "addressed ar:ffeeddaa"),
             (3, "wontfix"),
+            (5, "addressed ar:00112233"),
             (4, "fp ar:ABCDEF01 already safe"),
         ] {
             let command = crate::parse_chat_command(&format!("@auto_review {body}"), "auto-review");
@@ -2068,11 +2085,13 @@ mod tests {
                     command,
                 )
                 .await?;
-            let [row]: [_; 1] = store
+            let [row, first, second]: [_; 3] = store
                 .findings_for_pr(&pr)
                 .await?
                 .try_into()
-                .map_err(|_rows| "one row")?;
+                .map_err(|_rows| "three rows")?;
+            assert_eq!(first.outcome, "pending");
+            assert_eq!(second.outcome, "pending");
             let replies = host.comments.lock().map_err(|_poisoned| "comments")?;
             let reply = &replies.last().ok_or("missing reply")?.3;
             if source == 4 {
@@ -2082,9 +2101,25 @@ mod tests {
                 assert_eq!(row.outcome_reason.as_deref(), Some("already safe"));
             } else {
                 assert!(reply.contains("ar:abcdef01"), "{reply}");
+                assert!(!reply.contains("ar:00112233"), "{reply}");
+                assert!(reply.contains("ambiguous"), "{reply}");
                 assert!(!reply.contains("deadbeef") && !reply.contains("ffeeddaa"));
                 assert_eq!(row.outcome, "pending");
             }
+        }
+        for (repo, pr_number) in [("widgets", 43), ("other", 42)] {
+            let foreign = FindingPr {
+                provider: "forgejo".into(),
+                owner: "alice".into(),
+                repo: repo.into(),
+                pr_number,
+            };
+            let [row]: [_; 1] = store
+                .findings_for_pr(&foreign)
+                .await?
+                .try_into()
+                .map_err(|_rows| "foreign row")?;
+            assert_eq!(row.outcome, "pending");
         }
         Ok(())
     }
