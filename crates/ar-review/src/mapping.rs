@@ -6,7 +6,7 @@ use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::outstanding::FAILED_METADATA;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
-use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
 use std::path::Path;
 
@@ -112,6 +112,16 @@ pub struct PostedFinding {
     pub severity: ReviewSeverity,
     /// Original title, possibly blank.
     pub title: String,
+}
+
+/// Totals cover inline and body findings. Only inline comments carry reply metadata.
+#[non_exhaustive]
+pub struct PublishedFindings {
+    pub category_counts: [usize; FindingCategory::ALL.len()],
+    pub errors: usize,
+    pub notes: usize,
+    pub posted: Vec<PostedFinding>,
+    pub warnings: usize,
 }
 
 /// Append trusted metadata only after capping and escaping model output.
@@ -253,9 +263,10 @@ pub(super) fn map_review_with_evidence(
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
-) -> (CreateReviewRequest, MergeRecommendation, Vec<PostedFinding>) {
+) -> (CreateReviewRequest, MergeRecommendation, PublishedFindings) {
     let mut posted = Vec::new();
     let mut seen_findings = Vec::new();
+    let mut category_counts: [usize; FindingCategory::ALL.len()] = [0; FindingCategory::ALL.len()];
     let mut file_blockers = Vec::new();
     let mut suggestions = Vec::new();
     let mut comments = Vec::new();
@@ -267,6 +278,12 @@ pub(super) fn map_review_with_evidence(
             continue;
         }
         seen_findings.push(key);
+        for (category, count) in FindingCategory::ALL.into_iter().zip(&mut category_counts) {
+            if category == finding.category {
+                *count = count.saturating_add(1);
+                break;
+            }
+        }
         if finding.severity != ReviewSeverity::Error {
             suggestions.push(finding);
         } else if finding.line_start == 0 {
@@ -331,7 +348,13 @@ pub(super) fn map_review_with_evidence(
             comments,
         },
         recommendation,
-        posted,
+        PublishedFindings {
+            category_counts,
+            errors: inputs.errors,
+            notes: inputs.notes,
+            posted,
+            warnings: inputs.warnings,
+        },
     )
 }
 
@@ -597,7 +620,7 @@ mod tests {
             provider: "github",
             workspace: None,
         };
-        let (req, _, posted) = map_review_with_evidence(
+        let (req, _, findings) = map_review_with_evidence(
             &out,
             &posting,
             false,
@@ -606,6 +629,7 @@ mod tests {
             Vec::new(),
             ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
         );
+        let posted = findings.posted;
         assert_eq!(posted.len(), 1);
         let entry = posted.first().expect("posted finding");
         assert_eq!(req.comments.len(), 1);

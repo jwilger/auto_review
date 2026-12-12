@@ -11,6 +11,7 @@ use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
 use crate::mapping::{
     finding_to_comment, map_review_with_evidence, render_body, PostedFinding, Posting,
+    PublishedFindings,
 };
 use crate::outstanding::{latest_bot_review, try_dismiss, DismissFailure};
 use crate::override_marker::{
@@ -27,8 +28,8 @@ use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSumm
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
-    fence_nonce, fence_untrusted, process_nonce_salt, ReviewOutput, ReviewSeverity,
-    PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
+    fence_nonce, fence_untrusted, process_nonce_salt, FindingCategory, ReviewOutput,
+    ReviewSeverity, PR_BODY_MAX_BYTES, PR_TITLE_MAX_BYTES,
 };
 use globset::GlobSet;
 use serde::Deserialize;
@@ -66,6 +67,8 @@ pub enum VerifyMode {
               #[non_exhaustive] would break that construction"
 )]
 pub struct ReviewOutcome {
+    /// Unique inline and body findings in [`FindingCategory::ALL`] order.
+    pub category_counts: [usize; FindingCategory::ALL.len()],
     /// Per-severity breakdown of the findings actually posted.
     /// Sums to `findings_count`. Used to enrich the commit-status
     /// description with "1 error, 3 warnings, 1 note" rather than
@@ -868,15 +871,6 @@ fn append_cost_footer_if_enabled(body: &mut String, usage: &UsageLog) -> f64 {
     }
 }
 
-/// Number of findings with exactly `severity`.
-fn count_severity(output: &ReviewOutput, severity: ReviewSeverity) -> usize {
-    output
-        .findings
-        .iter()
-        .filter(|finding| finding.severity == severity)
-        .count()
-}
-
 /// End-to-end review activity for one PR.
 ///
 /// Fetches the diff and changed-file list, calls the reasoning LLM with
@@ -1151,7 +1145,7 @@ pub async fn review_pull_request_with_workspace(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
-    let (mut req, recommendation, posted) = map_review_with_evidence(
+    let (mut req, recommendation, findings) = map_review_with_evidence(
         &output,
         &posting_context(&args, &repo_full, &diff, workspace),
         metadata_blocker.is_some(),
@@ -1180,16 +1174,35 @@ pub async fn review_pull_request_with_workspace(
         .await?;
     strip_override_marker_after_clean_review(&args, &req.event).await;
 
-    Ok(ReviewOutcome {
-        posted,
-        findings_count: output.findings.len(),
-        review_id: created.id,
-        errors: count_severity(&output, ReviewSeverity::Error),
-        warnings: count_severity(&output, ReviewSeverity::Warning),
-        notes: count_severity(&output, ReviewSeverity::Note),
+    Ok(review_outcome(
+        created.id,
+        findings,
         verifier_dropped,
         estimated_total_cost_usd,
-    })
+    ))
+}
+
+/// Carry the submitted review counts and usage to the orchestrator.
+fn review_outcome(
+    review_id: u64,
+    findings: PublishedFindings,
+    verifier_dropped: usize,
+    estimated_total_cost_usd: f64,
+) -> ReviewOutcome {
+    ReviewOutcome {
+        category_counts: findings.category_counts,
+        posted: findings.posted,
+        findings_count: findings
+            .errors
+            .saturating_add(findings.warnings)
+            .saturating_add(findings.notes),
+        review_id,
+        errors: findings.errors,
+        warnings: findings.warnings,
+        notes: findings.notes,
+        verifier_dropped,
+        estimated_total_cost_usd,
+    }
 }
 
 #[cfg(test)]

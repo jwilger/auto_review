@@ -1114,13 +1114,7 @@ async fn run_review_input(
                 "review posted"
             );
             observe(ReviewObservation::Succeeded {
-                category_counts: FindingCategory::ALL.map(|category| {
-                    outcome
-                        .posted
-                        .iter()
-                        .filter(|finding| finding.category == category)
-                        .count()
-                }),
+                category_counts: outcome.category_counts,
                 errors: outcome.errors,
                 estimated_cost_usd: outcome.estimated_total_cost_usd,
                 notes: outcome.notes,
@@ -4968,8 +4962,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
         let provider = Arc::new(CannedProvider::new(vec![
-            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"}]}"#,
-            r#"{"summary":"one issue","findings":[{"path":"src/lib.rs","line_start":2,"severity":"error","message":"LOCAL-FINDING"}]}"#,
+            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"},{"finding_index":1,"keep":true,"reasoning":"real"},{"finding_index":2,"keep":true,"reasoning":"real"}]}"#,
+            r#"{"summary":"mixed","findings":[
+                {"path":"src/lib.rs","line_start":2,"severity":"error","message":"LOCAL-FINDING"},
+                {"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"body"},
+                {"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"body"}
+            ]}"#,
         ]));
         let llm = Router::new()
             .with(
@@ -5027,8 +5025,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     fn assert_posted_observation(observer: &RecordingObserver) {
-        let expected = FindingCategory::ALL
-            .map(|category| usize::from(category == FindingCategory::Correctness));
+        let expected = FindingCategory::ALL.map(|category| {
+            usize::from(matches!(
+                category,
+                FindingCategory::Correctness | FindingCategory::Security
+            ))
+        });
         assert!(observer
             .seen
             .lock()
@@ -5037,7 +5039,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    category_counts, errors: 1, notes: 0, warnings: 0, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 1
+                    category_counts, errors: 1, notes: 0, warnings: 1, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 2
                 } if *category_counts == expected && estimated_cost_usd.abs() < f64::EPSILON
             )));
     }
@@ -5490,6 +5492,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
             posted: Vec::new(),
+            category_counts: [0; FindingCategory::ALL.len()],
             findings_count: errors.saturating_add(warnings).saturating_add(notes),
             review_id: 1,
             errors,
