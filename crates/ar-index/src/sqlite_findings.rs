@@ -263,7 +263,10 @@ impl<T: Database> FindingStore for T {
         sqlx::query(
             "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
             final_head_sha=?, pr_state_at_eval=?
-            WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'",
+            WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+              AND (? <> 'deterministic' OR final_head_sha IS NOT ? OR
+                   (outcome_source IS NOT 'llm_judge' AND
+                    (? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
         )
         .bind(evaluation.outcome)
         .bind(evaluation.outcome_source)
@@ -273,6 +276,9 @@ impl<T: Database> FindingStore for T {
         .bind(&evaluation.pr_state_at_eval)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(evaluation.outcome_source)
+        .bind(&evaluation.final_head_sha)
+        .bind(evaluation.outcome)
         .execute(self.pool())
         .await?;
         Ok(())

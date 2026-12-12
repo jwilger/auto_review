@@ -1,5 +1,7 @@
 //! Evaluate posted findings against the host compare API.
 #![cfg(test)]
+extern crate alloc;
+use alloc::sync::Arc;
 use ar_github::{Client, InstallationReviewHost};
 use ar_index::findings::{
     Evaluation, EvaluationSource, Feedback, FeedbackVerb, Finding, FindingKey, FindingPr,
@@ -8,6 +10,7 @@ use ar_index::findings::{
 use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_orchestrator::outcomes::evaluate_pr_outcomes;
 use core::error::Error;
+use tokio::sync::Notify;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -432,5 +435,49 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .find(|row| row.finding.path == "near")
         .ok_or("changed near")?;
     assert_eq!(changed.outcome, "pending");
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert stored outcomes while setup errors propagate"
+)]
+async fn failed_overlap_preserves_the_judge_queue() -> Result<(), Box<dyn Error>> {
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    let down = MockServer::start().await;
+    let started = Arc::new(Notify::new());
+    let signal = Arc::clone(&started);
+    Mock::given(method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(503)
+        })
+        .mount(&down)
+        .await;
+    let unavailable = InstallationReviewHost::new(Client::new(&down.uri(), "app")?, "installation");
+    let failed = evaluate_pr_outcomes(&unavailable, &store, &pr, "last", "merged");
+    tokio::pin!(failed);
+    // Stop polling the failing evaluation after it has read the rows
+    // and started a request, until the successful evaluation commits.
+    tokio::select! {
+        () = started.notified() => (),
+        result = &mut failed => {
+            result?;
+            return Err("evaluation completed before the overlap".into());
+        }
+    }
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    failed.await?;
+    let rows = store.findings_for_pr(&pr).await?;
+    let near = rows
+        .iter()
+        .find(|row| row.finding.path == "near")
+        .ok_or("missing near")?;
+    assert_eq!(near.outcome, "pending");
     Ok(())
 }
