@@ -5,10 +5,10 @@ use ar_index::findings::{
     Evaluation, EvaluationSource, FindingKey, FindingPr, FindingStore, StoredFinding, Verdict,
 };
 use ar_review::addressed::{
-    compare_files, judge_addressed, region_touched, FileHunks, Region, Verdict as Judgment,
+    compare_for_judgment, judge_addressed, region_touched, FileHunks, Region, Verdict as Judgment,
     DEFAULT_CONTEXT,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 /// A diff without an independent inventory may end at a file boundary.
@@ -155,7 +155,12 @@ async fn evaluate(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
-        let files = compare(host, key, &posted, final_head_sha).await;
+        let candidates = if items.len() < limit {
+            rows.iter().map(|row| row.finding.path.as_str()).collect()
+        } else {
+            HashSet::new()
+        };
+        let files = compare(host, key, &posted, final_head_sha, &candidates).await;
         for row in rows {
             let outcome = observed_outcome(files.as_ref(), &row, final_head_sha);
             let target = FindingKey {
@@ -236,6 +241,7 @@ async fn compare(
     key: &FindingPr,
     posted: &str,
     final_head_sha: &str,
+    candidates: &HashSet<&str>,
 ) -> Option<Comparison> {
     if posted == final_head_sha {
         Some(Comparison::default())
@@ -244,7 +250,10 @@ async fn compare(
             .await
             .ok()
             .map(|diff| {
-                let evidence = compare_files(&diff.diff, diff.inventory.as_deref());
+                let evidence =
+                    compare_for_judgment(&diff.diff, diff.inventory.as_deref(), |path| {
+                        candidates.contains(path)
+                    });
                 Comparison {
                     path_evidence: diff.path_evidence,
                     unverified: !evidence.complete

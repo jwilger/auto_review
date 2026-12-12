@@ -730,6 +730,18 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
         assert_eq!(rows.first().ok_or("no rows")?.outcome, "addressed");
         assert_eq!(rows.get(2).ok_or("no removal")?.outcome, "unknown");
     }
+    compare_to(&server, "later").await;
+    for head in ["later", "last"] {
+        judge
+            .evaluate_pr_outcomes(&host, &store, &pr, head, "merged")
+            .await?;
+    }
+    let restored = store.findings_for_pr(&pr).await?;
+    let first = restored.first().ok_or("no replayed finding")?;
+    assert_eq!(first.outcome, "addressed");
+    assert_eq!(first.outcome_reason.as_deref(), Some("fixed"));
+    assert_eq!(first.outcome_source.as_deref(), Some("llm_judge"));
+    assert_eq!(model.call_count(), 1);
     store
         .record_feedback(
             &FindingKey {

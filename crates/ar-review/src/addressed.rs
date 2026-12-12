@@ -339,6 +339,7 @@ fn record_section(
     section: &str,
     files: &mut HashMap<String, FileHunks>,
     seen: &mut HashMap<String, Counts>,
+    retain: &impl Fn(&str) -> bool,
 ) -> Option<()> {
     let path = extract_diff_path(section)?;
     let counts = seen.entry(path.to_string()).or_default();
@@ -352,8 +353,11 @@ fn record_section(
     {
         let original = decode_path(source, "")?;
         counts.source = Some((original.to_string(), "renamed"));
+        let include = retain(&original);
         let source_file = files.entry(original.into_owned()).or_default();
-        source_file.retain_hunks(section);
+        if include {
+            source_file.retain_hunks(section);
+        }
         source_file.whole_file.get_or_insert(Region::Touched);
     }
     if let Some(source) = headers
@@ -363,6 +367,7 @@ fn record_section(
         counts.source = Some((decode_path(source, "")?.into_owned(), "copied"));
     }
     // Git can delete or rename a file and add another at its old path.
+    let include = retain(&path);
     let file = files.entry(path.into_owned()).or_default();
     let mut change = FileHunks::parse(section);
     // Mode headers may precede a truncated binary payload. A zero
@@ -374,7 +379,9 @@ fn record_section(
         change.hunks = mem::take(&mut file.hunks);
         *file = change;
     }
-    file.retain_hunks(section);
+    if include {
+        file.retain_hunks(section);
+    }
     Some(())
 }
 
@@ -385,6 +392,18 @@ fn record_section(
 #[inline]
 #[must_use = "the index carries the preimage coordinates"]
 pub fn compare_files(diff: &str, inventory: Option<&[ar_forge::ChangedFile]>) -> DiffEvidence {
+    compare_for_judgment(diff, inventory, |_| false)
+}
+
+/// Index every file for deterministic classification. Retain text only for
+/// explicitly requested candidate paths, including pre-rename names.
+#[inline]
+#[must_use = "the index carries the preimage coordinates"]
+pub fn compare_for_judgment(
+    diff: &str,
+    inventory: Option<&[ar_forge::ChangedFile]>,
+    retain: impl Fn(&str) -> bool,
+) -> DiffEvidence {
     if !diff.is_empty() && !diff.starts_with("diff --git ") {
         return DiffEvidence::default();
     }
@@ -392,7 +411,7 @@ pub fn compare_files(diff: &str, inventory: Option<&[ar_forge::ChangedFile]>) ->
     let mut seen = HashMap::new();
     let mut valid = true;
     for section in split_diff_sections(diff) {
-        if record_section(section, &mut files, &mut seen).is_none() {
+        if record_section(section, &mut files, &mut seen, &retain).is_none() {
             valid = false;
         }
     }

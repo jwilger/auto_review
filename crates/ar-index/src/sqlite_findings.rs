@@ -1,6 +1,7 @@
 //! Persistent review runs and per-comment state.
 use crate::findings::{
-    Evaluation, Feedback, Finding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+    Evaluation, EvaluationSource, Feedback, Finding, FindingKey, FindingPr, FindingStore,
+    ReviewRun, StoredFinding,
 };
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -36,6 +37,7 @@ CREATE INDEX IF NOT EXISTS findings_posted ON review_findings(posted_at);
 CREATE TABLE IF NOT EXISTS judgment_slots (
     finding_id TEXT NOT NULL, review_id INTEGER NOT NULL, final_head_sha TEXT NOT NULL,
     provider TEXT NOT NULL, owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+    outcome TEXT, reason TEXT, judged_at INTEGER,
     PRIMARY KEY(finding_id, review_id, final_head_sha),
     FOREIGN KEY(finding_id, review_id) REFERENCES review_findings(finding_id, review_id) ON DELETE CASCADE
 );
@@ -298,8 +300,33 @@ impl<T: Database> FindingStore for T {
         evaluation: &Evaluation,
         observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool().begin().await?;
+        // Cache the paid result even if the current head changed during the call.
+        if matches!(evaluation.outcome_source, EvaluationSource::LlmJudge) {
+            sqlx::query(
+                "UPDATE judgment_slots SET outcome=?, reason=?, judged_at=?
+                 WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NULL",
+            )
+            .bind(evaluation.outcome)
+            .bind(&evaluation.outcome_reason)
+            .bind(evaluation.outcome_at)
+            .bind(&key.finding_id)
+            .bind(sql_id(key.review_id)?)
+            .bind(&evaluation.final_head_sha)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // A returning immutable head recovers its original verdict and timestamp.
         sqlx::query(
-            "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
+            "WITH saved AS (
+                SELECT outcome, reason, judged_at FROM judgment_slots
+                WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NOT NULL
+             )
+             UPDATE review_findings SET
+            outcome=COALESCE((SELECT outcome FROM saved), ?),
+            outcome_source=CASE WHEN EXISTS(SELECT 1 FROM saved) THEN 'llm_judge' ELSE ? END,
+            outcome_at=COALESCE((SELECT judged_at FROM saved), ?),
+            outcome_reason=CASE WHEN EXISTS(SELECT 1 FROM saved) THEN (SELECT reason FROM saved) ELSE ? END,
             final_head_sha=?, pr_state_at_eval=?
             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
               AND (final_head_sha IS ? OR final_head_sha IS ?)
@@ -307,6 +334,9 @@ impl<T: Database> FindingStore for T {
                    (outcome_source IS NOT 'llm_judge' AND
                     (? <> 'deterministic' OR ? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
         )
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome)
         .bind(evaluation.outcome_source)
         .bind(evaluation.outcome_at)
@@ -320,9 +350,9 @@ impl<T: Database> FindingStore for T {
         .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome_source)
         .bind(evaluation.outcome)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await
     }
 }
 
