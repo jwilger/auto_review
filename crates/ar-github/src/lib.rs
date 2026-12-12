@@ -287,6 +287,11 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
+    }
+
+    #[inline]
     async fn get_compare_diff(
         &self,
         owner: &str,
@@ -2237,9 +2242,9 @@ mod tests {
             filename: filename.to_owned(),
             patch: patch.map(str::to_owned),
             status: status.to_owned(),
-            additions: 0,
+            additions: Some(0),
             changes: 0,
-            deletions: 0,
+            deletions: Some(0),
             previous_filename: None,
         }
     }

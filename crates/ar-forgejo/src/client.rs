@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use tokio::sync::OnceCell;
+use tokio::time::timeout;
 use url::{form_urlencoded, Url};
 
 #[expect(
@@ -1059,6 +1060,19 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        // A short first page can still be full on a server with a lower limit.
+        if count > 0 && count < PAGINATION_PAGE_SIZE {
+            return match timeout(crate::PROBE_TIMEOUT, self.review_inventory_page_limit()).await {
+                Ok(Ok(limit)) => count >= limit,
+                Ok(Err(_)) | Err(_) => true,
+            };
+        }
+        usize::try_from(PAGINATION_MAX_PAGES)
+            .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
+    }
+
+    #[inline]
     async fn get_compare_diff(
         &self,
         owner: &str,
@@ -1468,6 +1482,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_file_page_check_defers_to_human() {
+        use ar_forge::ReviewHost as _;
+        use core::time::Duration;
+        use tokio::time::{pause, timeout};
+
+        let (server, client) = mock_client().await;
+        let limit: usize = 50;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(60))
+                    .set_body_json(serde_json::json!({"max_response_items": limit})),
+            )
+            .mount(&server)
+            .await;
+        pause();
+        assert!(
+            matches!(
+                timeout(Duration::from_secs(11), client.file_list_may_be_capped(24)).await,
+                Ok(true)
+            ),
+            "a stalled settings probe must not block publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_file_page_can_reach_server_limit() {
+        use ar_forge::ReviewHost as _;
+        let (server, client) = mock_client().await;
+        let limit: usize = 25;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "max_response_items": limit
+            })))
+            .mount(&server)
+            .await;
+        assert!(!client.file_list_may_be_capped(24).await);
+        assert!(client.file_list_may_be_capped(25).await);
+        assert!(client.file_list_may_be_capped(5000).await);
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::default_numeric_fallback,
         reason = "serde_json::json! numbers here are untyped JSON wire values in the mocked Forgejo payload; type suffixes would edit the fixture without changing the bytes sent"
@@ -1500,7 +1558,7 @@ mod tests {
         let files = client.list_changed_files("o", "r", 7).await.expect("files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "src/x.rs");
-        assert_eq!(files[0].additions, 3);
+        assert_eq!(files[0].additions, Some(3));
     }
 
     #[tokio::test]
@@ -1819,6 +1877,7 @@ mod tests {
         let pr = client.get_pull_request("o", "r", 7).await.expect("ok");
         assert_eq!(pr.number, 7);
         assert_eq!(pr.title, "fix: thing");
+        assert_eq!(pr.author_login, "alice");
         assert_eq!(pr.body, "details here");
         assert!(!pr.draft);
         assert_eq!(pr.head.sha, "deadbeef");

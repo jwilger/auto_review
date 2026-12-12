@@ -6,6 +6,7 @@
 //! so a pull request cannot change how it is reviewed. Anything missing
 //! falls back to defaults.
 
+use crate::approval::ApprovalPolicy;
 use alloc::collections::BTreeMap;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 /// `strict_allowlist_matches_struct_fields` in `config.rs` pins
 /// the relationship.
 const KNOWN_KEYS: &[&str] = &[
+    "approval",
     "automatic_review",
     "enabled",
     "github_automatic_review",
@@ -22,6 +24,16 @@ const KNOWN_KEYS: &[&str] = &[
     "ignored_paths",
     "pr_metadata_check",
     "override_approvers",
+];
+
+/// Supported fields of the merge recommendation policy.
+const KNOWN_APPROVAL_KEYS: &[&str] = &[
+    "allowed_authors",
+    "critical_paths",
+    "exclude_authors",
+    "max_changed_files",
+    "max_changed_lines",
+    "max_finding_severity",
 ];
 
 /// Allow-list of the keys inside a `pr_metadata_check` mapping.
@@ -47,6 +59,10 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
     reason = "deferred admission policies must be decoded through their validating accessors"
 )]
 pub struct RepoConfig {
+    /// Advisory merge recommendation settings.
+    #[serde(default)]
+    approval: serde_yaml::Value,
+
     /// Shared admission policy, decoded separately from the review pipeline settings.
     #[serde(default)]
     automatic_review: serde_yaml::Value,
@@ -84,6 +100,26 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    /// Decode advisory settings independently of review and admission controls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed policy values or path patterns.
+    #[inline]
+    pub fn approval(&self) -> Result<ApprovalPolicy, serde_yaml::Error> {
+        if self.approval.is_null() {
+            return Ok(ApprovalPolicy::default());
+        }
+        if !self.approval.is_mapping() {
+            return Err(serde_yaml::Error::custom("approval must be a mapping"));
+        }
+        let policy: ApprovalPolicy = serde_yaml::from_value(self.approval.clone())?;
+        for path in &policy.critical_paths {
+            globset::Glob::new(path).map_err(serde_yaml::Error::custom)?;
+        }
+        Ok(policy)
+    }
+
     /// Decode the shared policy; Forgejo never reads the legacy GitHub key.
     ///
     /// # Errors
@@ -136,6 +172,7 @@ impl Default for RepoConfig {
     #[inline]
     fn default() -> Self {
         Self {
+            approval: serde_yaml::Value::Null,
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
@@ -316,6 +353,7 @@ fn default_true() -> bool {
 )]
 pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
+    config.approval()?;
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)
@@ -347,6 +385,14 @@ pub fn parse_repo_config_strict(yaml: &str) -> Result<RepoConfig, RepoConfigStri
             if let Some(key_str) = key.as_str() {
                 if !KNOWN_KEYS.contains(&key_str) {
                     unknown.push(key_str.to_owned());
+                }
+            }
+        }
+
+        if let Some(approval) = map.get("approval").and_then(serde_yaml::Value::as_mapping) {
+            for key in approval.keys().filter_map(serde_yaml::Value::as_str) {
+                if !KNOWN_APPROVAL_KEYS.contains(&key) {
+                    unknown.push(format!("approval.{key}"));
                 }
             }
         }
@@ -597,6 +643,21 @@ ignored_paths:
     }
 
     #[test]
+    fn strict_reports_expected_approval_shape() {
+        for yaml in ["approval: []", "approval: [[], [], [], 0, 0, warning]"] {
+            let error = parse_repo_config_strict(yaml)
+                .err()
+                .map(|err| err.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("approval must be a mapping")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::absolute_paths,
         reason = "the test spells out crate paths (std, tempfile, ar_prompts and similar) inline where it uses them, as written; importing each into the shared test module for one use would widen every test's namespace"
@@ -614,6 +675,14 @@ ignored_paths:
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
     )]
     fn strict_metadata_allowlists_match_struct_fields() {
+        let approval = serde_yaml::to_value(ApprovalPolicy::default()).unwrap();
+        let keys: alloc::collections::BTreeSet<_> = approval
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(serde_yaml::Value::as_str)
+            .collect();
+        assert_eq!(keys, KNOWN_APPROVAL_KEYS.iter().copied().collect());
         let pr_metadata_check = PrMetadataCheck::default();
         let value = serde_yaml::to_value(&pr_metadata_check).unwrap();
         let map = value.as_mapping().unwrap();

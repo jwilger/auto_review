@@ -77,3 +77,13 @@ ignored_paths:
 # case-insensitive.
 override_approvers:
   - "jwilger"
+
+# Merge advice only. Zero means unlimited. Add globs to the built-in
+# sensitive paths, and use host logins (case-insensitive) for authors.
+approval:
+  max_finding_severity: warning
+  max_changed_lines: 0
+  max_changed_files: 0
+  critical_paths: []
+  allowed_authors: []
+  exclude_authors: []

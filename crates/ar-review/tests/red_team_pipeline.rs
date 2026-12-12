@@ -136,6 +136,7 @@ impl ar_review::ReviewHost for RecordingHost {
         pr_number: u64,
     ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
         Ok(ar_forge::PullRequestSummary {
+            author_login: "alice".to_owned(),
             number: pr_number,
             title: "title".to_owned(),
             body: "body".to_owned(),
@@ -161,8 +162,8 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(vec![ar_forge::ChangedFile {
             filename: "src/lib.rs".to_owned(),
             status: "modified".to_owned(),
-            additions: 1,
-            deletions: 1,
+            additions: Some(1),
+            deletions: Some(1),
             changes: 2,
             patch: None,
             previous_filename: None,
@@ -553,6 +554,9 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
     };
 
     let result = ar_review::review_pull_request(ar_review::ReviewArgs {
+        approval: Ok(ar_review::approval::ApprovalPolicy::default()),
+        increment_truncated: false,
+        author_login: "alice",
         host: &host,
         llm: &llm,
         owner: "owner",
@@ -662,14 +666,12 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
         ("@@ -1 +1 @@\n-old mode 100644\n+new mode 100755\n", false),
         ("", false),
     ] {
-        let preimage = if delta.contains("rename from src/old.rs") {
-            "src/old.rs"
-        } else {
-            "src/lib.rs"
-        };
-        let diff = format!("diff --git a/{preimage} b/src/lib.rs\n{delta}");
+        let diff = file_level_diff(delta);
         let host = RecordingHost::default();
         ar_review::review_pull_request(ar_review::ReviewArgs {
+            approval: Ok(ar_review::approval::ApprovalPolicy::default()),
+            increment_truncated: false,
+            author_login: "alice",
             host: &host,
             llm: &llm,
             owner: "owner",
@@ -871,4 +873,14 @@ fn t3_hidden_characters_cannot_reassemble_a_close_marker() {
             "hidden character {hidden:?} must be removed:\n{fenced_body}"
         );
     }
+}
+
+/// Use the actual source name in the header of a rename fixture.
+fn file_level_diff(delta: &str) -> String {
+    let preimage = if delta.contains("rename from src/old.rs") {
+        "src/old.rs"
+    } else {
+        "src/lib.rs"
+    };
+    format!("diff --git a/{preimage} b/src/lib.rs\n{delta}")
 }

@@ -5,6 +5,7 @@ use ar_forge::{PullRequestSummary, ReviewHost};
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
 use ar_index::{LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
+use ar_review::approval::ApprovalPolicy;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
     pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_workspace, BaseRef,
@@ -689,6 +690,8 @@ enum WorkspacePrep {
 
 /// Config, context and workspace prepared for a review.
 struct WorkspacePrepOutput {
+    /// Advisory policy, retaining failures separately from a missing config.
+    approval: Result<ApprovalPolicy, &'static str>,
     /// Files the pull request changes, computed locally alongside
     /// `raw_diff`. `Some` exactly when `raw_diff` is the local diff, so the
     /// pipeline uses neither the host's diff nor its file list (and none of
@@ -952,6 +955,7 @@ async fn run_review_input(
         WorkspacePrep::Ready(output) => *output,
     };
     let WorkspacePrepOutput {
+        approval,
         changed_files: local_changed_files,
         config,
         raw_diff,
@@ -1004,6 +1008,9 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
+            approval,
+            increment_truncated: incremental_diff.as_ref().is_some_and(|diff| diff.truncated),
+            author_login: &snapshot.author_login,
             host: &publication,
             llm,
             owner: &job.owner,
@@ -1032,7 +1039,7 @@ async fn run_review_input(
             workspace_path,
             pr_metadata_check: config.pr_metadata_check.clone(),
         },
-        incremental_diff.as_deref(),
+        incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
     )
     .await;
@@ -1169,6 +1176,13 @@ async fn prepare_workspace_context(
         "loaded repo config"
     );
     let config = loaded.config;
+    let approval = if loaded.warning.is_some() {
+        Err("base configuration unavailable")
+    } else {
+        config
+            .approval()
+            .map_err(|_invalid| "invalid approval policy")
+    };
     if !config.enabled {
         return WorkspacePrep::DisabledByConfig;
     }
@@ -1183,6 +1197,7 @@ async fn prepare_workspace_context(
                  context"
             );
             return WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
+                approval,
                 changed_files: None,
                 config,
                 diff_fallback: Some(CLONE_FAILED_FALLBACK_REASON),
@@ -1230,6 +1245,7 @@ async fn prepare_workspace_context(
     };
 
     WorkspacePrep::Ready(Box::new(WorkspacePrepOutput {
+        approval,
         changed_files,
         config,
         diff_fallback,
@@ -1329,6 +1345,12 @@ async fn local_pr_diff(
 /// naming the repository and pull request when git's output was cut at its
 /// read limit (the files after the cut are missing from the review text).
 fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
+    warn_if_truncated(job, &diff);
+    diff.text
+}
+
+/// Report incomplete local diffs to the operator.
+fn warn_if_truncated(job: &ReviewJob, diff: &LocalDiff) {
     if diff.truncated {
         tracing::warn!(
             repo = format!("{}/{}", job.owner, job.repo),
@@ -1337,7 +1359,6 @@ fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
              text, including any listed after ignored paths"
         );
     }
-    diff.text
 }
 
 /// Bounded metrics label for why a local diff was unavailable.
@@ -1416,10 +1437,13 @@ async fn incremental_review_diff(
     job: &ReviewJob,
     previous_sha: &str,
     workspace: Option<&PreparedWorkspace>,
-) -> Option<String> {
+) -> Option<LocalDiff> {
     if let Some(prepared) = workspace {
         match prepared.incremental_diff().await {
-            Ok(diff) => return Some(local_diff_text(job, diff)),
+            Ok(diff) => {
+                warn_if_truncated(job, &diff);
+                return Some(diff);
+            }
             Err(err) => {
                 tracing::info!(
                     repo = format!("{}/{}", job.owner, job.repo),
@@ -1430,7 +1454,12 @@ async fn incremental_review_diff(
             }
         }
     }
-    fetch_incremental_diff(host, job, previous_sha).await
+    fetch_incremental_diff(host, job, previous_sha)
+        .await
+        .map(|text| LocalDiff {
+            text,
+            truncated: false,
+        })
 }
 
 /// Diff between the previously reviewed SHA and the job's head, or
@@ -1915,6 +1944,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     #[async_trait]
     impl ar_forge::ReviewHost for RecordingReviewHost {
+        async fn bot_login(&self) -> Result<String, ar_forge::HostError> {
+            Ok("review-bot".to_owned())
+        }
         async fn clone_url(&self, owner: &str, repo: &str) -> Result<String, ar_forge::HostError> {
             self.clone_url_requests
                 .lock()
@@ -2036,6 +2068,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 }
             }
             Ok(ar_forge::PullRequestSummary {
+                author_login: "alice".to_owned(),
                 number: pr_number,
                 title: "title".to_owned(),
                 body: "body".to_owned(),
@@ -2074,8 +2107,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(vec![ar_forge::ChangedFile {
                 filename: self.changed_filename.unwrap_or("src/lib.rs").to_owned(),
                 status: "modified".to_owned(),
-                additions: 1,
-                deletions: 0,
+                additions: Some(1),
+                deletions: Some(0),
                 changes: 1,
                 patch: None,
                 previous_filename: None,
@@ -2791,7 +2824,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     #[tokio::test]
     async fn edit_during_diff_does_not_publish_or_record_a_stale_verdict() {
-        let edits: [fn(&mut ar_forge::PullRequestSummary); 7] = [
+        let edits: [fn(&mut ar_forge::PullRequestSummary); 8] = [
+            |pr| pr.author_login.clear(),
             |pr| pr.base.ref_name = "release".into(),
             |pr| pr.base.sha = "new-base".into(),
             |pr| pr.head.sha = "new-head".into(),
@@ -3808,6 +3842,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[],
         );
         let (posted, _prompt) = review_with_ignored_config(&pr).await;
+        assert!(posted.body.contains(
+            "Merge recommendation: Needs human review \u{2014} critical path `.auto_review.yaml`"
+        ));
         assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
         assert!(posted.body.contains("Repository config changed"));
         assert!(posted.body.contains("enablde"), "{}", posted.body);
@@ -4221,6 +4258,34 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
+    async fn malformed_approval_defers_without_losing_guidelines() {
+        for config in [
+            "guidelines: KEEP-THIS-GUIDELINE\napproval: {max_changed_file: 1}",
+            "guidelines: KEEP-THIS-GUIDELINE\napproval: []",
+        ] {
+            let host =
+                RecordingReviewHost::default().with_base_file("trunk", ".auto_review.yaml", config);
+            let provider = Arc::new(CannedProvider::new(vec![]));
+            run_with(
+                &host,
+                Arc::clone(&provider),
+                None,
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .await;
+            assert!(provider
+                .first_request_text()
+                .contains("KEEP-THIS-GUIDELINE"));
+            let reviews = host.review_requests.lock().unwrap();
+            let body = &reviews[0].3.body;
+            assert!(
+                body.contains("Merge recommendation: Needs human review")
+                    && body.contains("invalid approval policy"),
+                "{body}"
+            );
+        }
+    }
+    #[tokio::test]
     async fn non_404_base_config_fetch_error_still_reviews() {
         let host = RecordingReviewHost {
             file_error: Some("API error 500: upstream unavailable".to_owned()),
@@ -4236,6 +4301,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await;
 
         assert_eq!(host.review_requests.lock().unwrap().len(), 1);
+        assert!(host.review_requests.lock().unwrap()[0]
+            .3
+            .body
+            .contains("base configuration unavailable"));
         let statuses = host.status_requests.lock().unwrap();
         let last = statuses.last().map(|entry| entry.3.clone()).unwrap();
         assert_eq!(last.state, CommitStatusState::Success);

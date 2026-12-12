@@ -117,8 +117,8 @@ mod tests {
         ChangedFile {
             filename: name.into(),
             status: status.into(),
-            additions: 0,
-            deletions: 0,
+            additions: Some(0),
+            deletions: Some(0),
             changes: 0,
             patch: None,
             previous_filename: None,

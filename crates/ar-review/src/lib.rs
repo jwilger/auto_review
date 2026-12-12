@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod agent_loop;
 pub mod agentic_verify;
+pub mod approval;
 pub mod config;
 mod config_advisory;
 pub mod context_builder;

@@ -3844,6 +3844,34 @@ auto_review_reviews_completed_count 10
         assert!(err.to_string().contains("failed validation"));
     }
 
+    #[test]
+    #[expect(clippy::expect_used, reason = "fixture errors must fail the test")]
+    fn validate_config_strict_checks_approval_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join(".auto_review.yaml");
+        let args = ValidateConfigArgs {
+            paths: vec![dir.path().to_path_buf()],
+            strict: true,
+        };
+        fs::write(
+            &file,
+            "approval:
+  max_finding_severity: warning
+  max_changed_files: 1
+  max_changed_lines: 20
+  critical_paths: ['db/**']
+  allowed_authors: [alice]
+  exclude_authors: [bob]
+",
+        )
+        .expect("write policy");
+        validate_config(&args).expect("strict should accept approval settings");
+        fs::write(&file, "approval: {max_changed_file: 1}").expect("write typo");
+        assert!(validate_config(&args).is_err());
+        fs::write(file, "approval: []").expect("write sequence");
+        assert!(validate_config(&args).is_err());
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"

@@ -27,6 +27,9 @@ impl<'snapshot> PublicationHost<'snapshot> {
         let live = self.host.get_pull_request(owner, repo, pr_number).await?;
         let expected = self.snapshot;
         if same_admission_state(expected, &live)
+            && live
+                .author_login
+                .eq_ignore_ascii_case(&expected.author_login)
             && live.title == expected.title
             && live.body == expected.body
         {
@@ -54,6 +57,10 @@ impl<'snapshot> PublicationHost<'snapshot> {
 
 #[async_trait]
 impl ReviewHost for PublicationHost<'_> {
+    async fn bot_login(&self) -> Result<String, HostError> {
+        self.host.bot_login().await
+    }
+
     async fn create_review(
         &self,
         owner: &str,
@@ -65,6 +72,10 @@ impl ReviewHost for PublicationHost<'_> {
         self.host
             .create_review(owner, repo, pr_number, request)
             .await
+    }
+
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        self.host.file_list_may_be_capped(count).await
     }
 
     async fn get_compare_diff(

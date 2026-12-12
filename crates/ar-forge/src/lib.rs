@@ -253,6 +253,12 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Whether pagination may have omitted files at this result length.
+    #[inline]
+    async fn file_list_may_be_capped(&self, _count: usize) -> bool {
+        false
+    }
+
     async fn get_compare_diff(
         &self,
         owner: &str,
@@ -449,12 +455,14 @@ pub struct CreatedReview {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct ChangedFile {
-    #[serde(default)]
-    pub additions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
     #[serde(default)]
     pub changes: u32,
-    #[serde(default)]
-    pub deletions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
     pub filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
@@ -494,6 +502,14 @@ pub struct CommitStatus {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct PullRequestSummary {
+    /// Empty when the host omits the user or the account was deleted.
+    #[serde(
+        default,
+        rename = "user",
+        deserialize_with = "author_login",
+        serialize_with = "serialize_author"
+    )]
+    pub author_login: String,
     pub base: PullRequestRefSummary,
     #[serde(default, deserialize_with = "empty_string_when_null")]
     pub body: String,
@@ -601,8 +617,28 @@ pub struct IssueSummary {
     pub title: String,
 }
 
-/// Serde default for [`PullRequestSummary::state`]: hosts that omit the
-/// state only list open pull requests.
+/// Read the nested user, including a null user for deleted accounts.
+fn author_login<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PrReviewCommentUser>::deserialize(deserializer)?
+        .map_or_else(String::new, |user| user.login))
+}
+
+/// Preserve the host's nested wire format on a round trip.
+fn serialize_author<S>(login: &str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    PrReviewCommentUser {
+        login: login.to_owned(),
+        is_bot: false,
+    }
+    .serialize(serializer)
+}
+
+/// Hosts that omit state only list open pull requests.
 fn default_pr_state() -> String {
     "open".to_owned()
 }
