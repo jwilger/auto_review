@@ -110,6 +110,9 @@ impl RepoConfig {
         if self.approval.is_null() {
             return Ok(ApprovalPolicy::default());
         }
+        if !self.approval.is_mapping() {
+            return Err(serde_yaml::Error::custom("approval must be a mapping"));
+        }
         let policy: ApprovalPolicy = serde_yaml::from_value(self.approval.clone())?;
         for path in &policy.critical_paths {
             globset::Glob::new(path).map_err(serde_yaml::Error::custom)?;
@@ -637,6 +640,21 @@ ignored_paths:
             serialised, allowed,
             "RepoConfig fields and KNOWN_KEYS allow-list have drifted"
         );
+    }
+
+    #[test]
+    fn strict_reports_expected_approval_shape() {
+        for yaml in ["approval: []", "approval: [[], [], [], 0, 0, warning]"] {
+            let error = parse_repo_config_strict(yaml)
+                .err()
+                .map(|err| err.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("approval must be a mapping")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

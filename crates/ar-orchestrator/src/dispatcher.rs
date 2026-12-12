@@ -4258,32 +4258,33 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     }
 
     #[tokio::test]
-    async fn unknown_approval_key_defers_without_losing_guidelines() {
-        let host = RecordingReviewHost::default().with_base_file(
-            "trunk",
-            ".auto_review.yaml",
+    async fn malformed_approval_defers_without_losing_guidelines() {
+        for config in [
             "guidelines: KEEP-THIS-GUIDELINE\napproval: {max_changed_file: 1}",
-        );
-        let provider = Arc::new(CannedProvider::new(vec![]));
-        run_with(
-            &host,
-            Arc::clone(&provider),
-            None,
-            "0123456789abcdef0123456789abcdef01234567",
-        )
-        .await;
-        assert!(provider
-            .first_request_text()
-            .contains("KEEP-THIS-GUIDELINE"));
-        let reviews = host.review_requests.lock().unwrap();
-        let body = &reviews[0].3.body;
-        assert!(
-            body.contains("Merge recommendation: Needs human review")
-                && body.contains("invalid approval policy"),
-            "{body}"
-        );
+            "guidelines: KEEP-THIS-GUIDELINE\napproval: []",
+        ] {
+            let host =
+                RecordingReviewHost::default().with_base_file("trunk", ".auto_review.yaml", config);
+            let provider = Arc::new(CannedProvider::new(vec![]));
+            run_with(
+                &host,
+                Arc::clone(&provider),
+                None,
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .await;
+            assert!(provider
+                .first_request_text()
+                .contains("KEEP-THIS-GUIDELINE"));
+            let reviews = host.review_requests.lock().unwrap();
+            let body = &reviews[0].3.body;
+            assert!(
+                body.contains("Merge recommendation: Needs human review")
+                    && body.contains("invalid approval policy"),
+                "{body}"
+            );
+        }
     }
-
     #[tokio::test]
     async fn non_404_base_config_fetch_error_still_reviews() {
         let host = RecordingReviewHost {

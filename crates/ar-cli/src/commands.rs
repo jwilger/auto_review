@@ -3866,7 +3866,9 @@ auto_review_reviews_completed_count 10
         )
         .expect("write policy");
         validate_config(&args).expect("strict should accept approval settings");
-        fs::write(file, "approval: {max_changed_file: 1}").expect("write typo");
+        fs::write(&file, "approval: {max_changed_file: 1}").expect("write typo");
+        assert!(validate_config(&args).is_err());
+        fs::write(file, "approval: []").expect("write sequence");
         assert!(validate_config(&args).is_err());
     }
 
