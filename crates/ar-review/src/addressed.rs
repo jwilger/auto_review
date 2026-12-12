@@ -41,10 +41,18 @@ pub struct FileHunks {
     edits: BTreeSet<u32>,
     /// A metadata change can affect a file-level finding without a hunk.
     file_delta: bool,
-    /// Bounded text evidence for the judge.
-    hunks: String,
+    /// Individually bounded text evidence for the judge.
+    hunks: Vec<JudgeHunk>,
     /// A deletion or path change affects every anchor in the file.
     whole_file: Option<Region>,
+}
+
+/// Only edits visible within the per-item cap qualify a line-level finding.
+struct JudgeHunk {
+    /// Posted coordinates of edits in the retained prefix.
+    edits: BTreeSet<u32>,
+    /// Credential-filtered hunk including its header.
+    text: String,
 }
 
 /// Aggregate sections by destination, including a delete/add type change.
@@ -112,8 +120,23 @@ impl FileHunks {
     #[inline]
     #[must_use = "returns the input to judge_addressed"]
     pub fn judge_item(&self, finding: Finding) -> Option<JudgeItem> {
-        (!self.hunks.is_empty()).then(|| JudgeItem {
-            hunks: self.hunks.clone(),
+        let first = finding.line_start.saturating_sub(DEFAULT_CONTEXT);
+        let last = finding
+            .line_end
+            .unwrap_or(finding.line_start)
+            .max(finding.line_start)
+            .saturating_add(DEFAULT_CONTEXT);
+        let mut relevant = String::new();
+        for hunk in &self.hunks {
+            if finding.line_start == 0 || hunk.edits.range(first..=last).next().is_some() {
+                relevant.push_str(&hunk.text);
+                if relevant.len() >= HUNK_BYTES {
+                    break;
+                }
+            }
+        }
+        (!relevant.is_empty()).then(|| JudgeItem {
+            hunks: crate::cap_diff(&relevant, HUNK_BYTES),
             finding,
         })
     }
@@ -154,10 +177,19 @@ impl FileHunks {
     /// Retain only text hunks. Withholding must see both paths of a rename.
     fn retain_hunks(&mut self, section: &str) {
         let (safe, _) = withhold_credential_hunks(section);
-        if let Some((_, text)) = safe.split_once("\n@@ ") {
-            self.hunks.push_str("@@ ");
-            self.hunks.push_str(text);
-            self.hunks = crate::cap_diff(&self.hunks, HUNK_BYTES);
+        for body in safe.split("\n@@ ").skip(1) {
+            let text = crate::cap_diff(&format!("@@ {body}\n"), HUNK_BYTES);
+            let mut edits = BTreeSet::new();
+            walk_edits(
+                &text,
+                |_, _, _| {},
+                |line, _| {
+                    edits.insert(line);
+                },
+            );
+            if !edits.is_empty() {
+                self.hunks.push(JudgeHunk { edits, text });
+            }
         }
     }
 }

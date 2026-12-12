@@ -94,6 +94,11 @@ fn inventory(base: &str) -> serde_json::Value {
 
 /// GitHub serves metadata and a diff on the same route.
 async fn comparisons(server: &MockServer) {
+    compare_to(server, "last").await;
+}
+
+/// Serve the same edits against a later head to exercise the PR allowance.
+async fn compare_to(server: &MockServer, head: &str) {
     for (base, response) in [
         ("first", ResponseTemplate::new(200).set_body_string(COMPARE)),
         (
@@ -172,7 +177,7 @@ OcmYdFP0KGzWdHyQ?E-WF
         ),
     ] {
         Mock::given(method("GET"))
-            .and(path(format!("/repos/o/r/compare/{base}...last")))
+            .and(path(format!("/repos/o/r/compare/{base}...{head}")))
             .and(header("accept", "application/vnd.github.v3.diff"))
             .respond_with(response)
             .with_priority(1)
@@ -180,7 +185,7 @@ OcmYdFP0KGzWdHyQ?E-WF
             .await;
         let merge_base = if base == "rewritten" { "older" } else { base };
         Mock::given(method("GET"))
-            .and(path(format!("/repos/o/r/compare/{base}...last")))
+            .and(path(format!("/repos/o/r/compare/{base}...{head}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({"merge_base_commit":{"sha":merge_base},"files":inventory(base)}),
             ))
@@ -207,6 +212,24 @@ fn finding(file: &str) -> Finding {
 
 /// Split a posted head over two reviews and include a repeat marker.
 async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
+    populate_with(store, finding).await
+}
+
+/// A recreated file is relevant to a file-level finding even if its old line is gone.
+fn for_judge(file: &str) -> Finding {
+    let mut row = finding(file);
+    if file == "gone" {
+        row.line_start = 0;
+        row.line_end = None;
+    }
+    row
+}
+
+/// Use the same PR history with the requested scope for each finding.
+async fn populate_with(
+    store: &dyn FindingStore,
+    fixture: fn(&str) -> Finding,
+) -> Result<FindingPr, sqlx::Error> {
     let mut run = ReviewRun {
         pr: FindingPr {
             provider: "github".into(),
@@ -231,7 +254,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
             &[
                 "near", "far", "gone", "old", "binary", "new", "copied", "created", "mode",
             ]
-            .map(finding),
+            .map(fixture),
         )
         .await?;
     store
@@ -627,7 +650,7 @@ async fn judge_touched_findings() -> Result<(), Box<dyn Error>> {
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
     comparisons(&server).await;
     let store = InMemoryFindingStore::new().await?;
-    let pr = populate(&store).await?;
+    let pr = populate_with(&store, for_judge).await?;
     let reply = serde_json::json!({"verdicts":[
         {"index":u8::MIN,"verdict":"addressed","reason":"\u{e9}".repeat(501)},
         {"index":u8::from(true),"verdict":"not_addressed","reason":"still present"}
@@ -680,7 +703,7 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
     comparisons(&server).await;
     let store = InMemoryFindingStore::new().await?;
-    let pr = populate(&store).await?;
+    let pr = populate_with(&store, for_judge).await?;
     let model = Arc::new(ScriptedProvider::new(vec![
         r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#,
     ]));
@@ -736,5 +759,38 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
         .ok_or("no prompt")?
         .content;
     assert_eq!(prompt.matches("<<<UNTRUSTED_DATA ").count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert submitted items while propagating fixture errors"
+)]
+async fn judgment_limit_is_shared_between_evaluators_and_heads() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    compare_to(&server, "later").await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate_with(&store, for_judge).await?;
+    let model = Arc::new(ScriptedProvider::new(vec![r#"{"verdicts":[]}"#]));
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    let judge = OutcomeJudge::new(&llm, 1);
+    let evaluate = || judge.evaluate_pr_outcomes(&host, &store, &pr, "last", "merged");
+    tokio::try_join!(evaluate(), evaluate())?;
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "later", "merged")
+        .await?;
+    let requests = model.requests();
+    let submitted: usize = requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .map(|message| message.content.matches("<<<UNTRUSTED_DATA ").count())
+        .sum();
+    assert_eq!(submitted, 5);
     Ok(())
 }
