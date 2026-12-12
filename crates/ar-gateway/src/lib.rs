@@ -67,6 +67,8 @@ type OutcomeEvaluator = mpsc::Sender<(FindingPr, String, &'static str)>;
 )]
 #[derive(Clone)]
 pub struct AppState {
+    /// Findings shared by review dispatch and chat.
+    pub findings: Option<Arc<dyn ar_index::FindingStore>>,
     /// Schedule lightweight evaluation after a signed close.
     outcomes: Option<OutcomeEvaluator>,
     pub webhook_secret: Arc<String>,
@@ -483,6 +485,7 @@ impl AppState {
             webhook_rate_limit: None,
             webhook_dedup: None,
             chat_comment_cursors: None,
+            findings: None,
             ci_review_endpoint: None,
             forgejo: None,
             forgejo_triggers: Arc::default(),

@@ -487,18 +487,22 @@ async fn route_comment_chat(
         }
     };
 
+    let findings = state.findings.clone();
     let commenter_login = evt.sender.login;
     let bot_login = Arc::clone(&state.bot_login);
     let cmd_for_log = format!("{command:?}");
     let dispatcher = Arc::clone(&state.dispatcher);
     tokio::spawn(async move {
         let handler = ChatHandler {
+            findings: findings.as_deref(),
             host: chat.forgejo.as_ref(),
             llm: &chat.llm,
             learnings: chat.learnings.as_ref(),
             dispatcher: Some(dispatcher),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(comment_id),
+            pr_author_login: None,
             owner: &key.owner,
             repo: &key.repo,
             issue_number: key.pr_number,

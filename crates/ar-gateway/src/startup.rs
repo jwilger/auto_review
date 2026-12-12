@@ -1945,6 +1945,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         .with_metrics(metrics)
         .with_chat_comment_cursors(chat_comment_cursors)
         .with_info(info);
+    state.findings = Some(Arc::clone(&findings));
     {
         let forgejo = forgejo_host
             .clone()

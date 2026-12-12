@@ -227,6 +227,8 @@ impl DoctorReport {
 struct ForgejoAgentcoreHandler {
     /// Dispatcher that runs semantic reviews inline.
     dispatcher: Arc<dyn JobDispatcher>,
+    /// Posted findings shared across reviews and feedback.
+    findings: Arc<dyn ar_index::FindingStore>,
     /// Forgejo API used for PR lookups and replies.
     host: Arc<dyn ReviewHost>,
     /// Learnings store for chat commands.
@@ -262,7 +264,9 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
                             message: "chat_command invocations require comment_body".to_owned(),
                         })?;
                 let command = parse_chat_command(comment_body, "auto-review");
+                let actor = agentcore_chat_actor(self.host.as_ref(), &payload, &command).await?;
                 let handler = ChatHandler {
+                    findings: Some(self.findings.as_ref()),
                     host: self.host.as_ref(),
                     llm: self.llm.as_ref(),
                     learnings: self.learnings.as_ref(),
@@ -271,10 +275,12 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
                 handler
                     .handle(
                         ChatContext {
+                            source_comment_id: payload.comment_id,
+                            pr_author_login: None,
                             owner: &payload.owner,
                             repo: &payload.repo,
                             issue_number: payload.pr_number,
-                            commenter_login: "agentcore",
+                            commenter_login: &actor,
                             bot_login: "auto-review",
                             reply_to_comment_id: None,
                         },
@@ -299,6 +305,8 @@ impl InvocationHandler for ForgejoAgentcoreHandler {
 struct GitHubAgentcoreSemanticReviewHandler {
     /// GitHub REST API base URL.
     api_url: String,
+    /// Posted findings shared across reviews and feedback.
+    findings: Arc<dyn ar_index::FindingStore>,
     /// Review history shared across invocations.
     history: Arc<dyn ReviewHistory>,
     /// Optional learnings store; chat falls back to an in-memory one.
@@ -345,7 +353,8 @@ impl GitHubAgentcoreSemanticReviewHandler {
         let command = parse_chat_command(comment_body, "auto-review");
         let mut dispatcher =
             InlineDispatcher::new_with_host(Arc::clone(&host), Arc::clone(&self.llm))
-                .with_history(Arc::clone(&self.history));
+                .with_history(Arc::clone(&self.history))
+                .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
             dispatcher = dispatcher.with_learnings(Arc::clone(learnings));
         }
@@ -356,7 +365,9 @@ impl GitHubAgentcoreSemanticReviewHandler {
             fallback_learnings = ar_index::InMemoryLearningsStore::new();
             &fallback_learnings
         };
+        let actor = agentcore_chat_actor(host.as_ref(), &payload, &command).await?;
         let handler = ChatHandler {
+            findings: Some(self.findings.as_ref()),
             host: host.as_ref(),
             llm: self.llm.as_ref(),
             learnings,
@@ -365,10 +376,12 @@ impl GitHubAgentcoreSemanticReviewHandler {
         handler
             .handle(
                 ChatContext {
+                    source_comment_id: payload.comment_id,
+                    pr_author_login: None,
                     owner: &payload.owner,
                     repo: &payload.repo,
                     issue_number: payload.pr_number,
-                    commenter_login: "agentcore",
+                    commenter_login: &actor,
                     bot_login: "auto-review",
                     reply_to_comment_id: None,
                 },
@@ -410,7 +423,8 @@ impl GitHubAgentcoreSemanticReviewHandler {
         }
 
         let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&self.llm))
-            .with_history(Arc::clone(&self.history));
+            .with_history(Arc::clone(&self.history))
+            .with_findings(Arc::clone(&self.findings));
         if let Some(learnings) = self.learnings.as_ref() {
             dispatcher = dispatcher.with_learnings(Arc::clone(learnings));
         }
@@ -675,10 +689,67 @@ impl StatusSummary {
     }
 }
 
+/// `AgentCore` has no actor field. Match both the id and unchanged body on
+/// this PR before attributing a durable write to a host account.
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only the feedback variant or selected field matters here"
+)]
+async fn agentcore_chat_actor(
+    host: &dyn ReviewHost,
+    payload: &InvocationPayload,
+    command: &ar_chat::ChatCommand,
+) -> Result<String, InvocationError> {
+    if !matches!(command, ar_chat::ChatCommand::Feedback { .. }) {
+        return Ok("agentcore".to_owned());
+    }
+    let invalid = || InvocationError {
+        kind: InvocationErrorKind::InvalidPayload,
+        message: "feedback requires a matching PR comment and author".to_owned(),
+    };
+    let id = payload.comment_id.ok_or_else(invalid)?;
+    let body = payload.comment_body.as_deref().ok_or_else(invalid)?;
+    let failed = |error| InvocationError {
+        kind: InvocationErrorKind::ExecutionFailed,
+        message: format!("read feedback comment: {error}"),
+    };
+    let actor = host
+        .list_pr_review_comments(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|comment| comment.id == id && comment.body == body)
+        .map(|comment| comment.user.login);
+    if let Some(login) = actor {
+        return (!login.is_empty()).then_some(login).ok_or_else(invalid);
+    }
+    host.list_inline_review_comments(&payload.owner, &payload.repo, payload.pr_number)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .find(|comment| comment.id == id && comment.body == body && !comment.author.is_empty())
+        .map(|comment| comment.author)
+        .ok_or_else(invalid)
+}
+
 /// `agentcore serve`: run the `AgentCore`-compatible HTTP runtime.
 pub async fn agentcore_serve(args: AgentcoreServeArgs) -> Result<()> {
     let stores = build_agentcore_stores(&args).await?;
+    let configured = env::var_os("AR_FINDINGS_DB");
+    let value = configured
+        .as_ref()
+        .map(|path| {
+            path.to_str()
+                .context("AR_FINDINGS_DB must contain valid Unicode")
+        })
+        .transpose()?;
+    let findings: Arc<dyn ar_index::FindingStore> =
+        match ar_index::resolve_findings_path(Path::new(":memory:"), value) {
+            Some(path) => Arc::new(ar_index::SqliteFindingStore::open(&path).await?),
+            None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
+        };
     ar_agentcore::serve(build_agentcore_serve_config(
+        findings,
         args,
         stores.idempotency,
         stores.history,
@@ -741,6 +812,7 @@ async fn build_agentcore_stores(args: &AgentcoreServeArgs) -> Result<AgentcoreSt
 /// Choose the Forgejo or GitHub App invocation handler from the
 /// supplied flags, or none for a health-only runtime.
 fn build_agentcore_serve_config(
+    findings: Arc<dyn ar_index::FindingStore>,
     args: AgentcoreServeArgs,
     idempotency: Option<Arc<dyn InvocationIdempotency>>,
     history: Option<Arc<dyn ReviewHistory>>,
@@ -772,7 +844,8 @@ fn build_agentcore_serve_config(
                 args.llm_omit_temperature,
             )?;
             let host: Arc<dyn ReviewHost> = Arc::<Client>::clone(&forgejo);
-            let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm));
+            let mut dispatcher = InlineDispatcher::new_with_host(host, Arc::clone(&llm))
+                .with_findings(Arc::clone(&findings));
             let chat_learnings = learnings
                 .clone()
                 .unwrap_or_else(|| Arc::new(ar_index::InMemoryLearningsStore::new()));
@@ -783,6 +856,7 @@ fn build_agentcore_serve_config(
                 dispatcher = dispatcher.with_learnings(learnings_store);
             }
             let forgejo_handler: Arc<dyn InvocationHandler> = Arc::new(ForgejoAgentcoreHandler {
+                findings,
                 host: forgejo,
                 dispatcher: Arc::new(dispatcher),
                 llm,
@@ -809,6 +883,7 @@ fn build_agentcore_serve_config(
             )?;
             let github_handler: Arc<dyn InvocationHandler> =
                 Arc::new(GitHubAgentcoreSemanticReviewHandler {
+                    findings,
                     api_url: args.github_api_url,
                     signer,
                     llm,
@@ -2199,9 +2274,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_uses_forgejo_runtime_inputs_for_handler() {
+    #[tokio::test]
+    async fn agentcore_serve_config_uses_forgejo_runtime_inputs_for_handler() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2235,9 +2315,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_uses_github_app_runtime_inputs_for_handler() {
+    #[tokio::test]
+    async fn agentcore_serve_config_uses_github_app_runtime_inputs_for_handler() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: None,
@@ -2286,6 +2371,11 @@ mod tests {
             .await;
 
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some(server.uri()),
@@ -2338,6 +2428,78 @@ mod tests {
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
     #[tokio::test]
+    async fn agentcore_feedback_requires_verified_source() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{"id":99,"user":{"login":"alice"},"body":"@auto-review incorrect"}])))
+            .expect(1)
+            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/alice/widgets/issues/42/comments"))
+            .and(body_string_contains("Open findings: none"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": 1})))
+            .mount(&server)
+            .await;
+
+        let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
+            AgentcoreServeArgs {
+                bind: "127.0.0.1:0".to_owned(),
+                forgejo_url: Some(server.uri()),
+                token: Some("forgejo-token".to_owned()),
+                github_api_url: "https://api.github.com".to_owned(),
+                github_app_id: None,
+                github_app_private_key: None,
+                llm_base_url: Some("https://llm.example/v1".to_owned()),
+                llm_api_key: None,
+                llm_model: "review-model".to_owned(),
+                llm_omit_temperature: false,
+                idempotency_dynamodb_table: None,
+                idempotency_ttl_secs: 86_400,
+                history_dynamodb_table: None,
+                learnings_dynamodb_table: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("serve config");
+        let handler = config.handler.expect("handler");
+
+        let outcome = handler
+            .handle(InvocationPayload {
+                provider: Provider::Forgejo,
+                kind: InvocationKind::ChatCommand,
+                owner: "alice".to_owned(),
+                repo: "widgets".to_owned(),
+                pr_number: 42,
+                head_sha: "head-sha".to_owned(),
+                installation_id: None,
+                force: None,
+                comment_id: Some(99),
+                comment_body: Some("@auto-review incorrect".to_owned()),
+            })
+            .await
+            .expect("chat command handled");
+
+        assert_eq!(outcome.status, "handled");
+        assert_eq!(outcome.message, "chat command handled");
+    }
+
+    #[expect(
+        clippy::default_numeric_fallback,
+        reason = "test code: untyped literals in assertions and JSON fixtures; a suffix would trip separated_literal_suffix or unseparated_literal_suffix instead"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
+    )]
+    #[tokio::test]
     async fn github_agentcore_chat_command_posts_help_comment() {
         use wiremock::matchers::{body_json, header};
 
@@ -2363,6 +2525,11 @@ mod tests {
             .await;
 
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: None,
@@ -2429,6 +2596,11 @@ mod tests {
             ar_github::GitHubAppJwt::from_rsa_pem(12345, test_github_private_key().as_bytes())
                 .expect("signer");
         let handler = GitHubAgentcoreSemanticReviewHandler {
+            findings: Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             api_url: "https://api.github.invalid".to_owned(),
             signer,
             llm: Arc::new(LlmRouter::new()),
@@ -2464,9 +2636,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_carries_selected_idempotency_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_carries_selected_idempotency_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2499,9 +2676,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_accepts_selected_history_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_accepts_selected_history_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),
@@ -2534,9 +2716,14 @@ mod tests {
         clippy::expect_used,
         reason = "test code: a failed setup, parse or call step must fail this test at once with the expect message"
     )]
-    #[test]
-    fn agentcore_serve_config_accepts_selected_learnings_store() {
+    #[tokio::test]
+    async fn agentcore_serve_config_accepts_selected_learnings_store() {
         let config = build_agentcore_serve_config(
+            Arc::new(
+                ar_index::InMemoryFindingStore::new()
+                    .await
+                    .expect("findings"),
+            ),
             AgentcoreServeArgs {
                 bind: "127.0.0.1:0".to_owned(),
                 forgejo_url: Some("https://git.example".to_owned()),

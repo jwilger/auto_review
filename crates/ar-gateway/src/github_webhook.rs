@@ -35,6 +35,8 @@ struct CommentEvent<'event> {
     action: &'event str,
     /// Comment text.
     body: &'event str,
+    /// Id of the triggering comment, distinct from any reply parent.
+    comment_id: u64,
     /// Whether this comment is on the automatic follow-up surface.
     follow_up: bool,
     /// GitHub App installation supplied with the event.
@@ -208,6 +210,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Byt
                 CommentEvent {
                     action: &evt.action,
                     body: evt.comment.body(),
+                    comment_id: evt.comment.id,
                     sender: &evt.sender,
                     repository: &evt.repository,
                     installation: evt.installation,
@@ -255,6 +258,7 @@ async fn handle_review_comment(
         CommentEvent {
             action: &evt.action,
             body: evt.comment.body(),
+            comment_id: evt.comment.id,
             sender: &evt.sender,
             repository: &evt.repository,
             installation: evt.installation,
@@ -492,30 +496,29 @@ async fn handle_comment(
         if let Some(schedule) = follow_up {
             schedule();
         }
-        state.metrics.record_chat_command();
-        state.metrics.record_chat_unconfigured();
-        tracing::warn!(
-            repo = %evt.repository.full_name,
-            pr = evt.pr_number,
-            "github chat command received but chat is not configured; ignoring"
-        );
+        log_unconfigured_chat(state, &evt);
         return accepted();
     };
 
     let ordinary_follow_up = evt.follow_up;
     let issue_number = evt.pr_number;
+    let comment_id = evt.comment_id;
+    let findings = state.findings.clone();
     let commenter_login = evt.sender.login.clone();
     let dispatcher = Arc::clone(&github.dispatcher);
     let bot_login = Arc::clone(&github.bot_login);
     let metrics = Arc::clone(&state.metrics);
     tokio::spawn(async move {
         let handler = ChatHandler {
+            findings: findings.as_deref(),
             host: host.as_ref(),
             llm: &chat.llm,
             learnings: chat.learnings.as_ref(),
             dispatcher: Some(dispatcher),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(comment_id),
+            pr_author_login: None,
             owner: &owner,
             repo: &repo,
             issue_number,
@@ -538,6 +541,17 @@ async fn handle_comment(
         }
     });
     accepted()
+}
+
+/// Report a recognized command when chat is disabled.
+fn log_unconfigured_chat(state: &AppState, evt: &CommentEvent<'_>) {
+    state.metrics.record_chat_command();
+    state.metrics.record_chat_unconfigured();
+    tracing::warn!(
+        repo = %evt.repository.full_name,
+        pr = evt.pr_number,
+        "github chat command received but chat is not configured; ignoring"
+    );
 }
 
 /// Records a payload decode failure and returns its HTTP response.
