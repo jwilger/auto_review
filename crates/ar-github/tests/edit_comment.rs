@@ -272,10 +272,7 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
             BufReader::new(&mut stream)
                 .read_until(b'}', &mut request)
                 .await?;
-            let response = format!(
-                "HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\n{}",
-                "e".repeat(2048)
-            );
+            let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\ndenied");
             stream.write_all(response.as_bytes()).await
         };
         let (written, result) = tokio::join!(serve, host.dismiss_review("o", "r", 7, 42, "fixed"));
@@ -283,7 +280,10 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
         if status == 200 {
             result?;
         } else {
-            assert_capped(&result.err().ok_or("403")?, status);
+            let refusal = result.err().ok_or("403")?;
+            if !refusal.message().contains("403") || !refusal.message().contains("denied") {
+                return Err("interrupted response lost its refusal".into());
+            }
         }
     }
     Ok(())

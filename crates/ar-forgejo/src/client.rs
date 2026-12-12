@@ -8,7 +8,7 @@ use crate::types::{
     ChangedFile, CommitStatus, CreateReviewRequest, CreateWebhookRequest, CreatedWebhook,
     PrReviewComment, PullRequestSummary, PullReviewSummary, WebhookSummary,
 };
-use crate::{cap_for_error, host_error, probe};
+use crate::{cap_error_prefix, cap_for_error, host_error, probe, ERROR_BODY_LIMIT};
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::time::Duration;
@@ -1384,13 +1384,24 @@ async fn json_status<I>(
 where
     I: Serialize,
 {
-    let resp = request.json(input).send().await?;
+    let mut resp = request.json(input).send().await?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await?;
+        let total = resp.content_length().and_then(|n| usize::try_from(n).ok());
+        // Preserve the refusal even if the server interrupts the response.
+        let mut prefix = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = ERROR_BODY_LIMIT
+                .saturating_add(1)
+                .saturating_sub(prefix.len());
+            prefix.extend(chunk.iter().take(remaining));
+            if prefix.len() > ERROR_BODY_LIMIT {
+                break;
+            }
+        }
         return Err(Error::Api {
             status: status.as_u16(),
-            body: cap_for_error(&body),
+            body: cap_error_prefix(&String::from_utf8_lossy(&prefix), total),
         });
     }
     Ok(status)
@@ -1774,6 +1785,39 @@ mod tests {
         assert!(err.message().contains("403"));
         assert!(err.message().contains("[+3976 bytes]"));
         assert!(err.message().len() < 1200);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "local HTTP fixture and expected refusal"
+    )]
+    async fn dismiss_review_keeps_interrupted_refusal() {
+        use ar_forge::ReviewHost as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let client = Client::new(
+            &format!("http://{}", server.local_addr().expect("address")),
+            "test",
+        )
+        .expect("client");
+        let serve = async {
+            let (mut stream, _) = server.accept().await?;
+            let mut request = Vec::new();
+            BufReader::new(&mut stream)
+                .read_until(b'}', &mut request)
+                .await?;
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\ndenied")
+                .await
+        };
+        let (written, result) =
+            tokio::join!(serve, client.dismiss_review("o", "r", 7, 42, "fixed"));
+        written.expect("write");
+        let refusal = result.expect_err("refusal");
+        assert!(refusal.message().contains("403"));
+        assert!(refusal.message().contains("denied"));
     }
 
     #[tokio::test]

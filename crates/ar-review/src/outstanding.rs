@@ -8,7 +8,7 @@ use ar_forge::{HostError, PullReviewSummary, ReviewHost};
 )]
 pub(super) const FAILED_METADATA: &str = " The pre-merge PR metadata check also requires changes.";
 
-/// The newest review by the configured bot.
+/// The latest decision by the configured bot, or latest comment if no decision exists.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct BotReviewState {
@@ -29,7 +29,7 @@ pub struct BotReviewState {
 pub enum Cleared {
     /// The bot's latest change request was dismissed.
     Dismissed,
-    /// The latest bot review did not request changes.
+    /// The assessed change request is no longer the latest blocking decision.
     Unchanged,
 }
 
@@ -37,7 +37,7 @@ pub enum Cleared {
 pub type DismissError = HostError;
 
 /// Dismiss only a superseded change request by the trusted bot login.
-/// Call before submitting the new review, while the old one is still latest.
+/// Pass the review ID assessed for this run. A later bot decision invalidates it.
 ///
 /// # Errors
 ///
@@ -49,6 +49,7 @@ pub async fn clear_stale_change_request(
     owner: &str,
     repo: &str,
     pr: u64,
+    assessed_review_id: u64,
     head_sha: &str,
 ) -> Result<Cleared, DismissError> {
     let bot_login = host.bot_login().await.inspect_err(|_| {
@@ -68,7 +69,7 @@ pub async fn clear_stale_change_request(
     let Some(review) = latest_bot_review(reviews, &bot_login) else {
         return Ok(Cleared::Unchanged);
     };
-    if !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
+    if review.id != assessed_review_id || !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
         return Ok(Cleared::Unchanged);
     }
     let message = format!("Superseded by review of {head_sha}.");
@@ -97,7 +98,12 @@ fn latest_bot_review(
     let mut latest = reviews
         .into_iter()
         .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(bot_login))
-        .max_by_key(|candidate| candidate.id);
+        // A comment or draft does not withdraw a submitted decision.
+        .max_by_key(|candidate| {
+            let decision = !candidate.state.eq_ignore_ascii_case("COMMENT")
+                && !candidate.state.eq_ignore_ascii_case("PENDING");
+            (decision, candidate.id)
+        });
     if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
         review.state = "DISMISSED".into();
     }
@@ -201,6 +207,7 @@ mod tests {
     #[expect(clippy::expect_used, reason = "require a bot review from this fixture")]
     async fn identifies_inline_and_metadata_failures() {
         let (server,client)=fixture(json!([
+          {"id":6,"user":{"login":"BOT"},"state":"COMMENT"},
           {"id":5,"user":{"login":"BOT"},"state":"REQUEST_CHANGES","body":"**Changes requested** \u{2014} Blocking findings: 1. Non-blocking findings: 1. The pre-merge PR metadata check also requires changes.\n\n## Pre-merge checks\n\n- PR metadata quality: failed\n- Rationale: missing"},
           {"id":8,"user":{"login":"alice"},"state":"APPROVED","body":null}
         ])).await;
@@ -246,6 +253,7 @@ mod tests {
     async fn dismisses_only_latest_bot_request_and_returns_refusal() {
         for status in [200, 403] {
             let (server, client) = fixture(json!([
+              {"id":55,"user":{"login":"Bot"},"state":"COMMENT"},
               {"id":99,"user":{"login":"alice"},"state":"REQUEST_CHANGES"},
               {"id":42,"user":{"login":"Bot"},"state":"REQUEST_CHANGES"},
               {"id":21,"user":{"login":"bot"},"state":"REQUEST_CHANGES"}
@@ -261,7 +269,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let result = clear_stale_change_request(&client, "o", "r", 7, SHA).await;
+            let result = clear_stale_change_request(&client, "o", "r", 7, 42, SHA).await;
             if status == 403 {
                 assert!(result.expect_err("refused").message().contains("403"));
             } else {
@@ -271,9 +279,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_request_survives_a_stale_run() {
+        let (server, client) = fixture(json!([
+            {"id":1,"user":{"login":"bot"},"state":"REQUEST_CHANGES"},
+            {"id":2,"user":{"login":"bot"},"state":"REQUEST_CHANGES"}
+        ]))
+        .await;
+        identity(&server, "bot").await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            clear_stale_change_request(&client, "o", "r", 7, 1, SHA).await,
+            Ok(Cleared::Unchanged)
+        );
+    }
+
+    #[tokio::test]
     async fn skips_nonblocking_dismissed_and_unidentified_reviews() {
         for (event, dismissed, login) in [
-            ("COMMENT", false, "bot"),
+            ("APPROVED", false, "bot"),
             ("DISMISSED", false, "bot"),
             ("REQUEST_CHANGES", true, "bot"),
             ("REQUEST_CHANGES", false, ""),
@@ -290,7 +317,7 @@ mod tests {
                 .mount(&server)
                 .await;
             assert_eq!(
-                clear_stale_change_request(&client, "o", "r", 7, SHA).await,
+                clear_stale_change_request(&client, "o", "r", 7, 1, SHA).await,
                 Ok(Cleared::Unchanged)
             );
         }
@@ -330,7 +357,7 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(
-            clear_stale_change_request(&client, "o", "r", 7, SHA).await,
+            clear_stale_change_request(&client, "o", "r", 7, 1, SHA).await,
             Ok(Cleared::Unchanged)
         );
     }
@@ -345,7 +372,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(
-            matches!(clear_stale_change_request(&client,"o","r",7,SHA).await,Err(error) if error.message().contains("404"))
+            matches!(clear_stale_change_request(&client,"o","r",7,5,SHA).await,Err(error) if error.message().contains("404"))
         );
     }
 }
