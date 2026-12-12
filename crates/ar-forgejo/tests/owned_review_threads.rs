@@ -18,6 +18,93 @@ mod tests {
     const RESOLVE: &str = "/api/v1/repos/acme/demo/pulls/comments/10/resolve";
     const FINDING: &str = "\u{1f534} **Error:** (blocking) Unchecked index";
 
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "assert public host response")]
+    async fn inline_review_comments_page_without_inventory_headers() {
+        let (server, client) = setup("15.0.0", json!({})).await;
+        let first: Vec<_> = (1..=50)
+            .map(|id| json!({"id":id, "comments_count":0}))
+            .collect();
+        reviews(
+            &server,
+            "1",
+            ResponseTemplate::new(200).set_body_json(first),
+        )
+        .await;
+        reviews(
+            &server,
+            "2",
+            ResponseTemplate::new(200).set_body_json(json!([{"id":51}])),
+        )
+        .await;
+        review_comments(
+            &server,
+            51,
+            json!([comment(51, 99, 42, -9, "2026-11-20T00:00:00Z")]),
+        )
+        .await;
+        let rows = client
+            .list_inline_review_comments("acme", "demo", 7)
+            .await
+            .expect("inventory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].review_id, Some(51));
+        assert_eq!(rows[0].line, None);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "assert public host response")]
+    async fn inline_review_comments_follow_clamped_review_pages() {
+        let (server, client) = setup("16.0.0", json!({})).await;
+        for (page, id, links) in [
+            ("1", 1, "<https://example.test/reviews?page=2>; rel=\"next\", <https://example.test/reviews?page=2>; rel=\"last\""),
+            ("2", 2, "<https://example.test/reviews?page=2>; rel=\"last\""),
+        ] {
+            reviews(
+                &server,
+                page,
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "2")
+                    .insert_header("Link", links)
+                    .set_body_json(json!([{"id":id, "comments_count":1}])),
+            )
+            .await;
+        }
+        let mut range = root();
+        range["extra_lines_count"] = json!(2);
+        range["resolver"] = json!({"id":51});
+        review_comments(&server, 1, json!([range])).await;
+        review_comments(
+            &server,
+            2,
+            json!([{
+                "id":11, "user":{"login":"human"}, "path":"a", "position":4, "body":"reply"
+            }]),
+        )
+        .await;
+        let rows = client
+            .list_inline_review_comments("acme", "demo", 7)
+            .await
+            .expect("inventory");
+        assert_eq!(rows.len(), 2);
+        let first = &rows[0];
+        let second = &rows[1];
+        assert_eq!(first.id, 10);
+        assert_eq!(first.path, "src/lib.rs");
+        assert_eq!(first.body, FINDING);
+        assert_eq!(first.author, "mentions-only");
+        assert_eq!(first.line, Some(8));
+        assert_eq!(first.line_end, Some(10));
+        assert_eq!(first.review_id, Some(1));
+        assert_eq!(first.in_reply_to, None);
+        assert_eq!(first.resolved, Some(true));
+        assert_eq!(second.author, "human");
+        assert_eq!(second.line, Some(4));
+        assert_eq!(second.line_end, None);
+        assert_eq!(second.review_id, Some(2));
+        assert_eq!(second.resolved, Some(false));
+    }
+
     #[expect(clippy::expect_used, reason = "failed mock setup should fail the test")]
     async fn setup(version: &str, user: Value) -> (MockServer, Client) {
         let server = MockServer::start().await;

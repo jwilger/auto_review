@@ -15,7 +15,7 @@ use core::time::Duration;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -47,6 +47,14 @@ const PAGINATION_MAX_PAGES: u32 = 100;
 /// behaviour is deterministic regardless of server-side defaults
 /// (which can be tuned per-instance via `app.ini`).
 const PAGINATION_PAGE_SIZE: usize = 50;
+
+/// Submission reconciliation requires explicit proof of completeness.
+enum ReviewListing {
+    /// Use conventional short-page termination when headers are unavailable.
+    InlineComments,
+    /// Fail closed without pagination metadata.
+    Submission,
+}
 
 /// Forgejo REST client.
 ///
@@ -794,36 +802,13 @@ impl Client {
         Ok(resp.id)
     }
 
-    /// Resolve the configured server-side pagination clamp.
-    async fn review_inventory_page_limit(&self) -> Result<usize, ar_forge::HostError> {
-        #[derive(Deserialize)]
-        struct ApiSettings {
-            max_response_items: usize,
-        }
-        let url = self
-            .url("settings/api")
-            .map_err(|error| host_error(&error))?;
-        let settings: ApiSettings = json_get(&self.http, url)
-            .await
-            .map_err(|error| host_error(&error))?;
-        if settings.max_response_items == 0 {
-            return Err(ar_forge::HostError::new("invalid Forgejo API page size"));
-        }
-        Ok(settings.max_response_items.min(PAGINATION_PAGE_SIZE))
-    }
-
-    /// Read the complete review inventory for submission reconciliation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a page is unreadable or the inventory exceeds the
-    /// pagination budget.
-    #[inline]
-    pub async fn review_submission_inventory(
+    /// Share validation of page counts, server clamps and duplicate review IDs.
+    async fn review_inventory(
         &self,
         owner: &str,
         repo: &str,
         n: u64,
+        listing: ReviewListing,
     ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
         let mut all = Vec::new();
         let mut effective_limit = None;
@@ -878,6 +863,12 @@ impl Client {
                 }
                 continue;
             }
+            if expected_total.is_none() && matches!(listing, ReviewListing::InlineComments) {
+                if visible < PAGINATION_PAGE_SIZE {
+                    return Ok(all);
+                }
+                continue;
+            }
             let count = total.ok_or_else(incomplete)?;
             if all.len() == count {
                 return Ok(all);
@@ -903,6 +894,41 @@ impl Client {
             }
         }
         Err(incomplete())
+    }
+
+    /// Resolve the configured server-side pagination clamp.
+    async fn review_inventory_page_limit(&self) -> Result<usize, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct ApiSettings {
+            max_response_items: usize,
+        }
+        let url = self
+            .url("settings/api")
+            .map_err(|error| host_error(&error))?;
+        let settings: ApiSettings = json_get(&self.http, url)
+            .await
+            .map_err(|error| host_error(&error))?;
+        if settings.max_response_items == 0 {
+            return Err(ar_forge::HostError::new("invalid Forgejo API page size"));
+        }
+        Ok(settings.max_response_items.min(PAGINATION_PAGE_SIZE))
+    }
+
+    /// Read the complete review inventory for submission reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a page is unreadable or the inventory exceeds the
+    /// pagination budget.
+    #[inline]
+    pub async fn review_submission_inventory(
+        &self,
+        owner: &str,
+        repo: &str,
+        n: u64,
+    ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
+        self.review_inventory(owner, repo, n, ReviewListing::Submission)
+            .await
     }
 
     /// Edit a pull request's title and/or body. Only the provided fields are
@@ -1187,6 +1213,68 @@ impl ar_forge::ReviewHost for Client {
         self.list_changed_files(owner, repo, pr_number)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Row {
+            body: String,
+            extra_lines_count: Option<u64>,
+            id: u64,
+            path: String,
+            position: Option<u64>,
+            resolver: Option<IgnoredAny>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let reviews = self
+            .review_inventory(owner, repo, pr_number, ReviewListing::InlineComments)
+            .await?;
+        let mut comments = Vec::new();
+        for review in reviews {
+            if review.comments_count == Some(0) {
+                continue;
+            }
+            // Only the review list is paginated. Each review returns all its comments.
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{}/comments",
+                    review.id
+                ))
+                .map_err(|error| host_error(&error))?;
+            let rows: Vec<Row> = json_get(&self.http, url)
+                .await
+                .map_err(|error| host_error(&error))?;
+            for row in rows {
+                let line = row.position.filter(|line| *line > 0);
+                let line_end = match (line, row.extra_lines_count) {
+                    (Some(start), Some(extra)) if extra > 0 => {
+                        Some(start.checked_add(extra).ok_or_else(|| {
+                            ar_forge::HostError::new("invalid Forgejo comment range")
+                        })?)
+                    }
+                    _ => None,
+                };
+                comments.push(ar_forge::InlineReviewComment {
+                    author: row.user.map_or_else(String::new, |user| user.login),
+                    body: row.body,
+                    id: row.id,
+                    in_reply_to: None,
+                    line,
+                    line_end,
+                    path: row.path,
+                    resolved: Some(row.resolver.is_some()),
+                    review_id: Some(review.id),
+                });
+            }
+        }
+        Ok(comments)
     }
 
     #[inline]
