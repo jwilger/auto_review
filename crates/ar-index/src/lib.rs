@@ -44,7 +44,7 @@ pub use crate::{
         LearningsStore, ScoredLearning,
     },
     repo_scope::{parse_legacy_correction_repo, RepoScope},
-    sqlite_findings::SqliteFindingStore,
+    sqlite_findings::{InMemoryFindingStore, SqliteFindingStore},
     sqlite_learnings::SqliteLearningsStore,
     sqlite_vector_store::SqliteVectorStore,
     symbols::{

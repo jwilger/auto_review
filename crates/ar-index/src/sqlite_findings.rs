@@ -1,5 +1,7 @@
 //! Persistent review runs and per-comment state.
-use crate::findings::FindingStore;
+use crate::findings::{
+    Evaluation, Feedback, Finding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+};
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -38,12 +40,63 @@ CREATE TABLE IF NOT EXISTS finding_feedback (
     reason TEXT, created_at INTEGER NOT NULL,
     UNIQUE(finding_id, review_id, actor_login, verb),
     FOREIGN KEY(finding_id, review_id) REFERENCES review_findings(finding_id, review_id) ON DELETE CASCADE
-);";
+);
+
+CREATE TRIGGER IF NOT EXISTS apply_feedback AFTER INSERT ON finding_feedback
+BEGIN
+  UPDATE review_findings SET
+    outcome = CASE NEW.verb WHEN 'addressed' THEN 'addressed'
+                            WHEN 'incorrect' THEN 'dismissed_incorrect'
+                            WHEN 'wontfix' THEN 'dismissed_wont_fix' END,
+    outcome_source = 'feedback', outcome_at = NEW.created_at, outcome_reason = NEW.reason
+  WHERE finding_id = NEW.finding_id AND review_id = NEW.review_id
+    AND NEW.id = (SELECT id FROM finding_feedback
+      WHERE finding_id = NEW.finding_id AND review_id = NEW.review_id
+      ORDER BY actor_is_author DESC, created_at DESC, id DESC LIMIT 1);
+END;";
+
+/// Private SQLite database, with the same constraints as persistent storage.
+pub struct InMemoryFindingStore {
+    /// Kept alive for this store's lifetime.
+    pool: SqlitePool,
+}
 
 /// Durable findings in an independent SQLite file.
 pub struct SqliteFindingStore {
     /// SQLite enforces cascading retention on every connection.
     pool: SqlitePool,
+}
+
+/// A single implementation keeps retention and feedback rules identical.
+trait Database: Send + Sync {
+    /// Connection to this store.
+    fn pool(&self) -> &SqlitePool;
+}
+
+impl Database for InMemoryFindingStore {
+    fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+impl Database for SqliteFindingStore {
+    fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+impl InMemoryFindingStore {
+    /// Create a fresh, isolated database.
+    ///
+    /// # Errors
+    ///
+    /// Returns any connection or schema error.
+    #[inline]
+    pub async fn new() -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            pool: connect(SqliteConnectOptions::new().in_memory(true)).await?,
+        })
+    }
 }
 
 impl SqliteFindingStore {
@@ -58,23 +111,166 @@ impl SqliteFindingStore {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool: connect(options).await?,
+        })
     }
 }
 
 #[async_trait]
-impl FindingStore for SqliteFindingStore {
+impl<T: Database> FindingStore for T {
+    #[inline]
+    async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT * FROM review_findings WHERE provider=? AND owner=? AND repo=?
+             AND pr_number=? ORDER BY posted_at, rowid",
+        )
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .fetch_all(self.pool())
+        .await
+    }
+
     #[inline]
     async fn purge_older_than(&self, cutoff: i64) -> Result<u64, sqlx::Error> {
         Ok(sqlx::query("DELETE FROM review_runs WHERE posted_at < ?")
             .bind(cutoff)
-            .execute(&self.pool)
+            .execute(self.pool())
             .await?
             .rows_affected())
     }
+
+    #[inline]
+    async fn record_feedback(
+        &self,
+        key: &FindingKey,
+        feedback: &Feedback,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
+              actor_is_author,source_comment_id,reason,created_at)
+             SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
+             WHERE finding_id=? AND review_id=?
+             ON CONFLICT(finding_id,review_id,actor_login,verb) DO NOTHING",
+        )
+        .bind(feedback.verb)
+        .bind(&feedback.actor_login)
+        .bind(feedback.actor_is_author)
+        .bind(sql_id(feedback.source_comment_id)?)
+        .bind(&feedback.reason)
+        .bind(feedback.created_at)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    #[inline]
+    async fn record_findings(
+        &self,
+        run: &ReviewRun,
+        findings: &[Finding],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+            incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
+ )
+.bind(&run.pr.provider)
+.bind(&run.pr.owner)
+.bind(&run.pr.repo)
+.bind(sql_id(run.pr.pr_number)?)
+.bind(sql_id(run.review_id)?)
+.bind(&run.head_sha)
+.bind(run.posted_at)
+.bind(run.incremental)
+.bind(run.findings_posted)
+.bind(run.errors)
+.bind(run.warnings)
+.bind(run.notes)
+.bind(run.verifier_dropped)
+.bind(run.cost_usd)
+.execute(&mut *tx).await?;
+        for finding in findings {
+            sqlx::query(
+            "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+               finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(finding_id,review_id) DO NOTHING",
+ )
+.bind(&run.pr.provider)
+.bind(&run.pr.owner)
+.bind(&run.pr.repo)
+.bind(sql_id(run.pr.pr_number)?)
+.bind(sql_id(run.review_id)?)
+.bind(&run.head_sha)
+.bind(run.posted_at)
+.bind(&finding.finding_id)
+.bind(&finding.fp_anchor)
+.bind(&finding.fp_text)
+.bind(&finding.path)
+.bind(finding.line_start)
+.bind(finding.line_end)
+.bind(&finding.severity)
+.bind(&finding.category)
+.bind(&finding.title)
+.bind(&finding.message_excerpt)
+.execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
+
+    #[inline]
+    async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE review_findings SET comment_id=? WHERE finding_id=? AND review_id=?")
+            .bind(sql_id(comment_id)?)
+            .bind(&key.finding_id)
+            .bind(sql_id(key.review_id)?)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    #[inline]
+    async fn set_outcome(
+        &self,
+        key: &FindingKey,
+        evaluation: &Evaluation,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+ "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
+          final_head_sha=?, pr_state_at_eval=?
+             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'",
+ )
+.bind(evaluation.outcome)
+.bind(evaluation.outcome_source)
+.bind(evaluation.outcome_at)
+.bind(&evaluation.outcome_reason)
+.bind(&evaluation.final_head_sha)
+.bind(&evaluation.pr_state_at_eval)
+.bind(&key.finding_id)
+.bind(sql_id(key.review_id)?)
+.execute(self.pool()).await?;
+        Ok(())
+    }
+}
+
+/// Serialize writes and keep the private in-memory database alive while idle.
+async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Error> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(options.foreign_keys(true))
+        .await?;
+    sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+    Ok(pool)
+}
+
+/// SQLite INTEGER is signed. Never alias an out-of-range host identifier.
+fn sql_id(value: u64) -> Result<i64, sqlx::Error> {
+    i64::try_from(value).map_err(|err| sqlx::Error::Encode(Box::new(err)))
 }
