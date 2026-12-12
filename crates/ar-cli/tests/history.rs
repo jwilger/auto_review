@@ -44,6 +44,11 @@ async fn t6_history_purge_covers_findings() -> Result<(), Box<dyn Error>> {
         }
         let output = cmd.output()?;
         assert!(output.status.success(), "{output:?}");
+        if dry {
+            let preview = String::from_utf8(output.stdout)?;
+            assert!(preview.contains("Would purge 1 review run(s)"), "{preview}");
+            assert!(preview.contains("findings and feedback"), "{preview}");
+        }
         let remaining: Vec<i64> =
             sqlx::query_scalar("SELECT posted_at FROM review_runs ORDER BY posted_at")
                 .fetch_all(&pool)
@@ -67,5 +72,32 @@ async fn t6_history_purge_covers_findings() -> Result<(), Box<dyn Error>> {
             }
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test setup errors propagate separately"
+)]
+async fn t6_history_purge_memory_ignores_sibling_file() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    ar_index::SqliteFindingStore::open(&path).await?;
+    let pool = sqlx::SqlitePool::connect(path.to_str().ok_or("path")?).await?;
+    sqlx::query("INSERT INTO review_runs VALUES ('github','o','r',1,1,'sha',1,0,0,0,0,0,0,0.1)")
+        .execute(&pool)
+        .await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+        .current_dir(dir.path())
+        .env_remove("AR_FINDINGS_DB")
+        .env("AR_HISTORY_DB", ":memory: ")
+        .args(["history", "purge", "--older-than-days", "90"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 1);
     Ok(())
 }

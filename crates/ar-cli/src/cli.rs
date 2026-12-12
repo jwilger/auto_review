@@ -638,10 +638,9 @@ pub struct PurgeHistoryArgs {
     #[arg(long, env = "AR_HISTORY_DB")]
     pub history_db: PathBuf,
 
-    /// Drop rows whose `updated_at` is older than this many
-    /// days. 90 is a reasonable default for repos where
-    /// most PRs close within a quarter; raise for repos with
-    /// long-lived feature branches.
+    /// Drop history rows last updated and runs posted more than this
+    /// many days ago. Deleting a run removes its findings and feedback.
+    /// Allow more time for long-lived feature branches.
     #[arg(long)]
     pub older_than_days: u64,
 

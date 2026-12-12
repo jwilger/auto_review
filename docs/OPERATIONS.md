@@ -690,7 +690,8 @@ Use the gateway's environment or pass both `--history-db` and `--findings-db`.
 Purge removes runs whose `posted_at` precedes the cutoff, including their
 findings and feedback, even for active PRs. History uses `updated_at` with
 the same strict cutoff. The files commit separately. Retry on failure.
-`--dry-run` reports the cutoff and total history rows only.
+`--dry-run` reports the cutoff, total history rows and number of expired
+runs in the findings file.
 
 Safe to run while the gateway is up — SQLite handles
 concurrent access. A row dropped here just means the next

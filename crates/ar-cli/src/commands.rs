@@ -1372,9 +1372,15 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     use ar_index::FindingStore as _;
     /// Seconds in a day.
     const SECS_PER_DAY: i64 = 86_400;
-    let store = ar_orchestrator::SqliteReviewHistory::open(&args.history_db)
+    // The gateway trims the environment value before resolving its sibling file.
+    let history_db = match args.history_db.to_str().map(str::trim) {
+        Some("") => anyhow::bail!("history database path cannot be blank"),
+        Some(path) => Path::new(path),
+        None => &args.history_db,
+    };
+    let store = ar_orchestrator::SqliteReviewHistory::open(history_db)
         .await
-        .with_context(|| format!("open history db at {}", args.history_db.display()))?;
+        .with_context(|| format!("open history db at {}", history_db.display()))?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since_epoch| since_epoch.as_secs())
@@ -1383,41 +1389,35 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     let older_than_days = i64::try_from(args.older_than_days).unwrap_or(i64::MAX);
     let cutoff = now.saturating_sub(older_than_days.saturating_mul(SECS_PER_DAY));
 
+    let findings = match ar_index::resolve_findings_path(history_db, args.findings_db.as_deref()) {
+        Some(path) if path.try_exists()? => Some(path),
+        Some(_) | None => None,
+    };
     if args.dry_run {
-        // Count rows that *would* be dropped. We don't have a
-        // count helper; list_known + a fresh in-memory shaped
-        // query would be ugly. Use a direct sqlx query via a
-        // reopened pool — but we'd be duplicating the schema. The
-        // pragmatic fix: list everything, then re-look up each
-        // updated_at by adding a method. For v1 we report the
-        // total row count and the cutoff, so operators see the
-        // upper bound.
         let total = store.list_known().await?.len();
         println!(
-            "Dry run: would drop rows with updated_at < {} ({} day(s) ago).",
+            "Dry run: would drop history rows with updated_at < {} ({} day(s) ago).",
             cutoff, args.older_than_days
         );
-        println!("  Current total rows: {total}");
-        println!(
-            "  (Re-run without --dry-run to perform the deletion; \
-             actual count printed then.)"
-        );
+        println!("  Current total history rows: {total}");
+        if let Some(path) = findings {
+            let runs = ar_index::SqliteFindingStore::count_older_than(&path, cutoff)
+                .await
+                .context("count expired review runs")?;
+            println!("  Would purge {runs} review run(s) with posted_at < {cutoff} and their findings and feedback.");
+        }
         return Ok(());
     }
 
-    if let Some(path) =
-        ar_index::resolve_findings_path(&args.history_db, args.findings_db.as_deref())
-    {
-        if path.try_exists()? {
-            let findings = ar_index::SqliteFindingStore::open(&path)
-                .await
-                .with_context(|| format!("open findings db at {}", path.display()))?;
-            let runs = findings
-                .purge_older_than(cutoff)
-                .await
-                .context("purge review runs and findings")?;
-            println!("Purged {runs} review run(s) and their findings and feedback.");
-        }
+    if let Some(path) = findings {
+        let db = ar_index::SqliteFindingStore::open(&path)
+            .await
+            .with_context(|| format!("open findings db at {}", path.display()))?;
+        let runs = db
+            .purge_older_than(cutoff)
+            .await
+            .context("purge review runs and findings")?;
+        println!("Purged {runs} review run(s) and their findings and feedback.");
     }
     let dropped = store
         .purge_older_than(cutoff)

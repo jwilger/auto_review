@@ -100,6 +100,24 @@ impl InMemoryFindingStore {
 }
 
 impl SqliteFindingStore {
+    /// Count the runs a purge would delete, excluding runs exactly at the cutoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns any database error when counting expired runs.
+    #[inline]
+    pub async fn count_older_than(path: &Path, cutoff: i64) -> Result<i64, sqlx::Error> {
+        let options = SqliteConnectOptions::new().filename(path).read_only(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query_scalar("SELECT COUNT(*) FROM review_runs WHERE posted_at < ?")
+            .bind(cutoff)
+            .fetch_one(&pool)
+            .await
+    }
+
     /// Open or initialize a findings database.
     ///
     /// # Errors

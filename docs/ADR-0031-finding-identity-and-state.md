@@ -26,8 +26,10 @@ those postings and keep their feedback separate.
 The gateway keeps a separate SQLite file. Each successful publication writes
 one run keyed by provider, owner, repository, PR and review ID, plus its
 inline findings, in one transaction. All tables include the provider. Counts
-by severity include summary suggestions. Only inline comments receive
-individual pending rows.
+by severity include summary suggestions. Each entry in `ReviewOutcome.posted` starts
+pending. GitHub can reject an inline anchor and accept a retry that folds
+the findings and markers into the review body. These findings still count
+as posted. Their comment IDs stay null because no inline thread exists.
 
 A deterministic or model assessment can mark a finding addressed, not
 addressed or unknown. Human feedback takes precedence and can mark it
