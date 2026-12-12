@@ -232,6 +232,12 @@ configured, and uses DynamoDB review history when
 AgentCore uses DynamoDB learnings when `AGENTCORE_LEARNINGS_DYNAMODB_TABLE` or
 `--learnings-dynamodb-table` is configured.
 
+The gateway uses the `ar-index` findings store for per-review costs, posted
+inline findings and their outcomes. Both providers share a separate SQLite
+file. The provider scopes each run and the review ID disambiguates repeated
+markers on the same head. [ADR-0031](./ADR-0031-finding-identity-and-state.md)
+records the feedback rules and future AgentCore storage model.
+
 Learnings are scoped by repository (ADR-0025). Each learning stores a
 `repo` scope, the lowercased `owner/repo` with no provider component, and the
 `origin_pr` it came from. Context building retrieves only learnings in the

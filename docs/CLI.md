@@ -54,7 +54,7 @@ auto-review ops status --gateway-url https://reviewer.example.com
 | `learnings assign` | Assigns one learning or every unscoped learning to a repository. |
 | `learnings forget` | Deletes one learning by id, in any repository. |
 | `history reset-pr` | Clears the last-reviewed SHA for one PR so the next review is fresh. |
-| `history purge` | Deletes review-history rows older than N days. |
+| `history purge` | Deletes history and review runs older than N days, including their findings and feedback. Use `--findings-db` or `AR_FINDINGS_DB` to override `findings.db` beside history. Use `:memory:` to skip the findings file. |
 
 ### Learnings
 

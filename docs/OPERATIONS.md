@@ -680,12 +680,17 @@ reviewed; closed PRs from months ago don't need their
 auto-review history purge --older-than-days 90
 ```
 
-`--history-db` reads `AR_HISTORY_DB` by default. Use
-`--dry-run` to see the row count before deleting (the
-deletion semantics are: rows whose `updated_at` is strictly
-older than the cutoff are dropped; the indexed query is
-fast enough that scheduling weekly is fine for any sane
-table size).
+`--history-db` reads `AR_HISTORY_DB`. The gateway stores successful runs and
+inline comments in `findings.db` beside history by default. `AR_FINDINGS_DB`
+overrides that path for both the gateway and purge. Set it to `:memory:` for
+process-local storage. In-memory history implies in-memory findings unless
+you explicitly choose a findings file.
+
+Use the gateway's environment or pass both `--history-db` and `--findings-db`.
+Purge removes runs whose `posted_at` precedes the cutoff, including their
+findings and feedback, even for active PRs. History uses `updated_at` with
+the same strict cutoff. The files commit separately. Retry on failure.
+`--dry-run` reports the cutoff and total history rows only.
 
 Safe to run while the gateway is up — SQLite handles
 concurrent access. A row dropped here just means the next
