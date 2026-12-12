@@ -67,11 +67,13 @@ groups:
           sum(increase(auto_review_review_cost_usd_sum[1d]))
             / sum(increase(auto_review_review_cost_usd_count[1d]))
 
+      # Suppress first-bucket interpolation when total spend is zero.
+      # Multiplication preserves NaN when there were no observations.
       - record: auto_review:review_cost_usd_p95:1d
         expr: |
           histogram_quantile(0.95, sum by (le) (
             increase(auto_review_review_cost_usd_bucket[1d])
-          ))
+          )) * (sum(increase(auto_review_review_cost_usd_sum[1d])) > bool 0)
 
   - name: auto_review.alerts
     rules:

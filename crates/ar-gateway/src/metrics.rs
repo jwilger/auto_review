@@ -205,7 +205,7 @@ impl Metrics {
     }
 
     #[inline]
-    pub fn record_review_succeeded(
+    fn record_review_succeeded(
         &self,
         duration_ms: u64,
         findings_count: u64,

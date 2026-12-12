@@ -229,7 +229,9 @@ The **Cost & volume** row aggregates successful reviews across gateways over
 the last 24 hours. Compare the mean number of posted findings
 (`auto_review:findings_per_review:1d`) with the estimated mean and p95 cost
 (`auto_review:review_cost_usd_mean:1d` and `auto_review:review_cost_usd_p95:1d`).
-Empty windows have no value. The highest finite cost bucket caps p95 at $5.
+Empty windows have no value. Windows with reviews and no recorded spend
+show a p95 of zero. Otherwise, Prometheus estimates p95 within the buckets,
+up to the highest finite boundary of $5.
 For estimated total spend on successful reviews over the same window, query
 `sum(increase(auto_review_review_cost_usd_sum[1d]))`.
 

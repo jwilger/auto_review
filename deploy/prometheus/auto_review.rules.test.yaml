@@ -87,3 +87,19 @@ tests:
         exp_samples:
           - labels: 'auto_review:review_cost_usd_p95:1d{}'
             value: 0.5
+
+  # Interpolation within the first bucket would invent spend on free reviews.
+  - interval: 1h
+    input_series:
+      - series: 'auto_review_review_cost_usd_sum'
+        values: '0+0x24'
+      - series: 'auto_review_review_cost_usd_bucket{le="0.01"}'
+        values: '0+1x24'
+      - series: 'auto_review_review_cost_usd_bucket{le="+Inf"}'
+        values: '0+1x24'
+    promql_expr_test:
+      - expr: auto_review:review_cost_usd_p95:1d
+        eval_time: 24h
+        exp_samples:
+          - labels: 'auto_review:review_cost_usd_p95:1d{}'
+            value: 0
