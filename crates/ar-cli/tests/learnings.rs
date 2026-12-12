@@ -207,3 +207,57 @@ async fn dynamo_adopts_only_unscoped_items_across_pages() -> TestResult {
     assert!(condition.contains("attribute_exists(pk)"));
     Ok(())
 }
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions fail the test while setup errors propagate"
+)]
+#[tokio::test]
+async fn chat_cannot_forget_a_learning_reassigned_after_read() -> TestResult {
+    use ar_index::{DynamoDbLearningsStore, LearningsError, LearningsStore as _, RepoScope};
+    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let item = json!({"pk":{"S":"learning#1"},"id":{"N":"1"},"text":{"S":"remember"},
+        "repo":{"S":"a/b"},"source":{"S":"chat"},"created_at":{"N":"8"},"embedding":{"B":""}});
+    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Item":item})))
+        .mount(&server)
+        .await;
+    Mock::given(header("x-amz-target", "DynamoDB_20120810.DeleteItem"))
+        .and(body_partial_json(
+            json!({"ExpressionAttributeValues":{":old":{"S":"a/b"}},
+            "ConditionExpression":"attribute_exists(pk) AND #text = :text AND repo = :old"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"__type":"ConditionalCheckFailedException"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(header("x-amz-target", "DynamoDB_20120810.DeleteItem"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Attributes":item})))
+        .mount(&server)
+        .await;
+    let config = aws_sdk_dynamodb::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .credentials_provider(Credentials::new(
+            "fixture", "fixture", None, None, "fixture",
+        ))
+        .region(Region::new("us-east-1"))
+        .endpoint_url(server.uri())
+        .build();
+    let store = DynamoDbLearningsStore::new(
+        aws_sdk_dynamodb::Client::from_conf(config),
+        "local-learnings",
+    );
+    let result = store.remove(1, Some(&RepoScope::new("a", "b"))).await;
+    assert!(
+        matches!(result, Err(LearningsError::NotFound(1))),
+        "{result:?}"
+    );
+    Ok(())
+}
