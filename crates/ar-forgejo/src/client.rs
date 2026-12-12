@@ -1860,8 +1860,9 @@ mod tests {
             BufReader::new(&mut stream)
                 .read_until(b'}', &mut request)
                 .await?;
+            // A recognized denial can parse before the full HTTP body arrives.
             stream
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\ndenied")
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n{\"message\":\"Must be repo admin\"}")
                 .await
         };
         let (written, result) =
@@ -1870,7 +1871,7 @@ mod tests {
         let refusal = result.expect_err("refusal");
         assert!(!refusal.dismissal_refused());
         assert!(refusal.message().contains("403"));
-        assert!(refusal.message().contains("denied"));
+        assert!(refusal.message().contains("Must be repo admin"));
     }
 
     #[tokio::test]

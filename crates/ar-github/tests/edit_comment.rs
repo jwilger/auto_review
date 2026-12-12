@@ -275,7 +275,10 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
             BufReader::new(&mut stream)
                 .read_until(b'}', &mut request)
                 .await?;
-            let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\ndenied");
+            // A recognized denial can parse before the full HTTP body arrives.
+            let denial = r#"{"message":"Resource not accessible by integration"}"#;
+            let response =
+                format!("HTTP/1.1 {status} Test\r\nContent-Length: 9999\r\n\r\n{denial}");
             stream.write_all(response.as_bytes()).await
         };
         let (written, result) = tokio::join!(serve, host.dismiss_review("o", "r", 7, 42, "fixed"));
@@ -287,8 +290,12 @@ async fn dismiss_review_preserves_status_on_interrupted_body() -> TestResult {
             if refusal.dismissal_refused() {
                 return Err("partial response cannot confirm refusal".into());
             }
-            if !refusal.message().contains("403") || !refusal.message().contains("denied") {
-                return Err("interrupted response lost its refusal".into());
+            if !refusal.message().contains("403")
+                || !refusal
+                    .message()
+                    .contains("Resource not accessible by integration")
+            {
+                return Err("interrupted response lost its status or prefix".into());
             }
         }
     }
