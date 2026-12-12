@@ -8,14 +8,14 @@ use ar_review::addressed::{compare_files, region_touched, FileHunks, Region, DEF
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-/// Embedded binary records are opaque to the text diff parser. The path
-/// changed, but the payload cannot prove that later files are absent.
+/// A diff without an independent inventory may end at a file boundary.
+/// An opaque embedded binary stream may likewise conceal later changes.
 #[derive(Default)]
 struct Comparison {
     /// Changes positively identified in the diff.
     files: HashMap<String, FileHunks>,
-    /// No negative verdict is safe without checking the compressed stream.
-    opaque: bool,
+    /// A comparison can identify edits without proving their absence.
+    unverified: bool,
 }
 
 /// Decide which findings still need judgment. A failed compare provides no
@@ -24,7 +24,7 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
     let Some(changes) = files else {
         return Verdict::Unknown;
     };
-    let untouched = if changes.opaque {
+    let untouched = if changes.unverified {
         Verdict::Unknown
     } else {
         Verdict::NotAddressed
@@ -45,6 +45,9 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
 /// Compare each posted revision once, including findings from repeated reviews.
 /// Leave touched or deleted regions pending for judgment. Preserve feedback
 /// and completed judgments for this head when replaying the evaluation.
+///
+/// This is the deterministic library stage (MEAS-07). The judge (MEAS-08)
+/// consumes pending rows before gateway close events (MEAS-09) use both.
 ///
 /// # Errors
 /// Returns the first store error. A retry can safely resume after partial writes.
@@ -83,7 +86,8 @@ pub async fn evaluate_pr_outcomes(
                 .and_then(|diff| {
                     Some(Comparison {
                         files: compare_files(&diff.diff, diff.inventory.as_deref())?,
-                        opaque: diff.diff.lines().any(|line| line == "GIT binary patch"),
+                        unverified: diff.inventory.is_none()
+                            || diff.diff.lines().any(|line| line == "GIT binary patch"),
                     })
                 })
         };

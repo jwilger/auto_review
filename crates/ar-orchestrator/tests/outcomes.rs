@@ -400,6 +400,15 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .expect(1)
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/o/r/compare/first..last.diff"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/near b/near\n@@ -10 +10 @@\n-x\n+y\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     let host = ar_forgejo::Client::new(&server.uri(), "test")?;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
     let rows = store.findings_for_pr(&pr).await?;
@@ -408,5 +417,15 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .find(|row| row.head_sha == "rewritten")
         .ok_or("rewritten")?;
     assert_eq!(removed.outcome, "pending");
+    let omitted = rows
+        .iter()
+        .find(|row| row.review_id == 2)
+        .ok_or("omitted far")?;
+    assert_eq!(omitted.outcome, "unknown");
+    let changed = rows
+        .iter()
+        .find(|row| row.finding.path == "near")
+        .ok_or("changed near")?;
+    assert_eq!(changed.outcome, "pending");
     Ok(())
 }
