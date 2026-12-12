@@ -24,8 +24,8 @@ pub const DEFAULT_MAX_DIFF_BYTES: usize = 100_000;
 /// 32K-token windows; 40 KiB stays comfortably inside.
 pub const CHEAP_TIER_DIFF_CAP: usize = 40 * 1024;
 
-/// Collect at most three consecutive new-side lines, including context.
-/// A patch may end mid-range. Prefer the checkout over a partial anchor.
+/// Collect at most three consecutive lines on the posted side, including context.
+/// A patch may end mid-range. Only the new side can use the head checkout.
 #[expect(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
@@ -45,13 +45,13 @@ pub(super) fn anchor_text(
         .into_iter()
         .find(|section| extract_diff_path(section).as_deref() == Some(finding.path.as_str()))
     {
-        file_edits(section, |number, text| {
-            if (start..=end).contains(&number) {
+        file_edits(section, |side, number, text| {
+            if side == finding.side && (start..=end).contains(&number) {
                 lines.push(text);
             }
         });
     }
-    if lines.len() != (start..=end).count() {
+    if finding.side == ar_prompts::FindingSide::New && lines.len() != (start..=end).count() {
         if let Some(file) = workspace.and_then(|root| {
             crate::read_file(root, &finding.path, Some(start), Some(end), usize::MAX).ok()
         }) {

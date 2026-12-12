@@ -54,6 +54,19 @@ pub fn finding_id(
     )
 }
 
+/// Keep the canonical ID for the first instance of a fingerprint pair.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn occurrence_id(id: String, occurrence: usize) -> String {
+    if occurrence == 0 {
+        id
+    } else {
+        digest(&[&id, &occurrence.to_string()], 32)
+    }
+}
+
 /// Strip punctuation before collapsing whitespace so standalone punctuation
 /// cannot introduce additional spaces.
 fn normalize(text: &str) -> String {

@@ -2,7 +2,7 @@
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::diff::{anchor_text, char_boundary_prefix};
-use crate::fingerprint::{finding_id, fp_anchor, fp_text};
+use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::outstanding::FAILED_METADATA;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
@@ -44,11 +44,8 @@ const FINDING_TITLE_MAX_BYTES: usize = 120;
 pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not independently verified. Reply with evidence that the PR does not introduce or worsen the problem, or explain what prevents it.";
 
 /// Coordinates shared by all inline comments in a review.
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt normalizes restricted visibility"
-)]
-pub(super) struct Posting<'review> {
+#[non_exhaustive]
+pub struct Posting<'review> {
     /// Local comparison provenance, when available.
     pub comparison: Option<&'review str>,
     /// Reviewed patch, never the incremental walkthrough.
@@ -65,6 +62,30 @@ pub(super) struct Posting<'review> {
     pub provider: &'review str,
     /// Fallback source for anchors outside the patch.
     pub workspace: Option<&'review Path>,
+}
+
+impl<'review> Posting<'review> {
+    /// Supply the coordinates and full PR patch for a standalone review.
+    #[inline]
+    #[must_use = "the context must be supplied to the mapper"]
+    pub const fn new(
+        provider: &'review str,
+        owner_repo: &'review str,
+        pr: u64,
+        head_sha: &'review str,
+        diff: &'review str,
+    ) -> Self {
+        Self {
+            provider,
+            owner_repo,
+            pr,
+            head_sha,
+            diff,
+            hint: true,
+            comparison: None,
+            workspace: None,
+        }
+    }
 }
 
 /// One inline finding in the order submitted to the host.
@@ -98,6 +119,7 @@ fn stamp(
     comment: &mut ReviewComment,
     finding: &ReviewFinding,
     posting: &Posting<'_>,
+    prior: &[PostedFinding],
 ) -> PostedFinding {
     if let Some(base) = posting.comparison {
         stamp_comparison(comment, base);
@@ -110,7 +132,7 @@ fn stamp(
         &finding.title
     };
     let text = fp_text(&finding.path, description);
-    let id = finding_id(
+    let canonical = finding_id(
         posting.provider,
         posting.owner_repo,
         posting.pr,
@@ -118,6 +140,13 @@ fn stamp(
         &anchor,
         &text,
     );
+    // Repeat occurrences keep the same stable fingerprints. Only the
+    // reference within this review needs disambiguation.
+    let occurrence = prior
+        .iter()
+        .filter(|entry| entry.fp_anchor == anchor && entry.fp_text == text)
+        .count();
+    let id = occurrence_id(canonical, occurrence);
     if posting.hint {
         comment.body.push_str(&feedback_hint(&id));
     }
@@ -186,8 +215,8 @@ pub(super) fn strip_marker(body: &str) -> &str {
 ///   comment since Forgejo's per-line position schema doesn't carry an end line.
 #[inline]
 #[must_use = "mapping has no side effects; the request must be posted to take effect"]
-pub fn output_to_review_request(out: &ReviewOutput, head_sha: &str) -> CreateReviewRequest {
-    map_review(out, head_sha, false)
+pub fn output_to_review_request(out: &ReviewOutput, posting: &Posting<'_>) -> CreateReviewRequest {
+    map_review(out, posting, false)
 }
 
 /// Map final findings and the trusted metadata check into one posted verdict.
@@ -195,21 +224,12 @@ pub fn output_to_review_request(out: &ReviewOutput, head_sha: &str) -> CreateRev
 #[must_use = "the resulting verdict and comments must be posted to take effect"]
 pub fn map_review(
     out: &ReviewOutput,
-    head_sha: &str,
+    posting: &Posting<'_>,
     metadata_blocks: bool,
 ) -> CreateReviewRequest {
     let (mut request, _, _) = map_review_with_evidence(
         out,
-        &Posting {
-            comparison: None,
-            diff: "",
-            head_sha,
-            hint: true,
-            owner_repo: "",
-            pr: 0,
-            provider: "forgejo",
-            workspace: None,
-        },
+        posting,
         metadata_blocks,
         &[],
         &ThreadStatus::default(),
@@ -256,7 +276,7 @@ pub(super) fn map_review_with_evidence(
             if uncertain.contains(finding) {
                 comment.body.push_str(UNCERTAINTY_FOOTER);
             }
-            posted.push(stamp(&mut comment, finding, posting));
+            posted.push(stamp(&mut comment, finding, posting, &posted));
             comments.push(comment);
         }
     }
@@ -502,6 +522,18 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn request_for_head(out: &ReviewOutput, head: &str) -> CreateReviewRequest {
+        output_to_review_request(out, &Posting::new("forgejo", "org/repo", 1, head, ""))
+    }
+
+    #[test]
+    fn deletion_anchor_uses_preimage_including_context() {
+        let patch = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n";
+        let mut removed = finding(ReviewSeverity::Error, 1, Some(2));
+        removed.side = FindingSide::Old;
+        assert_eq!(anchor_text(patch, None, &removed), "old\ncontext");
+    }
+
     #[test]
     fn moved_anchor_uses_context_and_limits_the_range_to_three_lines() {
         let patch = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,4 +1,4 @@\n-old\n+ first\n second\n third\n fourth\n";
@@ -624,7 +656,7 @@ mod tests {
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
     )]
     fn titled_single_line_finding_renders_bold_title_after_severity() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output(
                 "",
                 vec![titled(
@@ -645,7 +677,7 @@ mod tests {
         reason = "the fixture and expected text hold the exact non-ASCII characters (em dash, ellipsis, emoji, multi-byte letters) the code under test renders or must cut on a character boundary; escapes would edit what the test checks"
     )]
     fn titled_multi_line_finding_renders_title_before_line_range() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output(
                 "",
                 vec![titled(
@@ -663,11 +695,11 @@ mod tests {
     #[test]
     fn whitespace_only_title_renders_exactly_as_untitled() {
         for (start, end) in [(4, None), (5, Some(9))] {
-            let untitled = output_to_review_request(
+            let untitled = request_for_head(
                 &output("", vec![finding(ReviewSeverity::Note, start, end)]),
                 "x",
             );
-            let blank = output_to_review_request(
+            let blank = request_for_head(
                 &output(
                     "",
                     vec![titled(finding(ReviewSeverity::Note, start, end), " \t\n ")],
@@ -689,7 +721,7 @@ mod tests {
     )]
     fn multi_line_and_overlong_title_renders_on_one_line_within_cap() {
         let raw = format!("Unchecked\n\n index\r\t{}", "y".repeat(500));
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output(
                 "",
                 vec![titled(finding(ReviewSeverity::Warning, 4, None), &raw)],
@@ -742,7 +774,7 @@ mod tests {
                 .map(|category| {
                     let mut finding = finding(severity, 1, None);
                     finding.category = *category;
-                    output_to_review_request(&output("", vec![finding]), "x").event
+                    request_for_head(&output("", vec![finding]), "x").event
                 })
                 .collect();
             assert!(
@@ -758,7 +790,7 @@ mod tests {
         reason = "the emptiness assertion stays as written; this lint-only change leaves assertions unedited"
     )]
     fn clean_output_defaults_to_comment() {
-        let req = output_to_review_request(&output("lgtm", vec![]), "deadbeef");
+        let req = request_for_head(&output("lgtm", vec![]), "deadbeef");
         assert_eq!(req.event, ReviewEvent::Comment);
         assert!(req.comments.is_empty());
         assert_eq!(
@@ -770,7 +802,7 @@ mod tests {
 
     #[test]
     fn any_error_severity_promotes_to_request_changes() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output(
                 "issues",
                 vec![
@@ -789,8 +821,7 @@ mod tests {
     #[test]
     fn advisory_only_output_is_approved_without_inline_threads() {
         for severity in [ReviewSeverity::Warning, ReviewSeverity::Note] {
-            let req =
-                output_to_review_request(&output("minor", vec![finding(severity, 7, None)]), "x");
+            let req = request_for_head(&output("minor", vec![finding(severity, 7, None)]), "x");
             assert_eq!(req.event, ReviewEvent::Comment);
             assert_eq!(req.comments.len(), 0);
             assert!(req.body.contains("Non-blocking suggestions"));
@@ -805,7 +836,7 @@ mod tests {
         reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
     )]
     fn line_start_becomes_new_position() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output("", vec![finding(ReviewSeverity::Error, 17, None)]),
             "x",
         );
@@ -820,7 +851,7 @@ mod tests {
     )]
     #[expect(clippy::single_char_pattern, reason = "the assertion stays as written")]
     fn multi_line_range_is_annotated_in_body() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output("", vec![finding(ReviewSeverity::Error, 5, Some(9))]),
             "x",
         );
@@ -835,7 +866,7 @@ mod tests {
         reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
     )]
     fn single_line_range_does_not_include_range_label() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output("", vec![finding(ReviewSeverity::Error, 3, Some(3))]),
             "x",
         );
@@ -849,7 +880,7 @@ mod tests {
         reason = "indexes results whose length this test sets up or asserts; an out-of-range index fails the test, as it should"
     )]
     fn finding_body_includes_severity_label() {
-        let req = output_to_review_request(
+        let req = request_for_head(
             &output("", vec![finding(ReviewSeverity::Error, 1, None)]),
             "x",
         );
@@ -864,7 +895,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![],
         };
-        let req = output_to_review_request(&out, "x");
+        let req = request_for_head(&out, "x");
         assert!(req.body.starts_with("**Comment**"));
         assert!(!req.body.contains("TL;DR"));
         assert!(req.body.contains("## Walkthrough"));
@@ -874,7 +905,7 @@ mod tests {
     #[test]
     fn metadata_only_blocker_and_summary_agree() {
         let out = output("Looks good", vec![]);
-        let req = map_review(&out, "x", true);
+        let req = map_review(&out, &Posting::new("forgejo", "org/repo", 1, "x", ""), true);
         assert_eq!(req.event, ReviewEvent::RequestChanges);
         assert!(req.body.starts_with("**Changes requested**"));
         assert!(req.body.contains("metadata check also requires changes"));
@@ -889,7 +920,7 @@ mod tests {
             mermaid: "graph TD\nA-->B".into(),
             findings: vec![],
         };
-        let req = output_to_review_request(&out, "x");
+        let req = request_for_head(&out, "x");
         assert!(req.body.contains("```mermaid"));
         assert!(req.body.contains("graph TD"));
         assert!(req.body.contains("A-->B"));
@@ -904,7 +935,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![],
         };
-        let req = output_to_review_request(&out, "x");
+        let req = request_for_head(&out, "x");
         assert!(req.body.starts_with("**Comment**"));
         assert!(req
             .body
@@ -921,7 +952,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![],
         };
-        let req = output_to_review_request(&out, "x");
+        let req = request_for_head(&out, "x");
         assert!(req.body.contains("[review body truncated]"));
         // Bounded by cap + framing.
         assert!(req.body.len() <= REVIEW_BODY_MAX_BYTES + 64);
@@ -947,7 +978,7 @@ mod tests {
             title: String::new(),
             category: ar_prompts::FindingCategory::Correctness,
         };
-        let req = output_to_review_request(&output("ok", vec![finding]), "x");
+        let req = request_for_head(&output("ok", vec![finding]), "x");
         let comment_body = strip_marker(&req.comments[0].body);
         assert!(comment_body.contains("[truncated]"));
         assert!(
@@ -965,7 +996,7 @@ mod tests {
             mermaid: String::new(),
             findings: vec![],
         };
-        let req = output_to_review_request(&out, "x");
+        let req = request_for_head(&out, "x");
         assert!(!req.body.contains("[review body truncated]"));
         assert!(req.body.contains("brief walkthrough"));
     }

@@ -458,7 +458,10 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
             category: ar_prompts::FindingCategory::Correctness,
         }],
     };
-    let req = output_to_review_request(&only_notes, "abcdef");
+    let req = output_to_review_request(
+        &only_notes,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
     assert_eq!(req.event, ar_forgejo::ReviewEvent::Comment);
 
     let with_error = ar_prompts::ReviewOutput {
@@ -474,7 +477,10 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         }],
         ..only_notes
     };
-    let req = output_to_review_request(&with_error, "abcdef");
+    let req = output_to_review_request(
+        &with_error,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
     assert_eq!(req.event, ar_forgejo::ReviewEvent::RequestChanges);
 }
 
@@ -1105,7 +1111,10 @@ fn t9_only_mapper_can_write_a_finding_marker() {
             },
         ],
     };
-    let request = output_to_review_request(&output, "abcdef");
+    let request = output_to_review_request(
+        &output,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
     assert!(!request.body.contains("<!--"), "model forged a body marker");
     assert!(request.body.contains(r"<\!-- auto-review:finding"));
     let body = &request.comments.first().expect("inline blocker").body;

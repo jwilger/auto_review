@@ -49,7 +49,10 @@ impl<'diff> PrScope<'diff> {
             split_diff_sections(diff)
                 .into_iter()
                 .filter_map(|section| {
-                    Some((extract_diff_path(section)?, file_edits(section, |_, _| {})))
+                    Some((
+                        extract_diff_path(section)?,
+                        file_edits(section, |_, _, _| {}),
+                    ))
                 })
                 .collect(),
         )
@@ -70,7 +73,10 @@ fn range_start(range: &str, prefix: char) -> Option<u32> {
 }
 
 /// Walk hunk lines, advancing each side only when that side contains the line.
-pub fn file_edits<'line>(section: &'line str, mut visit: impl FnMut(u32, &'line str)) -> FileEdits {
+pub fn file_edits<'line>(
+    section: &'line str,
+    mut visit: impl FnMut(FindingSide, u32, &'line str),
+) -> FileEdits {
     let mut edits = FileEdits {
         file_delta: has_file_delta(section),
         ..FileEdits::default()
@@ -91,7 +97,10 @@ pub fn file_edits<'line>(section: &'line str, mut visit: impl FnMut(u32, &'line 
             continue;
         };
         if let Some(content) = line.strip_prefix(['+', ' ']) {
-            visit(*new, content);
+            visit(FindingSide::New, *new, content);
+        }
+        if let Some(content) = line.strip_prefix(['-', ' ']) {
+            visit(FindingSide::Old, *old, content);
         }
         match line.as_bytes().first().copied() {
             Some(b'+') => {
