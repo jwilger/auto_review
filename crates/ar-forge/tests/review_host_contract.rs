@@ -190,3 +190,21 @@ async fn default_inline_review_comments_is_an_error() {
         .await
         .expect_err("unsupported hosts cannot report an empty inventory");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "exercise the public trait default from an integration test"
+)]
+async fn generic_compare_support_does_not_imply_direct_comparisons() {
+    let host: &dyn ar_forge::ReviewHost = &FakeHost;
+
+    host.get_compare_diff("owner", "repo", "posted", "final")
+        .await
+        .expect("the generic route is supported");
+    assert!(host
+        .get_outcome_diff("owner", "repo", "posted", "final")
+        .await
+        .is_err());
+}

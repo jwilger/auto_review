@@ -364,6 +364,20 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
+        self.client
+            .get_outcome_diff(owner, repo, base, head, &self.installation_token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn get_pr_diff(
         &self,
         owner: &str,
@@ -1204,6 +1218,65 @@ impl Client {
         }
 
         Ok(Some(body))
+    }
+
+    /// GitHub's three-dot diff only describes the posted coordinates if
+    /// that immutable SHA is the actual merge base.
+    async fn get_outcome_diff(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+        token: &str,
+    ) -> Result<ar_forge::OutcomeDiff, Error> {
+        #[derive(serde::Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            files: Vec<ar_forge::ChangedFile>,
+            merge_base_commit: Commit,
+        }
+        let url = self.url(&format!(
+            "repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
+        ))?;
+        let metadata: Metadata = self.get_with_installation_token(url, token).await?;
+        if metadata.merge_base_commit.sha != base {
+            return Err(Error::Api {
+                status: 200,
+                body: "unverified comparison base".to_owned(),
+            });
+        }
+        let mut path_evidence = HashMap::new();
+        for entry in &metadata.files {
+            let evidence = match entry.status.as_str() {
+                "renamed" => {
+                    if let Some(source) = entry.previous_filename.as_ref() {
+                        path_evidence.insert(source.clone(), ar_forge::PathEvidence::WholeFile);
+                    }
+                    ar_forge::PathEvidence::WholeFile
+                }
+                "removed" | "added" | "copied" => ar_forge::PathEvidence::WholeFile,
+                "modified" | "changed" => ar_forge::PathEvidence::Changed,
+                _ => continue,
+            };
+            path_evidence
+                .entry(entry.filename.clone())
+                .or_insert(evidence);
+        }
+        // At GitHub's 300-file boundary, the inventory can prove changes
+        // but cannot establish the absence of other files.
+        // A failed rendering likewise provides no coverage. Retain the
+        // verified file operations even when no textual patch is available.
+        let patch = self.get_compare_diff(owner, repo, base, head, token).await;
+        let inventory = (patch.is_ok() && metadata.files.len() < 300).then_some(metadata.files);
+        Ok(ar_forge::OutcomeDiff {
+            diff: patch.unwrap_or_default(),
+            inventory,
+            path_evidence,
+        })
     }
 
     /// Fetch a pull request.

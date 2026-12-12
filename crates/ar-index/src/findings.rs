@@ -25,6 +25,7 @@ pub enum FeedbackVerb {
 pub enum Verdict {
     Addressed,
     NotAddressed,
+    Pending,
     Unknown,
 }
 
@@ -126,6 +127,9 @@ pub struct ReviewRun {
 #[non_exhaustive]
 pub struct StoredFinding {
     pub comment_id: Option<u64>,
+    /// Version 1 stores posted-head coordinates. Earlier rows may use either side.
+    #[sqlx(default)]
+    pub coordinate_version: u32,
     pub final_head_sha: Option<String>,
     #[sqlx(flatten)]
     pub finding: Finding,
@@ -170,11 +174,22 @@ pub trait FindingStore: Send + Sync {
     }
     /// Bind an inline comment to a posted marker.
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error>;
-    /// Update an automatic outcome unless a human has supplied one.
+    /// Set the first automatic outcome or update one on the same head.
+    #[inline]
     async fn set_outcome(
         &self,
         key: &FindingKey,
         evaluation: &Evaluation,
+    ) -> Result<(), sqlx::Error> {
+        self.set_outcome_if_current(key, evaluation, None).await
+    }
+    /// Change heads only when the stored SHA is still the one observed
+    /// before comparison. Preserve feedback and same-head judgments.
+    async fn set_outcome_if_current(
+        &self,
+        key: &FindingKey,
+        evaluation: &Evaluation,
+        observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error>;
 }
 
