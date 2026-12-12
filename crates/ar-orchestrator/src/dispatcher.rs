@@ -1835,6 +1835,17 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StaleRequest {
+        ChangedHead,
+        ChangedRequest,
+        Dismissible,
+        GuardFailure,
+        Incomplete,
+        Refused,
+        ResponseLost,
+    }
+
     #[derive(Default)]
     struct RecordingReviewHost {
         /// Base-branch files served by `get_file_content`, keyed by
@@ -1846,7 +1857,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// When set, `get_compare_diff` fails with this error.
         compare_error: Option<String>,
         compare_requests: Mutex<Vec<(String, String, String, String)>>,
+        dismissals: Mutex<Vec<u64>>,
         edit_during_diff: Option<fn(&mut ar_forge::PullRequestSummary)>,
+        fail_next_guard: Mutex<bool>,
         /// When set, `get_file_content` fails with this non-404 error.
         file_error: Option<String>,
         file_requests: Mutex<Vec<(String, String)>>,
@@ -1854,6 +1867,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
+        inventory_seen: Mutex<bool>,
         /// Opt in to native publication, readback and resolution over HTTP.
         native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
@@ -1870,6 +1884,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         resolved_threads: Mutex<Vec<String>>,
         review_published: Notify,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
+        stale_request: Option<StaleRequest>,
         status_requests: Mutex<Vec<(String, String, String, CommitStatus)>>,
         thread_inventory_unavailable: bool,
         thread_reopened_after_resolution: bool,
@@ -1989,6 +2004,25 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             })
         }
 
+        async fn dismiss_review(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _number: u64,
+            review_id: u64,
+            _message: &str,
+        ) -> Result<(), ar_forge::HostError> {
+            assert!(self.review_requests.lock().unwrap().is_empty());
+            self.dismissals.lock().unwrap().push(review_id);
+            if self.stale_request == Some(StaleRequest::ResponseLost) {
+                return Err(ar_forge::HostError::new("response lost after dismissal"));
+            }
+            if self.stale_request == Some(StaleRequest::Refused) {
+                return Err(ar_forge::HostError::refused_dismissal("dismissal refused"));
+            }
+            Ok(())
+        }
+
         async fn get_compare_diff(
             &self,
             owner: &str,
@@ -2056,9 +2090,13 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             pr_number: u64,
         ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
+            use core::mem::take;
             let mut fetches = self.pr_fetches.lock().unwrap();
             *fetches = fetches.saturating_add(1);
             drop(fetches);
+            if take(&mut *self.fail_next_guard.lock().unwrap()) {
+                return Err(ar_forge::HostError::new("snapshot unavailable"));
+            }
             if let Some(message) = self.pr_fetch_error.as_ref() {
                 return Err(ar_forge::HostError::new(message.clone()));
             }
@@ -2140,7 +2178,47 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             _repo: &str,
             _pr_number: u64,
         ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
-            Ok(Vec::new())
+            if self.stale_request.is_none() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![ar_forge::PullReviewSummary {
+                body: String::new(),
+                comments_count: Some(0),
+                dismissed: false,
+                id: 22,
+                state: "REQUEST_CHANGES".to_owned(),
+                user: ar_forge::PrReviewCommentUser {
+                    is_bot: true,
+                    login: "review-bot".to_owned(),
+                },
+            }])
+        }
+
+        async fn list_pull_reviews_for_update(
+            &self,
+            owner: &str,
+            repo: &str,
+            pr_number: u64,
+        ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+            use core::mem::replace;
+            // Trigger changes at publication, after the initial inventory.
+            if !replace(&mut *self.inventory_seen.lock().unwrap(), true) {
+                return self.list_pull_reviews(owner, repo, pr_number).await;
+            }
+            match self.stale_request {
+                Some(StaleRequest::Incomplete) => {
+                    return Err(ar_forge::HostError::new("inventory incomplete"))
+                }
+                Some(StaleRequest::GuardFailure) => *self.fail_next_guard.lock().unwrap() = true,
+                Some(StaleRequest::ChangedHead) => self.set_pr_head_sha("changed"),
+                Some(StaleRequest::ChangedRequest) => {
+                    let mut reviews = self.list_pull_reviews(owner, repo, pr_number).await?;
+                    reviews[0].id = 23;
+                    return Ok(reviews);
+                }
+                _ => {}
+            }
+            self.list_pull_reviews(owner, repo, pr_number).await
         }
 
         async fn post_commit_status(
@@ -2667,7 +2745,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if resolves {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2777,7 +2855,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if confirmed_revert && !reopened {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2820,6 +2898,36 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
     #[tokio::test]
     async fn posted_review_does_not_approve_when_thread_inventory_is_unavailable() {
         assert_unconfirmed_thread_blocks_approval(true).await;
+    }
+
+    #[tokio::test]
+    async fn dispatched_shadow_review_only_clears_after_a_refused_dismissal() {
+        use ar_forge::ReviewEvent::{Approved, Comment};
+        for (request, dismissed, event) in [
+            (StaleRequest::Dismissible, vec![22], Some(Comment)),
+            (StaleRequest::Refused, vec![22], Some(Approved)),
+            (StaleRequest::ResponseLost, vec![22], Some(Comment)),
+            (StaleRequest::Incomplete, vec![], Some(Comment)),
+            (StaleRequest::GuardFailure, vec![], Some(Comment)),
+            (StaleRequest::ChangedHead, vec![], None),
+            (StaleRequest::ChangedRequest, vec![], Some(Comment)),
+        ] {
+            let host = Arc::new(RecordingReviewHost {
+                stale_request: Some(request),
+                ..RecordingReviewHost::default()
+            });
+            let dispatcher = InlineDispatcher::new_with_host(
+                Arc::<RecordingReviewHost>::clone(&host),
+                Arc::new(router_with(Arc::new(CannedProvider::new(vec![])))),
+            );
+            dispatcher.dispatch(job_at("head")).await;
+            let reviews = host.review_requests.lock().unwrap();
+            assert_eq!(
+                reviews.first().map(|review| &review.3.event),
+                event.as_ref()
+            );
+            assert_eq!(*host.dismissals.lock().unwrap(), dismissed);
+        }
     }
 
     #[tokio::test]
@@ -2919,7 +3027,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
             } else {
                 assert_eq!(*resolved, ["thread-1"]);
-                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
             }
         }
     }
@@ -2951,7 +3059,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
         assert_eq!(
             host.review_requests.lock().unwrap()[0].3.event,
-            ar_forge::ReviewEvent::Approved
+            ar_forge::ReviewEvent::Comment
         );
     }
 
@@ -3006,7 +3114,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if reopened {
                 ar_forge::ReviewEvent::RequestChanges
             } else {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             }
         );
         assert_eq!(reviews[0].3.comments.len(), 0);
@@ -3144,7 +3252,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("Base branch capacity is zero"));
     }
@@ -3177,7 +3285,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("capacity is zero"));
     }
@@ -3236,7 +3344,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
-        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
     }
 
     #[tokio::test]
@@ -3830,7 +3938,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let prompt = recorded.expect("review prompt");
         assert!(prompt.contains("pub fn new()"), "{prompt}");
         assert!(!prompt.contains("enabled: false"), "{prompt}");
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         posted
     }
 
@@ -3845,7 +3953,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert!(posted.body.contains(
             "Merge recommendation: Needs human review \u{2014} critical path `.auto_review.yaml`"
         ));
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.body.contains("Repository config changed"));
         assert!(posted.body.contains("enablde"), "{}", posted.body);
     }
@@ -5028,7 +5136,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .expect("both same-head reviews must publish");
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[1].3.event, ReviewEvent::RequestChanges);
-        assert_eq!(reviews[2].3.event, ReviewEvent::Approved);
+        assert_eq!(reviews[2].3.event, ReviewEvent::Comment);
         let seen = provider.seen.lock().unwrap();
         let prompt = &seen.last().unwrap().messages;
         assert!(prompt

@@ -87,8 +87,12 @@ pub enum Error {
     Api { status: u16, body: String },
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("API error {status}: {body} [incomplete response]")]
+    IncompleteResponse { status: u16, body: String },
     #[error("invalid base URL: {0}")]
     InvalidBaseUrl(String),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -1052,7 +1056,22 @@ impl ar_forge::ReviewHost for Client {
         json_status(self.http.post(url), &Dismiss { message })
             .await
             .map(|_| ())
-            .map_err(|error| host_error(&error))
+            .map_err(|error| {
+                #[derive(serde::Deserialize)]
+                struct Denial {
+                    message: String,
+                }
+                if let Error::Api { status: 403, body } = error {
+                    let denied = serde_json::from_str::<Denial>(&body)
+                        .is_ok_and(|reason| reason.message == "Must be repo admin");
+                    let detail = format!("API error 403: {body}");
+                    if denied {
+                        return ar_forge::HostError::refused_dismissal(detail);
+                    }
+                    return ar_forge::HostError::new(detail);
+                }
+                host_error(&error)
+            })
     }
 
     #[inline]
@@ -1388,21 +1407,39 @@ where
     let status = resp.status();
     if !status.is_success() {
         let total = resp.content_length().and_then(|n| usize::try_from(n).ok());
-        // Preserve the refusal even if the server interrupts the response.
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (resp.headers().contains_key("retry-after")
+                || resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
+        // Keep the status for diagnostics, but a partial JSON prefix
+        // cannot establish why a dismissal was denied.
         let mut prefix = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
+        let complete = loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
             let remaining = ERROR_BODY_LIMIT
                 .saturating_add(1)
                 .saturating_sub(prefix.len());
             prefix.extend(chunk.iter().take(remaining));
             if prefix.len() > ERROR_BODY_LIMIT {
-                break;
+                break false;
             }
+        };
+        let body = cap_error_prefix(&String::from_utf8_lossy(&prefix), total);
+        let code = status.as_u16();
+        if code == 403 && !complete {
+            return Err(Error::IncompleteResponse { status: code, body });
         }
-        return Err(Error::Api {
-            status: status.as_u16(),
-            body: cap_error_prefix(&String::from_utf8_lossy(&prefix), total),
-        });
+        return Err(Error::Api { status: code, body });
     }
     Ok(status)
 }
@@ -1782,6 +1819,21 @@ mod tests {
             .dismiss_review("o", "r", 7, 43, "fixed")
             .await
             .expect_err("expected 403");
+        assert!(!err.dismissal_refused());
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/o/r/pulls/7/reviews/44/dismissals"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"message": "Must be repo admin"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let denial = host
+            .dismiss_review("o", "r", 7, 44, "fixed")
+            .await
+            .expect_err("permission denial");
+        assert!(denial.dismissal_refused());
         assert!(err.message().contains("403"));
         assert!(err.message().contains("[+3976 bytes]"));
         assert!(err.message().len() < 1200);
@@ -1792,7 +1844,7 @@ mod tests {
         clippy::expect_used,
         reason = "local HTTP fixture and expected refusal"
     )]
-    async fn dismiss_review_keeps_interrupted_refusal() {
+    async fn dismiss_review_does_not_infer_refusal_from_interrupted_body() {
         use ar_forge::ReviewHost as _;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         use tokio::net::TcpListener;
@@ -1808,16 +1860,18 @@ mod tests {
             BufReader::new(&mut stream)
                 .read_until(b'}', &mut request)
                 .await?;
+            // A recognized denial can parse before the full HTTP body arrives.
             stream
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\ndenied")
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n{\"message\":\"Must be repo admin\"}")
                 .await
         };
         let (written, result) =
             tokio::join!(serve, client.dismiss_review("o", "r", 7, 42, "fixed"));
         written.expect("write");
         let refusal = result.expect_err("refusal");
+        assert!(!refusal.dismissal_refused());
         assert!(refusal.message().contains("403"));
-        assert!(refusal.message().contains("denied"));
+        assert!(refusal.message().contains("Must be repo admin"));
     }
 
     #[tokio::test]

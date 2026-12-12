@@ -93,6 +93,8 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("incomplete GitHub check or status listing")]
     IncompleteChecks,
+    #[error("API error {status}: {body} [incomplete response]")]
+    IncompleteResponse { status: u16, body: String },
     #[error("repository does not match the invocation's GitHub App installation scope")]
     InstallationRepositoryMismatch,
     #[error("invalid base URL: {0}")]
@@ -105,6 +107,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("JWT error: {0}")]
     Jwt(#[from] JwtError),
+    #[error("API error 403: rate limited")]
+    RateLimited,
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
     #[error("URL build error: {0}")]
@@ -280,7 +284,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
                 &self.installation_token,
             )
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(dismissal_error)
     }
 
     #[inline]
@@ -1800,21 +1804,44 @@ impl Client {
             return Ok(());
         }
 
-        // Keep the HTTP refusal even if the proxy cuts its response short.
-        // One extra byte tells cap_for_error whether to mark truncation.
+        // A throttled request can also be reported as Forbidden.
+        if status.as_u16() == 403
+            && (response.headers().contains_key("retry-after")
+                || response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value == "0"))
+        {
+            return Err(Error::RateLimited);
+        }
+        // Keep the status for diagnostics, but a partial JSON prefix
+        // cannot establish why a dismissal was denied.
         let mut prefix = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
+        let complete = loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break true,
+                Err(_) => break false,
+            };
             let remaining = ERROR_BODY_LIMIT
                 .saturating_add(1)
                 .saturating_sub(prefix.len());
             prefix.extend(chunk.iter().take(remaining));
             if prefix.len() > ERROR_BODY_LIMIT {
-                break;
+                break false;
             }
+        };
+        let detail = cap_for_error(&String::from_utf8_lossy(&prefix));
+        let code = status.as_u16();
+        if code == 403 && !complete {
+            return Err(Error::IncompleteResponse {
+                status: code,
+                body: detail,
+            });
         }
         Err(Error::Api {
-            status: status.as_u16(),
-            body: cap_for_error(&String::from_utf8_lossy(&prefix)),
+            status: code,
+            body: detail,
         })
     }
 }
@@ -2278,6 +2305,29 @@ fn fold_inline_comments_into_body(request: &ar_forge::CreateReviewRequest) -> St
 /// keeping its `Display` text as the message.
 fn host_error(error: &Error) -> ar_forge::HostError {
     ar_forge::HostError::new(error.to_string())
+}
+
+/// A failed write does not by itself imply refusal.
+fn dismissal_error(error: Error) -> ar_forge::HostError {
+    #[derive(serde::Deserialize)]
+    struct Denial {
+        message: String,
+    }
+    if let Error::Api { status: 403, body } = error {
+        let denied = serde_json::from_str::<Denial>(&body).is_ok_and(|reason| {
+            matches!(
+                reason.message.as_str(),
+                "Resource not accessible by integration"
+                    | "Resource not accessible by personal access token"
+            )
+        });
+        let message = format!("API error 403: {body}");
+        if denied {
+            return ar_forge::HostError::refused_dismissal(message);
+        }
+        return ar_forge::HostError::new(message);
+    }
+    host_error(&error)
 }
 
 /// Whether `error` is GitHub refusing a diff media type because the diff is

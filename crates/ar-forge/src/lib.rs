@@ -9,9 +9,18 @@ use serde::{Deserialize, Serialize};
 pub struct HostError {
     /// Human-readable failure description, rendered by `Display`.
     message: String,
+    /// Only a confirmed permission refusal can authorize a clearing approval.
+    refused: bool,
 }
 
 impl HostError {
+    /// Whether the host explicitly refused to dismiss the request.
+    #[must_use = "an unknown outcome cannot authorize a clearing approval"]
+    #[inline]
+    pub fn dismissal_refused(&self) -> bool {
+        self.refused
+    }
+
     #[must_use = "reading the message has no side effect"]
     #[inline]
     pub fn message(&self) -> &str {
@@ -22,6 +31,16 @@ impl HostError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            refused: false,
+        }
+    }
+
+    /// Use only for a complete response explicitly denying permission to dismiss.
+    #[inline]
+    pub fn refused_dismissal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: true,
         }
     }
 }

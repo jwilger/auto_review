@@ -11,7 +11,7 @@ use ar_review::output_to_review_request;
     clippy::tests_outside_test_module,
     reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
 )]
-fn clean_review_output_posts_approval() {
+fn clean_review_output_defaults_to_comment() {
     let output = ReviewOutput {
         summary: "lgtm".into(),
         walkthrough: String::new(),
@@ -21,7 +21,7 @@ fn clean_review_output_posts_approval() {
 
     let request = output_to_review_request(&output, "deadbeef");
 
-    assert_eq!(request.event, ReviewEvent::Approved);
+    assert_eq!(request.event, ReviewEvent::Comment);
     assert_eq!(request.commit_id, "deadbeef");
     assert!(request.comments.is_empty());
 }

@@ -8,8 +8,8 @@
 //! reuse it until shortly before expiry.
 
 use crate::{
-    complete_review_inventory, host_error, resolve_bot_login, with_clone_credentials, Client,
-    Error, InstallationTokenRequest, Permission, IDENTITY_TIMEOUT,
+    complete_review_inventory, dismissal_error, host_error, resolve_bot_login,
+    with_clone_credentials, Client, Error, InstallationTokenRequest, Permission, IDENTITY_TIMEOUT,
 };
 use ar_forge::{CommitStatus, CommitStatusState};
 use async_trait::async_trait;
@@ -363,7 +363,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         self.client
             .dismiss_review(owner, repo, pr_number, review_id, message, &token)
             .await
-            .map_err(|error| host_error(&error))
+            .map_err(dismissal_error)
     }
 
     #[inline]

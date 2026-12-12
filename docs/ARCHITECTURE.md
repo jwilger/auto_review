@@ -316,6 +316,15 @@ the binary-first, fail-closed embedded-OCI posture rather than expanding
 bare-process gateway operation or reintroducing project-published image release
 obligations.
 
+## Automatic approval
+
+The shared dispatcher supplies the base-branch approval policy to
+`ar-review` for gateway, CLI and AgentCore jobs. Mapping derives blockers
+and the merge recommendation. The pipeline applies the mode before review
+submission, including dismissal of stale change requests via `ReviewHost`.
+[ADR-0030](./ADR-0030-opt-in-automatic-approval.md) explains the shadow
+default and the exception for clearing a refused dismissal.
+
 ## ADR event stream
 
 Architecture decisions are recorded as ADR events under `docs/ADR-*.md`.

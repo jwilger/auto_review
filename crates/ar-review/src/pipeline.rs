@@ -2,14 +2,15 @@
 //! changed files, run the host-free review core, add PR metadata checks and
 //! the usage footer, and post the review.
 
-use crate::approval::{ApprovalInputs, ApprovalPolicy};
+use crate::approval::{ApprovalInputs, ApprovalPolicy, MergeRecommendation, Mode};
 use crate::config::PrMetadataCheck;
 use crate::config_advisory::render_config_advisory;
 use crate::diff::{cap_diff, DEFAULT_MAX_DIFF_BYTES};
 use crate::error::ReviewError;
 use crate::host::ReviewHost;
 use crate::ignored::{filter_changed_files, withhold_and_filter_diff_paths};
-use crate::mapping::{finding_to_comment, map_review_with_evidence};
+use crate::mapping::{finding_to_comment, map_review_with_evidence, render_body};
+use crate::outstanding::{latest_bot_review, try_dismiss, DismissFailure};
 use crate::override_marker::{
     body_has_section, strip_body_section, strip_title_marker, title_has_marker,
 };
@@ -20,7 +21,7 @@ use crate::trusted_files::BaseRef;
 use crate::workspace::PreparedWorkspace;
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
-use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, ReviewEvent};
+use ar_forge::{ChangedFile, CreateReviewRequest, PrReviewComment, PullReviewSummary, ReviewEvent};
 use ar_llm::pricing::{default_openai_price_table, load_openai_price_table};
 use ar_llm::{CompleteRequest, Message, ModelTier, ResponseFormat, Router as LlmRouter};
 use ar_prompts::{
@@ -658,9 +659,13 @@ async fn load_prior_pr_discussion(
     owner: &str,
     repo: &str,
     pr_number: u64,
+    reviews: &[PullReviewSummary],
 ) -> Result<Vec<PrReviewComment>, ReviewError> {
     let mut comments = host.list_pr_review_comments(owner, repo, pr_number).await?;
-    for review in host.list_pull_reviews(owner, repo, pr_number).await? {
+    for review in reviews {
+        if review.comments_count == Some(0) {
+            continue;
+        }
         comments.extend(
             host.list_pull_review_comments(owner, repo, pr_number, review.id)
                 .await?,
@@ -764,12 +769,12 @@ fn metadata_failure_blocks(args: &ReviewArgs<'_>, validation: &PrMetadataValidat
 }
 
 /// Reverse a prior human-override marker once the PR passes cleanly. If this
-/// review approves with no outstanding blocking findings and the PR still
+/// review has no outstanding blocking findings and the PR still
 /// carries the override marker (title prefix and/or body section), strip it
 /// so a later merge commit no longer advertises an override that no longer
 /// applies. Best-effort: a failed edit must not fail the review.
-async fn strip_override_marker_after_clean_approval(args: &ReviewArgs<'_>, event: &ReviewEvent) {
-    if *event != ReviewEvent::Approved
+async fn strip_override_marker_after_clean_review(args: &ReviewArgs<'_>, event: &ReviewEvent) {
+    if *event == ReviewEvent::RequestChanges
         || !(title_has_marker(args.pr_title) || body_has_section(args.pr_body))
     {
         return;
@@ -787,7 +792,7 @@ async fn strip_override_marker_after_clean_approval(args: &ReviewArgs<'_>, event
         )
         .await
     {
-        tracing::warn!(%error, "failed to strip override marker after clean approval");
+        tracing::warn!(%error, "failed to strip override marker after clean review");
     }
 }
 
@@ -804,9 +809,31 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
-async fn prior_discussion(args: &ReviewArgs<'_>) -> String {
-    let comments = match load_prior_pr_discussion(args.host, args.owner, args.repo, args.pr_number)
+async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>) {
+    let (reviews, complete) = match args
+        .host
+        .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
         .await
+    {
+        Ok(reviews) => (reviews, true),
+        Err(error) => {
+            tracing::warn!(%error, "incomplete review history; skipping stale review dismissal");
+            let reviews = args
+                .host
+                .list_pull_reviews(args.owner, args.repo, args.pr_number)
+                .await
+                .unwrap_or_default();
+            (reviews, false)
+        }
+    };
+    let comments = match load_prior_pr_discussion(
+        args.host,
+        args.owner,
+        args.repo,
+        args.pr_number,
+        &reviews,
+    )
+    .await
     {
         Ok(comments) => comments,
         Err(err) => {
@@ -814,7 +841,11 @@ async fn prior_discussion(args: &ReviewArgs<'_>) -> String {
             Vec::new()
         }
     };
-    render_prior_pr_discussion(&comments)
+    let prior = latest_bot_review(reviews, bot)
+        .filter(|_| complete)
+        .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
+        .map(|review| review.id);
+    (render_prior_pr_discussion(&comments), prior)
 }
 
 /// Append the cost footer to `body` unless `AR_REVIEW_COST_FOOTER`
@@ -928,6 +959,88 @@ pub async fn review_pull_request_with_increment(
     review_pull_request_with_workspace(args, increment, None).await
 }
 
+/// Keep blocking events intact. Only trusted policy can promote a comment.
+async fn apply_approval(
+    args: &ReviewArgs<'_>,
+    reviewer: (&str, Option<u64>),
+    mode: Mode,
+    recommendation: MergeRecommendation,
+    request: &mut CreateReviewRequest,
+) {
+    if request.event != ReviewEvent::Comment {
+        return;
+    }
+    let after_verdict = request.body.find('\n').unwrap_or(request.body.len());
+    match (mode, recommendation) {
+        (Mode::On, MergeRecommendation::Ready) => {
+            request.event = ReviewEvent::Approved;
+            request.body = request.body.replacen("**Comment**", "**Approved**", 1);
+            return;
+        }
+        (Mode::Shadow, MergeRecommendation::Ready) => {
+            request
+                .body
+                .insert_str(after_verdict, "\n\nWould have approved (shadow mode)");
+        }
+        (Mode::Shadow, MergeRecommendation::NeedsHumanReview(reasons)) => {
+            request.body.insert_str(
+                after_verdict,
+                &format!("\n\nWould not approve: {}", reasons.join(", ")),
+            );
+        }
+        _ => {}
+    }
+
+    let (bot, Some(review_id)) = reviewer else {
+        return;
+    };
+    let dismissal = try_dismiss(
+        args.host,
+        args.owner,
+        args.repo,
+        args.pr_number,
+        review_id,
+        args.head_sha,
+    )
+    .await;
+    let author = args.author_login.trim();
+    if matches!(dismissal, Err(DismissFailure::Refused(_)))
+        && mode != Mode::Off
+        && args.approval.is_ok()
+        && !author.is_empty()
+        && !author.eq_ignore_ascii_case(bot.trim())
+    {
+        tracing::warn!(
+            pr = args.pr_number,
+            review_id,
+            "dismissal refused, posting a clearing approval"
+        );
+        request.event = ReviewEvent::Approved;
+        request.body = request
+            .body
+            .replacen("**Comment**", "**Clearing approval**", 1);
+        request.body.insert_str(0, "**This approval only clears the earlier change request and is not a merge-readiness approval.**\n\n");
+    }
+}
+
+/// Collect the same eligibility evidence for all posting modes.
+async fn approval_inputs<'review>(
+    args: &'review ReviewArgs<'_>,
+    changed_files: &'review [ChangedFile],
+    bot_login: &'review str,
+    increment: Option<&'review str>,
+    policy: &ApprovalPolicy,
+) -> ApprovalInputs<'review> {
+    ApprovalInputs {
+        flags: approval_flags(args, changed_files.len(), policy).await,
+        author_login: args.author_login,
+        bot_login,
+        changed_files,
+        increment,
+        ..ApprovalInputs::default()
+    }
+}
+
 /// Identify missing evidence that prevents a confident recommendation.
 async fn approval_flags(
     args: &ReviewArgs<'_>,
@@ -980,7 +1093,9 @@ pub async fn review_pull_request_with_workspace(
     let (diff, withheld_paths, pruned_increment) =
         prepare_diffs(&raw_diff, increment, args.ignored_paths);
     let repo_full = format!("{}/{}", args.owner, args.repo);
-    let prior_discussion = prior_discussion(&args).await;
+    // Snapshot before model calls. A newer decision must survive this review.
+    let bot_login = args.host.bot_login().await.unwrap_or_default();
+    let (prior_discussion, prior) = prior_discussion(&args, &bot_login).await;
     let fence_nonce = fence_nonce(args.head_sha, process_nonce_salt());
     let draft = run_review_core_with_increment(
         ReviewCoreArgs {
@@ -1020,19 +1135,10 @@ pub async fn review_pull_request_with_workspace(
         workspace,
     )
     .await;
-    let bot_login = args.host.bot_login().await.unwrap_or_default();
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
-    let flags = approval_flags(&args, changed_files.len(), policy).await;
-    let inputs = ApprovalInputs {
-        flags,
-        author_login: args.author_login,
-        bot_login: &bot_login,
-        changed_files: &changed_files,
-        increment,
-        ..ApprovalInputs::default()
-    };
-    let mut req = map_review_with_evidence(
+    let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
+    let (mut req, recommendation) = map_review_with_evidence(
         &output,
         args.head_sha,
         metadata_blocker.is_some(),
@@ -1041,6 +1147,15 @@ pub async fn review_pull_request_with_workspace(
         withheld_paths,
         (&config_advisory, inputs, policy),
     );
+    apply_approval(
+        &args,
+        (&bot_login, prior),
+        policy.mode,
+        recommendation,
+        &mut req,
+    )
+    .await;
+    req.body = render_body(&output, req.body);
     record_comparison(&args, workspace, &mut req);
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
@@ -1051,7 +1166,7 @@ pub async fn review_pull_request_with_workspace(
         .host
         .create_review(args.owner, args.repo, args.pr_number, &req)
         .await?;
-    strip_override_marker_after_clean_approval(&args, &req.event).await;
+    strip_override_marker_after_clean_review(&args, &req.event).await;
 
     Ok(ReviewOutcome {
         findings_count: output.findings.len(),
@@ -1597,7 +1712,7 @@ mod tests {
                 "counts={counts} body={}",
                 posted.body
             );
-            assert_eq!(posted.event, ReviewEvent::Approved);
+            assert_eq!(posted.event, ReviewEvent::Comment);
         }
     }
 
@@ -1621,7 +1736,7 @@ mod tests {
                     "{}",
                     posted.body
                 );
-                assert_eq!(posted.event, ReviewEvent::Approved);
+                assert_eq!(posted.event, ReviewEvent::Comment);
             }
         }
     }
@@ -1632,7 +1747,7 @@ mod tests {
         assert!(posted
             .body
             .contains("Needs human review \u{2014} incomplete file list"));
-        assert_eq!(posted.event, ReviewEvent::Approved);
+        assert_eq!(posted.event, ReviewEvent::Comment);
     }
 
     #[tokio::test]
@@ -1645,7 +1760,7 @@ mod tests {
         assert!(posted
             .body
             .contains("Needs human review \u{2014} incomplete incremental diff"));
-        assert_eq!(posted.event, ReviewEvent::Approved);
+        assert_eq!(posted.event, ReviewEvent::Comment);
     }
 
     #[tokio::test]
@@ -1774,7 +1889,7 @@ mod tests {
         );
         let posted = host.posted_reviews.into_inner().expect("recorded reviews");
         let review = posted.first().expect("one review posted");
-        assert_eq!(review.event, ReviewEvent::Approved);
+        assert_eq!(review.event, ReviewEvent::Comment);
         assert!(review
             .body
             .contains("Please confirm that no secrets are committed."));
@@ -1837,8 +1952,8 @@ mod tests {
 
         let posted = host.posted_reviews.into_inner().expect("recorded reviews");
         let review = posted.first().expect("one review posted");
-        assert_eq!(review.event, ReviewEvent::Approved);
-        assert!(review.body.starts_with("**Approved**"));
+        assert_eq!(review.event, ReviewEvent::Comment);
+        assert!(review.body.starts_with("**Comment**"));
         assert!(
             review.body.len() <= 32 * 1024,
             "review body exceeded 32 KiB: {} bytes",
@@ -3620,7 +3735,7 @@ mod tests {
         clippy::expect_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line with the labelled message"
     )]
-    async fn clean_approval_strips_a_prior_override_marker_from_the_pr() {
+    async fn non_blocking_comment_strips_a_prior_override_marker_from_the_pr() {
         // A PR previously force-approved (marked) now passes cleanly: the
         // pipeline must strip the override marker from the title/body via PATCH
         // so the marker no longer rides into the merge commit.
@@ -3663,7 +3778,7 @@ mod tests {
         let reasoning = Arc::new(CannedProvider::new(vec![
             r#"{"summary":"clean now","findings":[]}"#,
         ]));
-        // No Cheap tier -> no metadata validation -> clean approval.
+        // No Cheap tier -> no metadata validation -> non-blocking review.
         let llm = Router::new().with(ModelTier::Reasoning, reasoning);
 
         let marked_title = crate::override_marker::apply_title_marker("fix: handle empty input");
@@ -3706,7 +3821,7 @@ mod tests {
         let patch = received
             .iter()
             .find(|request| request.method.as_str() == "PATCH")
-            .expect("clean approval must PATCH to strip the marker");
+            .expect("non-blocking review must PATCH to strip the marker");
         let patch_body: serde_json::Value =
             serde_json::from_slice(&patch.body).expect("patch json");
         assert_eq!(
@@ -3741,7 +3856,7 @@ mod tests {
         clippy::min_ident_chars,
         reason = "short bindings are read by this test's assertions; renaming them would edit those assertions"
     )]
-    async fn clean_approval_without_a_marker_does_not_patch_the_pr() {
+    async fn non_blocking_comment_without_a_marker_does_not_patch_the_pr() {
         let server = MockServer::start().await;
         mount_empty_owned_thread_inventory(&server, 12).await;
         Mock::given(method("GET"))

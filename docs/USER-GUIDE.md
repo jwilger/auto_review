@@ -31,9 +31,16 @@ controls whether its review is required for merge.
 
 ## Merge recommendation
 
-Each review includes a recommendation alongside the verdict. The recommendation
-is advisory. It leaves the review event and your merge requirements unchanged,
-so an approved PR can still need a human review.
+Each review includes a recommendation alongside the verdict. Set
+`approval.mode` on the base branch to choose how the bot uses it.
+
+- `shadow` (default) comments with “Would have approved (shadow mode)” or
+  “Would not approve” and the reason.
+- `on` approves a **Ready** review and comments when human review is needed.
+- `off` comments and never approves automatically.
+
+All modes request changes for blocking findings, a failed metadata check
+or unresolved blocking threads. The recommendation explains the decision.
 
 - **Changes requested** means at least one Error finding survived filtering.
 - **Needs human review** gives the first reason to pause. The bot checks
@@ -206,7 +213,7 @@ acceptable for this PR. The bot asks for a substantive reason if you omit it.
 It records that reason in the approving review and adds an `[override-approved]`
 marker and an "Approval override" section to the PR title and body so the reason
 carries into the squash commit. If a later push fixes the findings and the bot
-approves cleanly, it removes the marker automatically.
+finds no remaining blockers, it removes the marker automatically.
 
 There's no "this comment is wrong" button. The right escalation is
 a guideline (durable), an authorized override (per-PR, recorded), or a reply.
@@ -330,15 +337,29 @@ In practice:
   The visible text is otherwise kept as written, up to the existing size
   cap.
 
-## What the bot can't do
+## What the bot writes
+
+On Forgejo and GitHub, the bot posts reviews (Approve, Request changes or
+Comment), inline comments and commit statuses. It can reply in discussions,
+resolve its own addressed threads and edit the PR title and body to add or
+remove override markers. Chat approvals have a separate allowlist.
+
+Before commenting on a non-blocking review, the bot tries to dismiss its
+own latest outstanding change request. If the host refuses dismissal, `shadow` and
+`on` can post a labeled **clearing approval** instead. This only clears
+the old block. The host can still count it toward branch protection, even
+when the bot recommends human review. The automatic reviewer never approves
+its own PRs. In `off`, a failed dismissal can leave the old block in place.
+
+## Review limits
+
+The bot cannot
 
 - **Run code.** The review runtime no longer executes bundled
   linters or repo-controlled tool configuration. Deterministic
   linters/tests/builds should run in CI before `auto_review` is
   triggered. Findings come from semantic LLM review plus verifier
   checks against the diff and read-only workspace context.
-- **Merge or approve.** No write capability beyond posting reviews
-  and inline comments.
 - **Read credential-like files.** Review and chat replace diff contents
   for credential-like paths such as `.env` and private keys with
   `[contents withheld: credential-like path]`. This applies on Forgejo and
