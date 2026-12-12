@@ -431,7 +431,7 @@ to inject prompt-fragments that future reviews retrieve, or rely on reviewed
 source snippets being persisted in the vector/RAG store. A commenter on a PR in
 one repository could also try to plant a learning that is retrieved into another
 repository's reviews, or `forget` another repository's learning by id.
-_Mitigation:_ Chat commands only reach the handler through signature-verified
+_Mitigation:_ The gateway handles chat through signature-verified
 webhooks or the bot's own poller, for PRs in repositories where the bot is
 installed. There is no collaborator gate: anyone who can comment on such a PR
 can invoke `remember` and `forget`. Every new learning stores its repository
@@ -457,6 +457,16 @@ repository A is never returned when reviewing repository B; and the ar-chat
 red-team test in `crates/ar-chat/tests/`, showing `forget <id>` on a
 repository-B PR for a repository-A learning is refused and the learning
 remains.
+
+Finding feedback is a separate durable write. Anyone who can comment can
+influence outcomes. A guessed marker must match a finding on the same
+provider, owner, repository and PR. Missing or ambiguous references cannot
+write. The handler records the actor login, PR author status, source comment
+ID and up to 500 characters of untrusted reason text. AgentCore checks the
+ID and body against host comments on the PR to identify the actor. PR author
+feedback takes precedence. Feedback never becomes a learning through this
+command. The red-team test `feedback_only_changes_the_referenced_finding_on_this_pr`
+in `crates/ar-chat/src/handler.rs` exercises foreign PR and repository IDs.
 
 The symbol vector cache uses `(repo, path, name, line_start)` as its key, with
 the same lowercased `owner/repo` scope. Lookup, replacement, and similarity

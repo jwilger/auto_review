@@ -278,12 +278,18 @@ impl ChatPoller {
         let reply_to = owned_root.or_else(|| inline.then(|| thread_root_id(roots, comment)));
         let id = comment.id;
         let handler = ChatHandler {
+            findings: self
+                .automatic_admission
+                .as_ref()
+                .and_then(|state| state.findings.as_deref()),
             host: self.forgejo.as_ref(),
             llm: &self.llm,
             learnings: self.learnings.as_ref(),
             dispatcher: Some(Arc::clone(&self.dispatcher)),
         };
         let ctx = ChatContext {
+            source_comment_id: Some(id),
+            pr_author_login: None,
             owner: &key.owner,
             repo: &key.repo,
             issue_number: key.pr_number,

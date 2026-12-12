@@ -13,12 +13,25 @@ pub enum EvaluationSource {
 }
 
 /// Supported feedback replies.
-#[derive(Clone, Copy, Debug, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "snake_case")]
 pub enum FeedbackVerb {
     Addressed,
     Incorrect,
     Wontfix,
+}
+
+impl FeedbackVerb {
+    /// Canonical chat spelling and stored value.
+    #[inline]
+    #[must_use = "the spelling is returned without side effects"]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Addressed => "addressed",
+            Self::Incorrect => "incorrect",
+            Self::Wontfix => "wontfix",
+        }
+    }
 }
 
 /// Automated verdicts. Human dismissals require a feedback record.

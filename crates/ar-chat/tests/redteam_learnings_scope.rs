@@ -19,6 +19,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn ctx_in(owner: &'static str, repo: &'static str) -> ChatContext<'static> {
     ChatContext {
+        pr_author_login: None,
+        source_comment_id: None,
         owner,
         repo,
         issue_number: 7,
@@ -58,6 +60,7 @@ async fn forget(
     let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
     let llm = Router::new();
     let handler = ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings,

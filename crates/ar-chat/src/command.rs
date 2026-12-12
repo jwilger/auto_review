@@ -3,6 +3,8 @@
 //! The webhook handler in `ar-gateway` calls into here to decide what
 //! a user's comment is asking for. Pure function; no I/O.
 
+use ar_index::findings::FeedbackVerb;
+
 /// What a PR comment asks the bot to do.
 #[expect(
     clippy::module_name_repetitions,
@@ -24,6 +26,15 @@ pub enum ChatCommand {
     /// not fall through to free-form intent classification; the
     /// handler replies with a fixed notice and makes no LLM call.
     DocstringRetired,
+    /// Explicit disposition of a finding on this pull request.
+    Feedback {
+        /// The eight hex digits displayed in the review.
+        finding_ref: Option<String>,
+        /// Optional explanation, limited to 500 characters.
+        reason: Option<String>,
+        /// Canonical disposition.
+        verb: FeedbackVerb,
+    },
     /// `@auto-review forget <id>` — drop a previously-remembered
     /// learning by its numeric id.
     Forget(u64),
@@ -69,10 +80,19 @@ pub enum ChatCommand {
 )]
 #[inline]
 #[must_use = "parsing has no side effects; the command is the only result"]
+#[expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "Only the feedback variant or selected field matters here"
+)]
 pub fn parse_chat_command(body: &str, bot_name: &str) -> ChatCommand {
     let mention = format!("@{bot_name}");
     let compatibility_mention = (bot_name == "auto-review").then_some("@auto_review");
     if let Some(correction) = parse_review_correction(body, &mention, compatibility_mention) {
+        if let Some(command @ ChatCommand::Feedback { .. }) =
+            correction.lines().next().map(classify)
+        {
+            return command;
+        }
         return ChatCommand::ReviewCorrection(correction);
     }
     for raw_line in body.lines() {
@@ -167,6 +187,20 @@ fn classify(rest: &str) -> ChatCommand {
     let head = iter.next().unwrap_or("").to_ascii_lowercase();
     let tail = iter.next().unwrap_or("").trim();
     match head.as_str() {
+        "addressed" => feedback(FeedbackVerb::Addressed, tail),
+        "incorrect" | "false-positive" | "fp" => feedback(FeedbackVerb::Incorrect, tail),
+        "wontfix" | "won't-fix" | "wont-fix" => feedback(FeedbackVerb::Wontfix, tail),
+        "won't"
+            if tail
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("fix")) =>
+        {
+            feedback(
+                FeedbackVerb::Wontfix,
+                tail.get(3..).unwrap_or_default().trim_start(),
+            )
+        }
         "remember" => {
             if tail.is_empty() {
                 ChatCommand::Help
@@ -184,6 +218,26 @@ fn classify(rest: &str) -> ChatCommand {
         "tests" | "test" | "unit-tests" | "scaffold-tests" => ChatCommand::TestScaffolds,
         "help" | "?" | "--help" | "-h" => ChatCommand::Help,
         _ => ChatCommand::Freeform(rest.to_owned()),
+    }
+}
+
+/// Only an exact marker in the argument position can select a finding.
+fn feedback(verb: FeedbackVerb, tail: &str) -> ChatCommand {
+    let (first, rest) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+    let finding_ref = first
+        .to_ascii_lowercase()
+        .strip_prefix("ar:")
+        .filter(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned);
+    let reason = if finding_ref.is_some() {
+        rest.trim()
+    } else {
+        tail
+    };
+    ChatCommand::Feedback {
+        verb,
+        finding_ref,
+        reason: (!reason.is_empty()).then(|| reason.chars().take(500).collect()),
     }
 }
 
@@ -445,5 +499,61 @@ mod tests {
             ChatCommand::Help,
             "keep @auto_review as a temporary compatibility alias while deployments transition"
         );
+    }
+
+    #[test]
+    fn explicit_feedback_is_never_a_question_or_correction() {
+        for (verb, aliases) in [
+            (FeedbackVerb::Addressed, &["addressed"][..]),
+            (
+                FeedbackVerb::Incorrect,
+                &["incorrect", "false-positive", "fp"][..],
+            ),
+            (
+                FeedbackVerb::Wontfix,
+                &["wontfix", "won't-fix", "wont-fix", "won't fix"][..],
+            ),
+        ] {
+            for alias in aliases {
+                for prefix in ["@auto_review ", "@auto-review wrote in #7\n> old\n"] {
+                    let body = format!("{prefix}{alias} ar:1234ABcd {}", "\u{e9}".repeat(501));
+                    assert_eq!(
+                        parse_chat_command(&body, "auto-review"),
+                        ChatCommand::Feedback {
+                            verb,
+                            finding_ref: Some("1234abcd".into()),
+                            reason: Some("\u{e9}".repeat(500)),
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "Only the feedback variant or selected field matters here"
+    )]
+    fn feedback_requires_an_exact_marker_to_select_a_finding() {
+        for tail in [
+            "",
+            "ar:abcdefg1",
+            "ar:1234567",
+            "ar:123456789",
+            "because ar:12345678",
+        ] {
+            assert!(matches!(
+                parse(&format!("@auto_review fp {tail}")),
+                ChatCommand::Feedback {
+                    finding_ref: None,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            parse("@auto_review won't fixture"),
+            ChatCommand::Freeform(_)
+        ));
     }
 }

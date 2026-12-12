@@ -432,6 +432,20 @@ async fn forgejo_webhook_admits_followup_independently_of_chat_claim() {
 }
 
 #[tokio::test]
+async fn signed_forgejo_feedback_lists_open_findings_without_classification() {
+    for poller_first in [false, true] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            "@auto-review incorrect",
+            &[],
+            "Open findings: none",
+            poller_first,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn signed_forgejo_re_review_dispatches_exactly_one_job() {
     for policy in [POLICY, "automatic_review:\n  forgejo_trigger: ci\n"] {
         assert_forgejo_chat_comment_jobs(
@@ -639,6 +653,9 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
 ) {
     let draft = Arc::new(AtomicBool::new(draft_allowed.is_some()));
     let mut fixture = Fixture::new(policy, "deadbeef", draft).await;
+    fixture.state.findings = Some(Arc::new(
+        ar_index::InMemoryFindingStore::new().await.unwrap(),
+    ));
     if draft_allowed.is_some() {
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))

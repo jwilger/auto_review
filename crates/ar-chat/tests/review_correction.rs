@@ -88,6 +88,8 @@ The title and body are adequate for this change; please accept them."
 
 fn ctx_with(commenter: &'static str) -> ChatContext<'static> {
     ChatContext {
+        pr_author_login: None,
+        source_comment_id: None,
         owner: "alice",
         repo: "widgets",
         issue_number: 42,
@@ -192,6 +194,7 @@ async fn assert_chat_approval_denied(
     }
 
     ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,
@@ -344,6 +347,7 @@ async fn directed_approval_with_unconfirmed_thread_state_does_not_approve() {
         .mount(&server)
         .await;
     ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,
@@ -399,6 +403,7 @@ async fn directed_approval_with_nothing_outstanding_approves_and_stores_learning
         .await;
 
     let handler = ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,
@@ -487,6 +492,7 @@ async fn metadata_override_by_authorized_user_with_reason_approves_and_stamps_ma
         .await;
 
     let handler = ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,
@@ -572,6 +578,7 @@ async fn override_by_unauthorized_user_declines_without_approving() {
         .await;
 
     let handler = ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,
@@ -641,6 +648,7 @@ async fn authorized_override_without_a_reason_asks_for_why_and_does_not_approve(
         .await;
 
     let handler = ChatHandler {
+        findings: None,
         host: &forgejo,
         llm: &llm,
         learnings: &learnings,

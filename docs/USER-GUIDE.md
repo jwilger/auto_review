@@ -148,6 +148,9 @@ in your Forgejo instance for the exact handle.
 | Command | What it does |
 |---------|--------------|
 | `@<bot> help` | List every available command. |
+| `@<bot> addressed ar:1234abcd` | Record that you fixed this finding. |
+| `@<bot> wontfix ar:1234abcd` | Record a deliberate trade-off. Also accepts `won't-fix`, `wont-fix` and `won't fix`. |
+| `@<bot> incorrect ar:1234abcd` | Flag a false positive. Also accepts `false-positive` and `fp`. |
 | `@<bot> re-review` | Re-run the full review against the current head SHA, even if it was already reviewed. |
 | `@<bot> remember <text>` | Save a guideline for this repository. It only affects reviews of this repository (see [Learnings are per repository](#learnings-are-per-repository)). Future semantic retrieval requires an embedding tier (`LLM_EMBEDDING_MODEL`); otherwise the entry is stored but not retrieved by similarity search. |
 | `@<bot> forget <id>` | Delete one of this repository's learnings. An id that belongs to another repository, or that does not exist, gets the same reply: "No learning with id N in this repository". The id is printed when `remember` stores the entry; operators can also audit ids with `auto-review learnings list`. |
@@ -155,6 +158,18 @@ in your Forgejo instance for the exact handle.
 | `@<bot> docstring` | Retired. Replies with a notice pointing to `autofix` or your own coding agent; no suggestions are generated. |
 | `@<bot> tests` | Suggest scaffolded test cases for added code. Requires the cheap-tier model. Comment-only, you apply. |
 | `@<bot> <freeform>` | Anything else is read for intent. A question is answered by the cheap-tier model; an approval request is handled as below; a request to re-review re-runs the review. If the cheap tier is not configured, it falls back to a free-form Q&A reply. |
+
+Use the eight hexadecimal digits from the finding on this PR. For example,
+`@auto_review fp ar:1234abcd the caller already checks this` records the
+first 500 characters of the optional reason. Omit the ID to list up to ten
+open findings. Missing, unknown and ambiguous IDs leave feedback unchanged.
+A repeat review can post the same finding again. Feedback applies to the
+latest posting. PR author feedback takes precedence over other comments.
+Feedback does not create a learning or resolve a host thread.
+
+AgentCore verifies the comment ID and body against the PR. Its findings
+live in memory by default. Set `AR_FINDINGS_DB` to a persistent SQLite file
+accessible to the runtime to keep reviews and feedback across restarts.
 
 You don't have to phrase things a particular way. The bot reads the intent of a
 comment addressed to it, so "no, that's fine for a release PR — please approve"
