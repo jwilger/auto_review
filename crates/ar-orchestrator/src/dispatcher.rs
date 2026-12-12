@@ -10,8 +10,8 @@ use ar_review::approval::ApprovalPolicy;
 use ar_review::{
     build_glob_set, build_review_context_with_store, is_valid_git_sha, load_repo_config_from_base,
     pr_is_skippable, prepare_workspace_from_clone_url, review_pull_request_with_workspace, BaseRef,
-    LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs, ReviewError,
-    VerifyMode, WorkspaceError,
+    FindingCategory, LocalDiff, MergeBaseUnavailable, PreparedWorkspace, RepoConfig, ReviewArgs,
+    ReviewError, VerifyMode, WorkspaceError,
 };
 use async_trait::async_trait;
 use core::future::{ready, Future};
@@ -88,9 +88,15 @@ pub enum ReviewObservation {
     /// severity-floor filter); high rates point at the reasoning
     /// model hallucinating.
     Succeeded {
+        /// Posted findings in [`FindingCategory::ALL`] order.
+        category_counts: [usize; FindingCategory::ALL.len()],
         duration: Duration,
+        errors: usize,
+        estimated_cost_usd: f64,
         findings_count: usize,
+        notes: usize,
         verifier_dropped: usize,
+        warnings: usize,
     },
 }
 
@@ -1108,6 +1114,17 @@ async fn run_review_input(
                 "review posted"
             );
             observe(ReviewObservation::Succeeded {
+                category_counts: FindingCategory::ALL.map(|category| {
+                    outcome
+                        .posted
+                        .iter()
+                        .filter(|finding| finding.category == category)
+                        .count()
+                }),
+                errors: outcome.errors,
+                estimated_cost_usd: outcome.estimated_total_cost_usd,
+                notes: outcome.notes,
+                warnings: outcome.warnings,
                 duration: started_at.elapsed(),
                 findings_count: outcome.findings_count,
                 verifier_dropped: outcome.verifier_dropped,
@@ -4981,6 +4998,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .expect("record previous SHA");
 
+        let observer = RecordingObserver::default();
         run_review_job(
             &forgejo,
             &llm,
@@ -4990,7 +5008,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Some(&findings),
             None,
             None,
-            None,
+            Some(&observer),
             ReviewJob {
                 owner: "o".into(),
                 repo: "r".into(),
@@ -5005,6 +5023,23 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await;
 
         assert_persisted_review(&db_path, head_sha).await;
+        assert_posted_observation(&observer);
+    }
+
+    fn assert_posted_observation(observer: &RecordingObserver) {
+        let expected = FindingCategory::ALL
+            .map(|category| usize::from(category == FindingCategory::Correctness));
+        assert!(observer
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|observation| matches!(
+                observation,
+                ReviewObservation::Succeeded {
+                    category_counts, errors: 1, notes: 0, warnings: 0, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 1
+                } if *category_counts == expected && estimated_cost_usd.abs() < f64::EPSILON
+            )));
     }
 
     async fn assert_persisted_review(db_path: &Path, head_sha: &str) {

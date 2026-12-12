@@ -2221,6 +2221,40 @@ mod tests {
         assert!(text.contains("# HELP auto_review_webhooks_pull_request_total"));
         assert!(text.contains("# TYPE auto_review_webhooks_pull_request_total counter"));
         assert!(text.contains("auto_review_jobs_dispatched_total 0\n"));
+        for severity in ["error", "warning", "note"] {
+            assert!(text.contains(&format!(
+                "auto_review_findings_posted_total{{severity=\"{severity}\"}} 0\n"
+            )));
+        }
+        for category in [
+            "correctness",
+            "security",
+            "reliability",
+            "performance",
+            "compatibility",
+            "ci_coverage",
+            "tests",
+            "documentation",
+            "refactor",
+            "naming",
+            "style",
+        ] {
+            assert!(text.contains(&format!(
+                "auto_review_findings_posted_by_category_total{{category=\"{category}\"}} 0\n"
+            )));
+        }
+        for (metric, bounds) in [
+            ("findings_per_review", "0 1 2 3 5 8 13 21 +Inf"),
+            ("cost_usd", "0.01 0.05 0.1 0.25 0.5 1 2 5 +Inf"),
+        ] {
+            for bound in bounds.split_whitespace() {
+                assert!(text.contains(&format!(
+                    "auto_review_review_{metric}_bucket{{le=\"{bound}\"}} 0\n"
+                )));
+            }
+            assert!(text.contains(&format!("auto_review_review_{metric}_sum 0\n")));
+            assert!(text.contains(&format!("auto_review_review_{metric}_count 0\n")));
+        }
     }
 
     #[tokio::test]
