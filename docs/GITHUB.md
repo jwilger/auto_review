@@ -36,6 +36,9 @@ GitHub Apps → New GitHub App**) or under your user account.
 
 - **Subscribe to events:** *Pull request* for automatic review, plus
   *Issue comment* and *Pull request review comment* for chat commands.
+  *Pull request* also delivers close and merge events for finding evaluation.
+  Without it the gateway misses those events and automatic review triggers.
+  Use [CLI backfill](./CLI.md#backfill-finding-outcomes) for missed closes.
   If you enable CI gating with an existing App, have installation owners
   accept the **Checks: Read** permission first.
 

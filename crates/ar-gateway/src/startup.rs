@@ -12,6 +12,7 @@ use crate::{
 use alloc::{fmt, sync::Arc};
 use anyhow::{Context as _, Result};
 use ar_forgejo::Client as ForgejoClient;
+use ar_index::findings::FindingPr;
 use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
@@ -21,6 +22,7 @@ use ar_orchestrator::outcomes::OutcomeJudge;
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
+use core::future::Future;
 use core::{
     result::Result as StdResult,
     str::FromStr,
@@ -38,16 +40,19 @@ use std::{
 };
 #[cfg(unix)]
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
+use tokio::sync::mpsc;
 use tokio::{
     net::TcpListener,
     process::Command as AsyncCommand,
     signal,
     sync::{Mutex, OnceCell},
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 /// The default API root for GitHub App requests.
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+/// Bound the number of pending close events across both hosts.
+const OUTCOME_QUEUE_CAPACITY: usize = 128;
 
 /// Prefix of a bundle or runtime installed in the Nix store.
 const PACKAGED_NIX_STORE_PREFIX: &str = "/nix/store";
@@ -107,6 +112,8 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_LEARNINGS_DB",
     "AR_HISTORY_DB",
     "AR_FINDINGS_DB",
+    "AR_OUTCOME_EVALUATION",
+    "AR_OUTCOME_MAX_JUDGED",
     "AR_VECTOR_DB",
     "AR_DEDUP_DB",
     "AR_DEDUP_CAPACITY",
@@ -1540,22 +1547,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         tracing::info!("LLM_EMBEDDING_MODEL not set; RAG disabled");
     }
 
-    // Optional Cheap tier, used by finding verification, PR metadata checks
-    // and chat commands.
-    if let Some(cheap_model) = read_non_empty_env("LLM_CHEAP_MODEL") {
-        let cheap_base =
-            read_non_empty_env("LLM_CHEAP_BASE_URL").unwrap_or_else(|| llm_base.clone());
-        let cheap_key = read_non_empty_env("LLM_CHEAP_API_KEY").or_else(|| llm_api_key.clone());
-        let provider = Arc::new(
-            OpenAiProvider::new(&cheap_base, cheap_key.as_deref(), &cheap_model)
-                .context("cheap LLM provider")?
-                .with_omit_temperature(omit_temperature),
-        );
-        router = router.with(ModelTier::Cheap, provider);
-        tracing::info!(model = %cheap_model, "cheap tier configured");
-    } else {
-        tracing::info!("LLM_CHEAP_MODEL not set; cheap tier disabled");
-    }
+    router = with_cheap_tier(router, &llm_base, llm_api_key.as_deref(), omit_temperature)?;
 
     // Optional process-wide cap on simultaneous LLM provider calls.
     // Applied before the router is shared so every dispatcher and chat
@@ -1953,6 +1945,39 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         .with_metrics(metrics)
         .with_chat_comment_cursors(chat_comment_cursors)
         .with_info(info);
+    {
+        let forgejo = forgejo_host
+            .clone()
+            .map(|host| -> Arc<dyn ar_forge::ReviewHost> { host });
+        let github = github_deps
+            .as_ref()
+            .map(|deps| -> Arc<dyn ar_forge::ReviewHost> {
+                Arc::<ar_github::AppReviewHost>::clone(&deps.host)
+            });
+        let outcome_router = Arc::clone(&llm_router);
+        let (tx, rx) = mpsc::channel(OUTCOME_QUEUE_CAPACITY);
+        state.configure_outcomes(parse_env("AR_OUTCOME_EVALUATION"), tx);
+        if state.outcomes.is_some() {
+            tokio::spawn(async move {
+                let (gh, fj, store, router_ref) = (&github, &forgejo, &findings, &outcome_router);
+                run_outcomes(rx, |key, head, status| async move {
+                    let selected = match key.provider.as_str() {
+                        "github" => gh.as_deref(),
+                        "forgejo" => fj.as_deref(),
+                        _ => None,
+                    };
+                    let Some(host) = selected else { return };
+                    if let Err(error) = outcome_judge(router_ref)
+                        .evaluate_pr_outcomes(host, store.as_ref(), &key, &head, status)
+                        .await
+                    {
+                        tracing::warn!(?key, %error, "PR outcome evaluation failed");
+                    }
+                })
+                .await;
+            });
+        }
+    }
     if let Some(forgejo) = forgejo_host.as_ref() {
         state = state.with_forgejo(Arc::clone(forgejo)).with_chat(ChatDeps {
             forgejo: Arc::clone(forgejo),
@@ -2239,20 +2264,103 @@ fn log_git_version(version_output: &str) {
     }
 }
 
+/// Configure the same optional Cheap provider for the gateway and backfill.
+fn with_cheap_tier(
+    mut router: LlmRouter,
+    llm_base: &str,
+    llm_api_key: Option<&str>,
+    omit_temperature: bool,
+) -> Result<LlmRouter> {
+    if let Some(cheap_model) = read_non_empty_env("LLM_CHEAP_MODEL") {
+        let cheap_base =
+            read_non_empty_env("LLM_CHEAP_BASE_URL").unwrap_or_else(|| llm_base.to_owned());
+        let cheap_key =
+            read_non_empty_env("LLM_CHEAP_API_KEY").or_else(|| llm_api_key.map(str::to_owned));
+        let provider = Arc::new(
+            OpenAiProvider::new(&cheap_base, cheap_key.as_deref(), &cheap_model)
+                .context("cheap LLM provider")?
+                .with_omit_temperature(omit_temperature),
+        );
+        router = router.with(ModelTier::Cheap, provider);
+        tracing::info!(model = %cheap_model, "cheap tier configured");
+    } else {
+        tracing::info!("LLM_CHEAP_MODEL not set; cheap tier disabled");
+    }
+
+    Ok(router)
+}
+
+/// Open the gateway's existing findings database and configure its Cheap tier.
+///
+/// # Errors
+/// Returns an error for missing or ephemeral storage and invalid model settings.
+#[inline]
+pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRouter)> {
+    let history = read_non_empty_env("AR_HISTORY_DB").map_or_else(
+        || default_state_path("history.db"),
+        |path| PathBuf::from(path.trim()),
+    );
+    let configured = env::var_os("AR_FINDINGS_DB");
+    let value = configured
+        .as_ref()
+        .map(|path| {
+            path.to_str()
+                .context("AR_FINDINGS_DB must contain valid Unicode")
+        })
+        .transpose()?;
+    let path = ar_index::resolve_findings_path(&history, value)
+        .context("backfill requires a persistent findings database")?;
+    anyhow::ensure!(
+        path.is_file(),
+        "missing findings database at {}",
+        path.display()
+    );
+    let llm = with_cheap_tier(
+        LlmRouter::new(),
+        &read_non_empty_env("LLM_BASE_URL").unwrap_or_default(),
+        read_non_empty_env("LLM_API_KEY").as_deref(),
+        parse_llm_omit_temperature(read_non_empty_env("LLM_OMIT_TEMPERATURE").as_deref())?,
+    )?;
+    Ok((ar_index::SqliteFindingStore::open(&path).await?, llm))
+}
+
+/// Drain signed close deliveries one at a time across both hosts.
+async fn run_outcomes<F>(
+    mut rx: mpsc::Receiver<(FindingPr, String, &'static str)>,
+    mut evaluate: impl FnMut(FindingPr, String, &'static str) -> F,
+) where
+    F: Future<Output = ()>,
+{
+    while let Some((key, head, status)) = rx.recv().await {
+        let pr = format!("{key:?}");
+        if timeout(Duration::from_secs(300), evaluate(key, head, status))
+            .await
+            .is_err()
+        {
+            tracing::warn!(%pr, "PR outcome evaluation timed out after five minutes");
+        }
+    }
+}
+
 /// Build the bounded evaluator for close events and backfills.
 #[inline]
 #[must_use = "the judge must be invoked to evaluate a pull request"]
 pub fn outcome_judge(llm: &LlmRouter) -> OutcomeJudge<'_> {
-    OutcomeJudge::new(
-        llm,
-        parse_env::<usize>("AR_OUTCOME_MAX_JUDGED").unwrap_or(50),
-    )
+    // Reserving a judgment slot makes even an unknown verdict final for
+    // this head. Leave findings retryable if there is no provider to call.
+    let limit = if llm.provider(ModelTier::Cheap).is_ok() {
+        parse_env::<usize>("AR_OUTCOME_MAX_JUDGED").unwrap_or(50)
+    } else {
+        0
+    };
+    OutcomeJudge::new(llm, limit)
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
     use alloc::sync::Arc;
     use core::cell::{Cell, RefCell};
     use std::sync::Mutex;
@@ -2468,6 +2576,34 @@ mod tests {
             .iter()
             .filter_map(|event| event.field("message").map(str::to_owned))
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the test queue has room for both requests"
+    )]
+    async fn stalled_outcome_does_not_block_the_next_provider() {
+        let (tx, rx) = mpsc::channel(2);
+        for provider in ["github", "forgejo"] {
+            let key = FindingPr {
+                provider: provider.to_owned(),
+                owner: "o".into(),
+                repo: "r".into(),
+                pr_number: 1,
+            };
+            tx.try_send((key, "deadbeef".into(), "merged")).unwrap();
+        }
+        drop(tx);
+        let completed = &RefCell::new(Vec::new());
+        let worker = run_outcomes(rx, |key, _, _| async move {
+            if key.provider == "github" {
+                sleep(Duration::from_secs(600)).await;
+            }
+            completed.borrow_mut().push(key.provider);
+        });
+        timeout(Duration::from_secs(301), worker).await.unwrap();
+        assert_eq!(completed.borrow().as_slice(), ["forgejo"]);
     }
 
     #[tokio::test]
@@ -3411,6 +3547,8 @@ mod tests {
         );
         source.insert("AR_GATEWAY_BARE", "true");
         source.insert("LLM_OMIT_TEMPERATURE", "true");
+        source.insert("AR_OUTCOME_EVALUATION", "0");
+        source.insert("AR_OUTCOME_MAX_JUDGED", "3");
 
         let process_env = inner_gateway_process_env_from_lookup(|name| {
             Ok(source.get(name).map(|value| (*value).to_owned()))
@@ -3419,6 +3557,8 @@ mod tests {
             panic!("complete required env source should stage inner gateway env: {diagnostic:?}")
         });
         let env = process_env_map(&process_env);
+        assert!(env.contains_key("AR_OUTCOME_EVALUATION"));
+        assert!(env.contains_key("AR_OUTCOME_MAX_JUDGED"));
 
         for required_name in [
             "WEBHOOK_SECRET",

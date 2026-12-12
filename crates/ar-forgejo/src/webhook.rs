@@ -67,6 +67,8 @@ pub struct PullRequest {
     #[serde(default)]
     pub draft: bool,
     pub head: PullRequestRef,
+    #[serde(default)]
+    pub merged: bool,
     pub number: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,

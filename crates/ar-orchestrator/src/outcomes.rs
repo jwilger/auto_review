@@ -199,6 +199,25 @@ fn group_by_head(
     groups
 }
 
+/// Reject an unmerged close that conflicts with an already recorded merge.
+fn check_close(
+    snapshot: &[StoredFinding],
+    final_head_sha: &str,
+    pr_state: &str,
+) -> Result<(), EvaluationError> {
+    // A merged PR cannot be reopened. Legacy rows may predate the
+    // observation columns, so check persisted evaluation state as well.
+    if pr_state == "closed"
+        && snapshot.iter().any(|row| {
+            row.pr_state_at_eval.as_deref() == Some("merged")
+                && row.final_head_sha.as_deref() != Some(final_head_sha)
+        })
+    {
+        return Err(EvaluationError::HeadConflict);
+    }
+    Ok(())
+}
+
 /// Collect bounded evidence across heads and retain the snapshot for conditional writes.
 async fn evaluate(
     host: &dyn ReviewHost,
@@ -211,6 +230,7 @@ async fn evaluate(
     let snapshot = store
         .begin_evaluation(key, final_head_sha, pr_state)
         .await?;
+    check_close(&snapshot, final_head_sha, pr_state)?;
     let groups = group_by_head(snapshot, final_head_sha);
     let limit = judge.map_or(0, |configured| configured.limit);
     let mut available = if limit == 0 {

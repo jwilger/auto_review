@@ -1,13 +1,13 @@
 //! Signed GitHub App webhook intake.
 
 use crate::dedup::CheckResult;
-use crate::github_review::{schedule, schedule_comment, PullRequestEvent};
-use crate::webhook::candidate_response;
+use crate::github_review::{schedule, schedule_comment};
+use crate::webhook::{accept_close, candidate_response, ReviewEdits};
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_github::{
-    verify_webhook_signature, AppReviewHost, InstallationRef, IssueCommentEvent,
+    verify_webhook_signature, AppReviewHost, InstallationRef, IssueCommentEvent, PullRequestEvent,
     PullRequestReviewCommentEvent, WebhookRepository, WebhookSignatureError, WebhookUser,
 };
 use axum::body::Bytes;
@@ -336,10 +336,8 @@ async fn handle_pull_request(
     }
     // The signed delivery is bounded above. The DTO has a fixed shape and
     // ignores additional GitHub fields without allocating a JSON value tree.
-    let parsed = serde_json::from_slice::<PullRequestEvent>(body);
-    let retry_on_full = parsed
-        .as_ref()
-        .is_ok_and(super::github_review::PullRequestEvent::is_edit);
+    let parsed = serde_json::from_slice::<PullRequestEvent<ReviewEdits>>(body);
+    let retry_on_full = parsed.as_ref().is_ok_and(|event| event.action == "edited");
     if !retry_on_full && duplicate().await {
         return (StatusCode::OK, "duplicate").into_response();
     }
@@ -347,6 +345,17 @@ async fn handle_pull_request(
         Ok(evt) => evt,
         Err(error) => return payload_failure(state, &error),
     };
+    if evt.action == "closed" {
+        return accept_close(
+            state,
+            "github",
+            evt.repository.owner.login,
+            evt.repository.name,
+            evt.number,
+            evt.pull_request.head.sha,
+            evt.pull_request.merged,
+        );
+    }
     let result = schedule(state, github, evt, async {
         retry_on_full && duplicate().await
     })
@@ -565,7 +574,7 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::time::Duration;
     use std::sync::Mutex;
-    use tokio::sync::Notify;
+    use tokio::sync::{mpsc, Notify};
     use tokio::time::{advance, pause, resume, sleep, timeout};
     use tower::ServiceExt as _;
     use wiremock::matchers::{header, method, path, query_param};
@@ -576,7 +585,6 @@ mod tests {
     const INSTALLATION_ID: u64 = 42;
     const PR_NUMBER: u64 = 42;
     const REVIEW_PARENT_ID: u64 = 123;
-
     struct RecordingDispatcher {
         seen: Mutex<Vec<ReviewJob>>,
     }
@@ -1238,6 +1246,82 @@ mod tests {
             .headers_mut()
             .insert(DELIVERY_HEADER, delivery.parse().unwrap());
         request
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "Signed fixture and recorded evaluation must be available"
+    )]
+    async fn signed_close_evaluates_only_the_final_head_on_each_host() {
+        let server = MockServer::start().await;
+        for provider in ["forgejo", "github"] {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).unwrap();
+            let secret = hex::encode(bytes);
+            for (action, merged, setting) in [
+                ("closed", true, None),
+                ("closed", true, Some(0)),
+                ("closed", false, Some(1)),
+                ("opened", false, None),
+                ("synchronize", false, None),
+                ("synchronized", false, None),
+            ] {
+                let dispatcher = RecordingDispatcher::new();
+                let mut state = AppState::new(
+                    secret.as_str(),
+                    Arc::<RecordingDispatcher>::clone(&dispatcher),
+                )
+                .with_github(GitHubDeps::new(
+                    secret.as_str(),
+                    app_host(&server.uri()),
+                    Arc::<RecordingDispatcher>::clone(&dispatcher),
+                ));
+                let (tx, mut rx) = mpsc::channel(2);
+                assert!(
+                    rx.capacity() > 1,
+                    "duplicate submissions must remain observable"
+                );
+                state.configure_outcomes(setting, tx);
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "action": action, "number": PR_NUMBER, "installation": {"id": INSTALLATION_ID},
+                    "pull_request": {"number": PR_NUMBER, "title":"test", "draft": false,
+                        "merged": merged, "merge_commit_sha":"cafebabe", "user":{"login":"u","id":PR_NUMBER},
+                        "head":{"ref":"topic","sha":"deadbeef"}, "base":{"ref":"main","sha":"abcdef12"}},
+                    "repository":{"name":"r","full_name":"o/r","default_branch":"main","owner":{"login":"o","id":PR_NUMBER}},
+                    "sender":{"login":"u","id":INSTALLATION_ID}
+                })).unwrap();
+                let signature = sign(&secret, &payload);
+                let request = if provider == "github" {
+                    github_request("pull_request", &payload, Some(&signature))
+                } else {
+                    Request::post("/webhooks/forgejo")
+                        .header("x-forgejo-event", "pull_request")
+                        .header(
+                            "x-forgejo-signature",
+                            signature.trim_start_matches("sha256="),
+                        )
+                        .body(Body::from(payload))
+                        .unwrap()
+                };
+                let response = build_router(state).oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                if action == "closed" {
+                    assert!(dispatcher.jobs().is_empty());
+                }
+                if setting != Some(0) && action == "closed" {
+                    let (key, head, status) = rx.try_recv().unwrap();
+                    assert_eq!(key.provider, provider);
+                    assert_eq!(
+                        (key.owner.as_str(), key.repo.as_str(), key.pr_number),
+                        ("o", "r", PR_NUMBER)
+                    );
+                    assert_eq!(head, "deadbeef");
+                    assert_eq!(status, if merged { "merged" } else { "closed" });
+                }
+                rx.try_recv().unwrap_err();
+            }
+        }
     }
 
     #[tokio::test]

@@ -48,9 +48,9 @@ use url::Url;
               webhook items from the crate root; dropping the re-exports breaks them"
 )]
 pub use webhook::{
-    verify_webhook_signature, InstallationRef, IssueCommentEvent, PullRequestReviewCommentEvent,
-    WebhookComment, WebhookIssue, WebhookPullRequestRef, WebhookRepository, WebhookSignatureError,
-    WebhookUser,
+    verify_webhook_signature, InstallationRef, IssueCommentEvent, PullRequestEvent,
+    PullRequestReviewCommentEvent, WebhookComment, WebhookIssue, WebhookPullRequestRef,
+    WebhookRepository, WebhookSignatureError, WebhookUser,
 };
 
 /// Value of the `X-GitHub-Api-Version` header sent on every request.

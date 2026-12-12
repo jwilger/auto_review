@@ -5,7 +5,9 @@ use crate::webhook::{is_safe_repo_path_segment, CandidateRejection, ReviewEdits}
 use crate::{AppState, GitHubDeps};
 use alloc::sync::Arc;
 use ar_forge::PullRequestSummary;
-use ar_github::{CheckProgress, InstallationRef, ReviewWaitEnd, WebhookRepository, WebhookUser};
+use ar_github::{
+    CheckProgress, InstallationRef, PullRequestEvent, ReviewWaitEnd, WebhookRepository,
+};
 use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
@@ -14,7 +16,7 @@ use ar_review::load_repo_config_from_base;
 use core::future::{ready, Future};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use serde::Deserialize;
+
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
@@ -105,50 +107,6 @@ impl Candidates {
         } else {
             active.clear();
         }
-    }
-}
-
-/// PR head in a webhook delivery.
-#[derive(Deserialize)]
-struct Head {
-    /// Current commit reported by GitHub.
-    sha: String,
-}
-
-/// Eligibility fields in a webhook delivery.
-#[derive(Deserialize)]
-struct PullRequest {
-    /// Current source revision.
-    head: Head,
-}
-
-/// Signed GitHub App pull-request delivery.
-#[derive(Deserialize)]
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "Keep rustfmt's canonical spelling for crate-only visibility"
-)]
-pub(crate) struct PullRequestEvent {
-    /// Pull-request lifecycle action.
-    action: String,
-    /// Changed fields on a PR edit.
-    changes: Option<ReviewEdits>,
-    /// Installation on the base repository.
-    installation: InstallationRef,
-    /// Pull-request number in the base repository.
-    number: u64,
-    /// Pull-request details.
-    pull_request: PullRequest,
-    /// Base repository, even for a fork PR.
-    repository: WebhookRepository,
-    /// Actor responsible for the edit (not needed for existing lifecycle events).
-    sender: Option<WebhookUser>,
-}
-
-impl PullRequestEvent {
-    /// Edits defer delivery dedup until the candidate can be admitted.
-    pub(crate) fn is_edit(&self) -> bool {
-        self.action == "edited"
     }
 }
 
@@ -370,7 +328,7 @@ fn readiness_from_pr(revision: &Revision, policy: &Policy, pr: PullRequestSummar
 pub(crate) async fn schedule(
     state: &AppState,
     github: GitHubDeps,
-    evt: PullRequestEvent,
+    evt: PullRequestEvent<ReviewEdits>,
     duplicate: impl Future<Output = bool>,
 ) -> Result<(), CandidateRejection> {
     let (force, retry) = match evt.action.as_str() {

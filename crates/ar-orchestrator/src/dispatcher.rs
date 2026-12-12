@@ -2198,6 +2198,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 }
             }
             Ok(ar_forge::PullRequestSummary {
+                merged: false,
                 author_login: "alice".to_owned(),
                 number: pr_number,
                 title: "title".to_owned(),

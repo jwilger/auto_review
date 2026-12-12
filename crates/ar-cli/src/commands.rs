@@ -2,9 +2,9 @@
 
 use crate::cli::{
     AgentcoreServeArgs, AssignLearningsArgs, DoctorArgs, ForgetLearningArgs, InitArgs,
-    LearningStoreArgs, ListLearningsArgs, ListWebhooksArgs, PurgeHistoryArgs, RegisterWebhookArgs,
-    ResetPrArgs, ReviewOnceArgs, StatusArgs, TestWebhookArgs, UnregisterWebhookArgs,
-    ValidateConfigArgs,
+    LearningStoreArgs, ListLearningsArgs, ListWebhooksArgs, OutcomeProvider, PurgeHistoryArgs,
+    RegisterWebhookArgs, ResetPrArgs, ReviewOnceArgs, StatusArgs, TestWebhookArgs,
+    UnregisterWebhookArgs, ValidateConfigArgs,
 };
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -37,6 +37,7 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{stdout, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
@@ -827,6 +828,72 @@ fn build_agentcore_serve_config(
         handler,
         idempotency,
     })
+}
+
+/// Backfill the gateway's retained findings without dispatching a review.
+pub async fn evaluate_outcomes(
+    provider: OutcomeProvider,
+    repository: &str,
+    pr_number: u64,
+) -> Result<()> {
+    use ar_gateway::webhook::is_safe_repo_path_segment;
+    use ar_index::findings::FindingPr;
+    use ar_index::FindingStore as _;
+    let (owner, repo) = repository
+        .split_once('/')
+        .filter(|&(owner, repo)| {
+            is_safe_repo_path_segment(owner) && is_safe_repo_path_segment(repo)
+        })
+        .context("expected --repo owner/name")?;
+    let (store, llm) = ar_gateway::outcome_backfill().await?;
+    let required = |name: &str| env::var(name).with_context(|| format!("set {name}"));
+    let host: Box<dyn ReviewHost> = match provider {
+        OutcomeProvider::Forgejo => Box::new(Client::new(
+            &required("FORGEJO_BASE_URL")?,
+            &required("AR_FORGEJO_TOKEN")?,
+        )?),
+        OutcomeProvider::Github => {
+            let signer = GitHubAppJwt::from_rsa_pem(
+                required("GITHUB_APP_ID")?.trim().parse()?,
+                normalize_pem_from_env(&required("GITHUB_APP_PRIVATE_KEY")?).as_bytes(),
+            )?;
+            let api = env::var("GITHUB_API_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| "https://api.github.com".to_owned());
+            Box::new(AppReviewHost::new(ar_github::Client::with_app_signer(
+                &api, signer,
+            )?))
+        }
+    };
+    let pr = host.get_pull_request(owner, repo, pr_number).await?;
+    anyhow::ensure!(
+        pr.state == "closed" || pr.merged,
+        "pull request is still open"
+    );
+    let status = if pr.merged { "merged" } else { "closed" };
+    let key = FindingPr {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        pr_number,
+        provider: host.provider().to_owned(),
+    };
+    ar_gateway::outcome_judge(&llm)
+        .evaluate_pr_outcomes(host.as_ref(), &store, &key, &pr.head.sha, status)
+        .await?;
+    let rows = store.findings_for_pr(&key).await?;
+    for outcome in [
+        "addressed",
+        "not_addressed",
+        "pending",
+        "unknown",
+        "dismissed_incorrect",
+        "dismissed_wont_fix",
+    ] {
+        let count = rows.iter().filter(|row| row.outcome == outcome).count();
+        writeln!(stdout(), "{outcome}={count}")?;
+    }
+    Ok(())
 }
 
 /// Build a router with only the reasoning tier. `omit_temperature`

@@ -9,7 +9,7 @@ use ar_index::findings::{
 };
 use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_llm::testing::ScriptedProvider;
-use ar_orchestrator::outcomes::{evaluate_pr_outcomes, OutcomeJudge};
+use ar_orchestrator::outcomes::{evaluate_pr_outcomes, EvaluationError, OutcomeJudge};
 use core::error::Error;
 use core::future;
 use tokio::sync::Notify;
@@ -999,6 +999,36 @@ async fn judge_finishing_after_merge_keeps_closed_state() -> Result<(), Box<dyn 
     let server = MockServer::start().await;
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
     comparisons(&server).await;
+    // Legacy merged findings can lack an observation until the next evaluation.
+    let legacy_store = InMemoryFindingStore::new().await?;
+    let legacy_pr = populate(&legacy_store).await?;
+    legacy_store
+        .set_outcome(
+            &FindingKey {
+                finding_id: "far".into(),
+                review_id: 4,
+            },
+            &Evaluation {
+                final_head_sha: "last".into(),
+                outcome: Verdict::NotAddressed,
+                outcome_at: 42,
+                outcome_reason: None,
+                outcome_source: EvaluationSource::Deterministic,
+                pr_state_at_eval: "merged".into(),
+            },
+        )
+        .await?;
+    assert!(matches!(
+        evaluate_pr_outcomes(&host, &legacy_store, &legacy_pr, "older", "closed").await,
+        Err(EvaluationError::HeadConflict)
+    ));
+    evaluate_pr_outcomes(&host, &legacy_store, &legacy_pr, "last", "closed").await?;
+    assert!(legacy_store
+        .findings_for_pr(&legacy_pr)
+        .await?
+        .iter()
+        .filter(|row| row.outcome_source.as_deref() != Some("feedback"))
+        .all(|row| row.pr_state_at_eval.as_deref() == Some("merged")));
     for state in ["closed", "merged"] {
         let store = InMemoryFindingStore::new().await?;
         let pr = populate_with(&store, for_judge).await?;
@@ -1032,6 +1062,16 @@ async fn judge_finishing_after_merge_keeps_closed_state() -> Result<(), Box<dyn 
         assert_eq!(near.outcome_reason.as_deref(), Some("fixed"));
         assert_eq!(near.pr_state_at_eval.as_deref(), Some(state));
         assert!(rows
+            .iter()
+            .filter(|row| row.outcome_source.as_deref() != Some("feedback"))
+            .all(|row| row.pr_state_at_eval.as_deref() == Some(state)));
+        // A delayed unmerged close must never demote a recorded merge.
+        judge
+            .evaluate_pr_outcomes(&host, &store, &pr, "last", "closed")
+            .await?;
+        assert!(store
+            .findings_for_pr(&pr)
+            .await?
             .iter()
             .filter(|row| row.outcome_source.as_deref() != Some("feedback"))
             .all(|row| row.pr_state_at_eval.as_deref() == Some(state)));
