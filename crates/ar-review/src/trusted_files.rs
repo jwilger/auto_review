@@ -356,6 +356,21 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "both decoders must reject the malformed policy"
+    )]
+    async fn invalid_approval_preserves_review_controls() {
+        let body = "enabled: false\nignored_paths: ['private/**']\napproval: {max_changed_files: invalid}\n";
+        let host = FakeHost::default().with_file("main", ".auto_review.yaml", body);
+        let loaded = load(&host).await;
+        assert!(!loaded.config.enabled);
+        assert_eq!(loaded.config.ignored_paths, ["private/**"]);
+        loaded.config.approval().unwrap_err();
+        crate::parse_repo_config_strict(body).unwrap_err();
+    }
+
+    #[tokio::test]
     async fn loads_yaml_from_base_ref_with_provenance() {
         let host = FakeHost::default().with_file("main", ".auto_review.yaml", "enabled: false\n");
         let loaded = load(&host).await;

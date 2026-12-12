@@ -61,7 +61,7 @@ const KNOWN_PR_METADATA_CHECKS_KEYS: &[&str] = &["body_required"];
 pub struct RepoConfig {
     /// Advisory merge recommendation settings.
     #[serde(default)]
-    pub approval: ApprovalPolicy,
+    approval: serde_yaml::Value,
 
     /// Shared admission policy, decoded separately from the review pipeline settings.
     #[serde(default)]
@@ -100,6 +100,23 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
+    /// Decode advisory settings independently of review and admission controls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed policy values or path patterns.
+    #[inline]
+    pub fn approval(&self) -> Result<ApprovalPolicy, serde_yaml::Error> {
+        if self.approval.is_null() {
+            return Ok(ApprovalPolicy::default());
+        }
+        let policy: ApprovalPolicy = serde_yaml::from_value(self.approval.clone())?;
+        for path in &policy.critical_paths {
+            globset::Glob::new(path).map_err(serde_yaml::Error::custom)?;
+        }
+        Ok(policy)
+    }
+
     /// Decode the shared policy; Forgejo never reads the legacy GitHub key.
     ///
     /// # Errors
@@ -152,7 +169,7 @@ impl Default for RepoConfig {
     #[inline]
     fn default() -> Self {
         Self {
-            approval: ApprovalPolicy::default(),
+            approval: serde_yaml::Value::Null,
             automatic_review: serde_yaml::Value::Null,
             enabled: true,
             github_automatic_review: serde_yaml::Value::Null,
@@ -333,6 +350,7 @@ fn default_true() -> bool {
 )]
 pub fn parse_repo_config(yaml: &str) -> Result<RepoConfig, serde_yaml::Error> {
     let config: RepoConfig = serde_yaml::from_str(yaml)?;
+    config.approval()?;
     config.automatic_review()?;
     decode_automatic_review(&config.github_automatic_review, "github_automatic_review")?;
     Ok(config)

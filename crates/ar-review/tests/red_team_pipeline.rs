@@ -554,7 +554,8 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
     };
 
     let result = ar_review::review_pull_request(ar_review::ReviewArgs {
-        approval: &ar_review::approval::ApprovalPolicy::default(),
+        approval: Ok(ar_review::approval::ApprovalPolicy::default()),
+        increment_truncated: false,
         author_login: "alice",
         host: &host,
         llm: &llm,
@@ -668,7 +669,8 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
         let diff = file_level_diff(delta);
         let host = RecordingHost::default();
         ar_review::review_pull_request(ar_review::ReviewArgs {
-            approval: &ar_review::approval::ApprovalPolicy::default(),
+            approval: Ok(ar_review::approval::ApprovalPolicy::default()),
+            increment_truncated: false,
             author_login: "alice",
             host: &host,
             llm: &llm,

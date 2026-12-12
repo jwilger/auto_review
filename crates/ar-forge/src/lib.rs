@@ -253,6 +253,12 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Whether pagination may have omitted files at this result length.
+    #[inline]
+    fn file_list_may_be_capped(&self, _count: usize) -> bool {
+        false
+    }
+
     async fn get_compare_diff(
         &self,
         owner: &str,

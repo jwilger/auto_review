@@ -64,7 +64,10 @@ the PR itself. An empty `allowed_authors` list allows all other logins.
 Even with `error`, Errors always request changes. Both size limits default to
 zero (unlimited). `max_changed_files` counts the full PR. `max_changed_lines`
 counts additions plus deletions, using only the delta on incremental reviews.
-A change exactly at the limit passes.
+A change exactly at the limit passes. The bot defers to a human if the host
+file list reaches its pagination cap or if a truncated local delta prevents
+checking a line limit. Invalid approval values also defer to a human while
+preserving the other repository settings.
 
 ## Reading inline comments
 

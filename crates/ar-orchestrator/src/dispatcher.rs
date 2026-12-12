@@ -1004,7 +1004,8 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
-            approval: &config.approval,
+            approval: config.approval(),
+            increment_truncated: incremental_diff.as_ref().is_some_and(|diff| diff.truncated),
             author_login: &snapshot.author_login,
             host: &publication,
             llm,
@@ -1034,7 +1035,7 @@ async fn run_review_input(
             workspace_path,
             pr_metadata_check: config.pr_metadata_check.clone(),
         },
-        incremental_diff.as_deref(),
+        incremental_diff.as_ref().map(|diff| diff.text.as_str()),
         workspace.as_ref(),
     )
     .await;
@@ -1331,6 +1332,12 @@ async fn local_pr_diff(
 /// naming the repository and pull request when git's output was cut at its
 /// read limit (the files after the cut are missing from the review text).
 fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
+    warn_if_truncated(job, &diff);
+    diff.text
+}
+
+/// Report incomplete local diffs to the operator.
+fn warn_if_truncated(job: &ReviewJob, diff: &LocalDiff) {
     if diff.truncated {
         tracing::warn!(
             repo = format!("{}/{}", job.owner, job.repo),
@@ -1339,7 +1346,6 @@ fn local_diff_text(job: &ReviewJob, diff: LocalDiff) -> String {
              text, including any listed after ignored paths"
         );
     }
-    diff.text
 }
 
 /// Bounded metrics label for why a local diff was unavailable.
@@ -1418,10 +1424,13 @@ async fn incremental_review_diff(
     job: &ReviewJob,
     previous_sha: &str,
     workspace: Option<&PreparedWorkspace>,
-) -> Option<String> {
+) -> Option<LocalDiff> {
     if let Some(prepared) = workspace {
         match prepared.incremental_diff().await {
-            Ok(diff) => return Some(local_diff_text(job, diff)),
+            Ok(diff) => {
+                warn_if_truncated(job, &diff);
+                return Some(diff);
+            }
             Err(err) => {
                 tracing::info!(
                     repo = format!("{}/{}", job.owner, job.repo),
@@ -1432,7 +1441,12 @@ async fn incremental_review_diff(
             }
         }
     }
-    fetch_incremental_diff(host, job, previous_sha).await
+    fetch_incremental_diff(host, job, previous_sha)
+        .await
+        .map(|text| LocalDiff {
+            text,
+            truncated: false,
+        })
 }
 
 /// Diff between the previously reviewed SHA and the job's head, or
