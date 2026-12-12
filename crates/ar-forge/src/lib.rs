@@ -332,7 +332,7 @@ pub trait ReviewHost: Send + Sync {
     }
 
     /// Compare from the posted tree, never from a different merge base.
-    /// Hosts whose compare route uses a merge base must override this.
+    /// Hosts must opt in because generic comparisons may use a merge base.
     #[inline]
     async fn get_outcome_diff(
         &self,
@@ -341,11 +341,9 @@ pub trait ReviewHost: Send + Sync {
         base: &str,
         head: &str,
     ) -> Result<OutcomeDiff, HostError> {
-        Ok(OutcomeDiff {
-            diff: self.get_compare_diff(owner, repo, base, head).await?,
-            inventory: None,
-            path_evidence: HashMap::new(),
-        })
+        Err(HostError::new(format!(
+            "direct comparison not available for {owner}/{repo}:{base}..{head}"
+        )))
     }
 
     async fn get_pr_diff(
