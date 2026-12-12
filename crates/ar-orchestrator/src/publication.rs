@@ -27,6 +27,9 @@ impl<'snapshot> PublicationHost<'snapshot> {
         let live = self.host.get_pull_request(owner, repo, pr_number).await?;
         let expected = self.snapshot;
         if same_admission_state(expected, &live)
+            && live
+                .author_login
+                .eq_ignore_ascii_case(&expected.author_login)
             && live.title == expected.title
             && live.body == expected.body
         {

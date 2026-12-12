@@ -117,7 +117,7 @@ struct UsageTotals {
 )]
 pub struct ReviewArgs<'args> {
     /// Merge recommendation policy loaded from the base branch.
-    pub approval: Result<ApprovalPolicy, serde_yaml::Error>,
+    pub approval: Result<ApprovalPolicy, &'static str>,
     /// Author from the admitted PR snapshot.
     pub author_login: &'args str,
     /// Base branch the pull request targets. Repository config and every
@@ -935,8 +935,8 @@ async fn approval_flags(
     policy: &ApprovalPolicy,
 ) -> Vec<&'static str> {
     let mut flags = Vec::new();
-    if args.approval.is_err() {
-        flags.push("invalid approval policy");
+    if let Err(reason) = args.approval {
+        flags.push(reason);
     }
     if args.changed_files_override.is_none() && args.host.file_list_may_be_capped(file_count).await
     {
