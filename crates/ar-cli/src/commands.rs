@@ -1387,11 +1387,18 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
         !history_db.as_os_str().is_empty(),
         "history database path cannot be blank"
     );
-    let findings_path = match args.findings_db {
-        Some(path) => (path != Path::new(":memory:")).then_some(path),
-        None => {
-            ar_index::resolve_findings_path(history_db, env::var("AR_FINDINGS_DB").ok().as_deref())
-        }
+    let findings_path = if let Some(path) = args.findings_db {
+        (path != Path::new(":memory:")).then_some(path)
+    } else {
+        let configured = env::var_os("AR_FINDINGS_DB");
+        let value = configured
+            .as_ref()
+            .map(|path| {
+                path.to_str()
+                    .context("AR_FINDINGS_DB must contain valid Unicode")
+            })
+            .transpose()?;
+        ar_index::resolve_findings_path(history_db, value)
     };
     let store = ar_orchestrator::SqliteReviewHistory::open(history_db)
         .await

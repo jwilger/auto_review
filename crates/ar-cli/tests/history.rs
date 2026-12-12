@@ -154,3 +154,35 @@ async fn t6_history_purge_respects_literal_paths() -> Result<(), Box<dyn Error>>
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test setup errors propagate separately"
+)]
+async fn t6_history_purge_rejects_invalid_override() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("findings.db");
+    ar_index::SqliteFindingStore::open(&path).await?;
+    let pool = sqlx::SqlitePool::connect(path.to_str().ok_or("path")?).await?;
+    sqlx::query("INSERT INTO review_runs VALUES ('github','o','r',1,1,'sha',1,0,0,0,0,0,0,0.1)")
+        .execute(&pool)
+        .await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+        .current_dir(dir.path())
+        .env("AR_HISTORY_DB", "history.db")
+        .env("AR_FINDINGS_DB", OsStr::from_bytes(b"other-\xff.db"))
+        .args(["history", "purge", "--older-than-days", "90"])
+        .output()?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 1);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8(output.stderr)?.contains("AR_FINDINGS_DB"));
+    Ok(())
+}
