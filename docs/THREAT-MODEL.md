@@ -566,9 +566,11 @@ _Mitigation:_ Diff cap, deterministic triage skip (`pr_is_skippable`
 skips PRs whose changed files are all trivial by path/extension, with
 no LLM call), per-PR token budget; oversize diffs hit the cap and the
 LLM only sees the first N bytes. The outcome judge budgets
-`AR_OUTCOME_MAX_JUDGED` findings per PR evaluation across reviewed heads
+`AR_OUTCOME_MAX_JUDGED` findings per PR across reviewed heads
 (default 50, zero disables calls). Each Cheap-tier request contains at most
 ten findings, each with at most 4096 bytes of file hunks before fencing.
+SQLite reserves each slot before dispatch. Concurrent evaluation, retries
+and later feedback cannot reuse it while the finding is retained.
 Excess findings remain unknown.
 _Residual risk:_ operator chooses the cap; default is conservative.
 

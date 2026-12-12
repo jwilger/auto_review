@@ -37,7 +37,7 @@ pub enum EvaluationError {
 
 /// Cheap-tier evaluator with one allowance across all reviewed heads.
 pub struct OutcomeJudge<'llm> {
-    /// Maximum findings per pull request evaluation.
+    /// Maximum judgments per pull request across retained findings.
     limit: usize,
     /// Shared router, including provider concurrency limits.
     llm: &'llm ar_llm::Router,
@@ -136,7 +136,7 @@ async fn evaluate(
     pr_state: &str,
     judge: Option<&OutcomeJudge<'_>>,
 ) -> Result<(), EvaluationError> {
-    let mut remaining = judge.map_or(0, |configured| configured.limit);
+    let limit = judge.map_or(0, |configured| configured.limit);
     let mut items = Vec::new();
     let mut targets = Vec::new();
     let mut groups = BTreeMap::<String, Vec<StoredFinding>>::new();
@@ -147,7 +147,6 @@ async fn evaluate(
         if row.outcome_source.as_deref() == Some("llm_judge")
             && row.final_head_sha.as_deref() == Some(final_head_sha)
         {
-            remaining = remaining.saturating_sub(1);
             continue;
         }
         groups.entry(row.head_sha.clone()).or_default().push(row);
@@ -165,16 +164,20 @@ async fn evaluate(
             };
             let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
             let unchanged_result = unchanged(&row, final_head_sha, pr_state, needs_judge, outcome);
-            if needs_judge && remaining > 0 {
+            if needs_judge && items.len() < limit {
                 if let Some(item) = files
                     .as_ref()
                     .and_then(|changes| changes.files.get(&row.finding.path))
                     .and_then(|file| file.judge_item(row.finding))
                 {
-                    items.push(item);
-                    targets.push((target, row.final_head_sha));
-                    remaining = remaining.saturating_sub(1);
-                    continue;
+                    if store
+                        .reserve_judgment(&target, final_head_sha, limit)
+                        .await?
+                    {
+                        items.push(item);
+                        targets.push((target, row.final_head_sha));
+                        continue;
+                    }
                 }
             }
             if unchanged_result {

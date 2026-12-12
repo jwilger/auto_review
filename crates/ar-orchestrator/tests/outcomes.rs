@@ -707,6 +707,25 @@ async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
         assert_eq!(rows.first().ok_or("no rows")?.outcome, "addressed");
         assert_eq!(rows.get(2).ok_or("no removal")?.outcome, "unknown");
     }
+    store
+        .record_feedback(
+            &FindingKey {
+                finding_id: "near".into(),
+                review_id: 1,
+            },
+            &Feedback {
+                actor_is_author: true,
+                actor_login: "author".into(),
+                created_at: 11,
+                reason: None,
+                source_comment_id: 7,
+                verb: FeedbackVerb::Addressed,
+            },
+        )
+        .await?;
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
     assert_eq!(model.call_count(), 1);
     let requests = model.requests();
     let prompt = &requests

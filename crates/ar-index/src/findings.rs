@@ -174,6 +174,14 @@ pub trait FindingStore: Send + Sync {
     async fn record_run(&self, run: &ReviewRun) -> Result<(), sqlx::Error> {
         self.record_findings(run, &[]).await
     }
+    /// Spend one PR judgment slot before dispatch. A reservation survives
+    /// feedback and process failure until the finding itself expires.
+    async fn reserve_judgment(
+        &self,
+        key: &FindingKey,
+        final_head_sha: &str,
+        limit: usize,
+    ) -> Result<bool, sqlx::Error>;
     /// Bind an inline comment to a posted marker.
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error>;
     /// Set the first automatic outcome or update one on the same head.

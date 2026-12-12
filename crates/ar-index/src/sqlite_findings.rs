@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS review_findings (
 );
 CREATE INDEX IF NOT EXISTS findings_pr ON review_findings(provider, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS findings_posted ON review_findings(posted_at);
+CREATE TABLE IF NOT EXISTS judgment_slots (
+    finding_id TEXT NOT NULL, review_id INTEGER NOT NULL, final_head_sha TEXT NOT NULL,
+    provider TEXT NOT NULL, owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+    PRIMARY KEY(finding_id, review_id, final_head_sha),
+    FOREIGN KEY(finding_id, review_id) REFERENCES review_findings(finding_id, review_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS slots_pr ON judgment_slots(provider, owner, repo, pr_number);
 CREATE TABLE IF NOT EXISTS finding_feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, finding_id TEXT NOT NULL,
     review_id INTEGER NOT NULL, verb TEXT NOT NULL, actor_login TEXT NOT NULL,
@@ -241,6 +248,36 @@ impl<T: Database> FindingStore for T {
             .await?;
         }
         tx.commit().await
+    }
+
+    #[inline]
+    async fn reserve_judgment(
+        &self,
+        key: &FindingKey,
+        final_head_sha: &str,
+        limit: usize,
+    ) -> Result<bool, sqlx::Error> {
+        // One SQLite write serializes competing evaluators without holding
+        // a database transaction open across the provider call.
+        Ok(sqlx::query(
+            "INSERT INTO judgment_slots
+             (finding_id, review_id, final_head_sha, provider, owner, repo, pr_number)
+             SELECT finding_id, review_id, ?, provider, owner, repo, pr_number
+             FROM review_findings f
+             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+               AND (SELECT count(*) FROM judgment_slots s
+                    WHERE s.provider=f.provider AND s.owner=f.owner
+                      AND s.repo=f.repo AND s.pr_number=f.pr_number) < ?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(final_head_sha)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .execute(self.pool())
+        .await?
+        .rows_affected()
+            == 1)
     }
 
     #[inline]
