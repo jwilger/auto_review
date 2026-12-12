@@ -48,14 +48,6 @@ const PAGINATION_MAX_PAGES: u32 = 100;
 /// (which can be tuned per-instance via `app.ini`).
 const PAGINATION_PAGE_SIZE: usize = 50;
 
-/// Submission reconciliation requires explicit proof of completeness.
-enum ReviewListing {
-    /// Read through an empty page when headers are unavailable and limits can be clamped.
-    InlineComments,
-    /// Fail closed without pagination metadata.
-    Submission,
-}
-
 /// Forgejo REST client.
 ///
 /// Wraps a `reqwest::Client` with auth + base URL + JSON helpers. Constructed
@@ -802,13 +794,36 @@ impl Client {
         Ok(resp.id)
     }
 
-    /// Share validation of page counts, server clamps and duplicate review IDs.
-    async fn review_inventory(
+    /// Resolve the configured server-side pagination clamp.
+    async fn review_inventory_page_limit(&self) -> Result<usize, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct ApiSettings {
+            max_response_items: usize,
+        }
+        let url = self
+            .url("settings/api")
+            .map_err(|error| host_error(&error))?;
+        let settings: ApiSettings = json_get(&self.http, url)
+            .await
+            .map_err(|error| host_error(&error))?;
+        if settings.max_response_items == 0 {
+            return Err(ar_forge::HostError::new("invalid Forgejo API page size"));
+        }
+        Ok(settings.max_response_items.min(PAGINATION_PAGE_SIZE))
+    }
+
+    /// Read the complete review inventory for submission reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a page is unreadable or the inventory exceeds the
+    /// pagination budget.
+    #[inline]
+    pub async fn review_submission_inventory(
         &self,
         owner: &str,
         repo: &str,
         n: u64,
-        listing: ReviewListing,
     ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
         let mut all = Vec::new();
         let mut effective_limit = None;
@@ -863,12 +878,6 @@ impl Client {
                 }
                 continue;
             }
-            if expected_total.is_none() && matches!(listing, ReviewListing::InlineComments) {
-                if visible == 0 {
-                    return Ok(all);
-                }
-                continue;
-            }
             let count = total.ok_or_else(incomplete)?;
             if all.len() == count {
                 return Ok(all);
@@ -894,41 +903,6 @@ impl Client {
             }
         }
         Err(incomplete())
-    }
-
-    /// Resolve the configured server-side pagination clamp.
-    async fn review_inventory_page_limit(&self) -> Result<usize, ar_forge::HostError> {
-        #[derive(Deserialize)]
-        struct ApiSettings {
-            max_response_items: usize,
-        }
-        let url = self
-            .url("settings/api")
-            .map_err(|error| host_error(&error))?;
-        let settings: ApiSettings = json_get(&self.http, url)
-            .await
-            .map_err(|error| host_error(&error))?;
-        if settings.max_response_items == 0 {
-            return Err(ar_forge::HostError::new("invalid Forgejo API page size"));
-        }
-        Ok(settings.max_response_items.min(PAGINATION_PAGE_SIZE))
-    }
-
-    /// Read the complete review inventory for submission reconciliation.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a page is unreadable or the inventory exceeds the
-    /// pagination budget.
-    #[inline]
-    pub async fn review_submission_inventory(
-        &self,
-        owner: &str,
-        repo: &str,
-        n: u64,
-    ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
-        self.review_inventory(owner, repo, n, ReviewListing::Submission)
-            .await
     }
 
     /// Edit a pull request's title and/or body. Only the provided fields are
@@ -1234,7 +1208,7 @@ impl ar_forge::ReviewHost for Client {
         }
 
         let reviews = self
-            .review_inventory(owner, repo, pr_number, ReviewListing::InlineComments)
+            .review_submission_inventory(owner, repo, pr_number)
             .await?;
         let mut comments = Vec::new();
         for review in reviews {

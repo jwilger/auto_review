@@ -20,13 +20,12 @@ mod tests {
 
     #[tokio::test]
     #[expect(clippy::expect_used, reason = "assert public host response")]
-    async fn inline_review_comments_page_without_inventory_headers() {
+    async fn inline_review_comments_reject_ambiguous_empty_page() {
         let (server, client) = setup("15.0.0", json!({})).await;
-        // The instance can silently clamp the requested 50 rows to one.
+        // A pending review can be hidden after pagination, leaving an empty first page.
         for (page, rows) in [
-            ("1", json!([{"id":1,"comments_count":0}])),
-            ("2", json!([{"id":51}])),
-            ("3", json!([])),
+            ("1", json!([])),
+            ("2", json!([{"id":51,"comments_count":1}])),
         ] {
             reviews(
                 &server,
@@ -35,19 +34,10 @@ mod tests {
             )
             .await;
         }
-        review_comments(
-            &server,
-            51,
-            json!([comment(51, 99, 42, -9, "2026-11-20T00:00:00Z")]),
-        )
-        .await;
-        let rows = client
+        client
             .list_inline_review_comments("acme", "demo", 7)
             .await
-            .expect("inventory");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].review_id, Some(51));
-        assert_eq!(rows[0].line, None);
+            .expect_err("cannot prove the inventory is complete");
     }
 
     #[tokio::test]
