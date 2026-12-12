@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub enum EvaluationSource {
     Deterministic,
     LlmJudge,
+    /// No model judgment attempted because evidence or allowance was missing.
+    Skipped,
 }
 
 /// Supported feedback replies.
@@ -151,6 +153,15 @@ pub struct StoredFinding {
 /// State shared by review dispatch and operator maintenance.
 #[async_trait]
 pub trait FindingStore: Send + Sync {
+    /// Register state and snapshot findings atomically before external work.
+    /// A later evaluation of the same head owns its state, even if an older
+    /// model response arrives last.
+    async fn begin_evaluation(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Return only this provider and PR, in posting order.
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error>;
     /// Remove runs and their findings and feedback strictly before the Unix cutoff.
@@ -172,6 +183,17 @@ pub trait FindingStore: Send + Sync {
     async fn record_run(&self, run: &ReviewRun) -> Result<(), sqlx::Error> {
         self.record_findings(run, &[]).await
     }
+    /// Count spent slots for work planning. Only a reservation authorizes a call.
+    async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error>;
+    /// Reserve only for the latest head registered by `begin_evaluation`.
+    /// A reservation survives
+    /// feedback and process failure until the finding itself expires.
+    async fn reserve_judgment(
+        &self,
+        key: &FindingKey,
+        final_head_sha: &str,
+        limit: usize,
+    ) -> Result<bool, sqlx::Error>;
     /// Bind an inline comment to a posted marker.
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error>;
     /// Set the first automatic outcome or update one on the same head.
@@ -184,7 +206,8 @@ pub trait FindingStore: Send + Sync {
         self.set_outcome_if_current(key, evaluation, None).await
     }
     /// Change heads only when the stored SHA is still the one observed
-    /// before comparison. Preserve feedback and same-head judgments.
+    /// before comparison and no other head has superseded this request.
+    /// Preserve feedback and same-head judgments.
     async fn set_outcome_if_current(
         &self,
         key: &FindingKey,

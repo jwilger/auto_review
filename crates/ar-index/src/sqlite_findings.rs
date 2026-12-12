@@ -1,6 +1,7 @@
 //! Persistent review runs and per-comment state.
 use crate::findings::{
-    Evaluation, Feedback, Finding, FindingKey, FindingPr, FindingStore, ReviewRun, StoredFinding,
+    Evaluation, EvaluationSource, Feedback, Finding, FindingKey, FindingPr, FindingStore,
+    ReviewRun, StoredFinding,
 };
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -33,6 +34,14 @@ CREATE TABLE IF NOT EXISTS review_findings (
 );
 CREATE INDEX IF NOT EXISTS findings_pr ON review_findings(provider, owner, repo, pr_number);
 CREATE INDEX IF NOT EXISTS findings_posted ON review_findings(posted_at);
+CREATE TABLE IF NOT EXISTS judgment_slots (
+    finding_id TEXT NOT NULL, review_id INTEGER NOT NULL, final_head_sha TEXT NOT NULL,
+    provider TEXT NOT NULL, owner TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL,
+    outcome TEXT, reason TEXT, judged_at INTEGER,
+    PRIMARY KEY(finding_id, review_id, final_head_sha),
+    FOREIGN KEY(finding_id, review_id) REFERENCES review_findings(finding_id, review_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS slots_pr ON judgment_slots(provider, owner, repo, pr_number);
 CREATE TABLE IF NOT EXISTS finding_feedback (
     id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, finding_id TEXT NOT NULL,
     review_id INTEGER NOT NULL, verb TEXT NOT NULL, actor_login TEXT NOT NULL,
@@ -137,6 +146,52 @@ impl SqliteFindingStore {
 
 #[async_trait]
 impl<T: Database> FindingStore for T {
+    #[inline]
+    async fn begin_evaluation(
+        &self,
+        pr: &FindingPr,
+        head: &str,
+        state: &str,
+    ) -> Result<Vec<StoredFinding>, sqlx::Error> {
+        let mut tx = self.pool().begin().await?;
+        // Keep one observation per retained finding. Do not change the
+        // recorded state of an older head until its replacement commits.
+        sqlx::query(
+            "UPDATE review_findings SET observed_head=?, observed_state=?,
+                pr_state_at_eval=CASE WHEN final_head_sha=? THEN ? ELSE pr_state_at_eval END
+             WHERE provider=? AND owner=? AND repo=? AND pr_number=?
+             AND outcome_source IS NOT 'feedback'
+             AND (observed_head IS NOT ? OR observed_state IS NOT ?
+                  OR (final_head_sha=? AND pr_state_at_eval IS NOT ?))",
+        )
+        .bind(head)
+        .bind(state)
+        .bind(head)
+        .bind(state)
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .bind(head)
+        .bind(state)
+        .bind(head)
+        .bind(state)
+        .execute(&mut *tx)
+        .await?;
+        let rows = sqlx::query_as(
+            "SELECT * FROM review_findings WHERE provider=? AND owner=? AND repo=?
+             AND pr_number=? ORDER BY posted_at, rowid",
+        )
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
     #[inline]
     async fn findings_for_pr(&self, pr: &FindingPr) -> Result<Vec<StoredFinding>, sqlx::Error> {
         sqlx::query_as(
@@ -244,6 +299,53 @@ impl<T: Database> FindingStore for T {
     }
 
     #[inline]
+    async fn recorded_judgment_slots(&self, pr: &FindingPr) -> Result<usize, sqlx::Error> {
+        let spent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM judgment_slots WHERE provider=? AND owner=? AND repo=?
+             AND pr_number=?",
+        )
+        .bind(&pr.provider)
+        .bind(&pr.owner)
+        .bind(&pr.repo)
+        .bind(sql_id(pr.pr_number)?)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(usize::try_from(spent).unwrap_or(usize::MAX))
+    }
+
+    #[inline]
+    async fn reserve_judgment(
+        &self,
+        key: &FindingKey,
+        final_head_sha: &str,
+        limit: usize,
+    ) -> Result<bool, sqlx::Error> {
+        // One SQLite write serializes competing evaluators without holding
+        // a database transaction open across the provider call.
+        Ok(sqlx::query(
+            "INSERT INTO judgment_slots
+             (finding_id, review_id, final_head_sha, provider, owner, repo, pr_number)
+             SELECT finding_id, review_id, ?, provider, owner, repo, pr_number
+             FROM review_findings f
+             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+               AND observed_head=?
+               AND (SELECT count(*) FROM judgment_slots s
+                    WHERE s.provider=f.provider AND s.owner=f.owner
+                      AND s.repo=f.repo AND s.pr_number=f.pr_number) < ?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(final_head_sha)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(final_head_sha)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .execute(self.pool())
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    #[inline]
     async fn set_comment_id(&self, key: &FindingKey, comment_id: u64) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE review_findings SET comment_id=? WHERE finding_id=? AND review_id=?")
             .bind(sql_id(comment_id)?)
@@ -261,31 +363,67 @@ impl<T: Database> FindingStore for T {
         evaluation: &Evaluation,
         observed_final_head: Option<&str>,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool().begin().await?;
+        // Cache the paid result even if the current head changed during the call.
+        if matches!(evaluation.outcome_source, EvaluationSource::LlmJudge) {
+            sqlx::query(
+                "UPDATE judgment_slots SET outcome=?, reason=?, judged_at=?
+                 WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NULL",
+            )
+            .bind(evaluation.outcome)
+            .bind(&evaluation.outcome_reason)
+            .bind(evaluation.outcome_at)
+            .bind(&key.finding_id)
+            .bind(sql_id(key.review_id)?)
+            .bind(&evaluation.final_head_sha)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // A returning immutable head recovers its original verdict and timestamp.
         sqlx::query(
-            "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
-            final_head_sha=?, pr_state_at_eval=?
+            "WITH saved AS (
+                SELECT outcome, reason, judged_at FROM judgment_slots
+                WHERE finding_id=? AND review_id=? AND final_head_sha=? AND outcome IS NOT NULL
+             )
+             UPDATE review_findings SET
+            outcome=COALESCE((SELECT outcome FROM saved), ?),
+            outcome_source=CASE WHEN EXISTS(SELECT 1 FROM saved) THEN 'llm_judge' ELSE ? END,
+            outcome_at=COALESCE((SELECT judged_at FROM saved), ?),
+            outcome_reason=CASE WHEN EXISTS(SELECT 1 FROM saved) THEN (SELECT reason FROM saved) ELSE ? END,
+            final_head_sha=?, pr_state_at_eval=CASE
+                WHEN observed_head=? THEN observed_state
+                WHEN final_head_sha=? AND pr_state_at_eval IS NOT NULL THEN pr_state_at_eval
+                ELSE ? END
             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
+              AND (observed_head IS NULL OR observed_head=?)
               AND (final_head_sha IS ? OR final_head_sha IS ?)
-              AND (? <> 'deterministic' OR final_head_sha IS NOT ? OR
+              AND (final_head_sha IS NOT ? OR
                    (outcome_source IS NOT 'llm_judge' AND
-                    (? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
+                    (? <> 'deterministic' OR ? <> 'unknown' OR
+                     (outcome_source IS NOT 'skipped' AND outcome NOT IN ('pending', 'not_addressed')))))",
         )
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .bind(&evaluation.final_head_sha)
         .bind(evaluation.outcome)
         .bind(evaluation.outcome_source)
         .bind(evaluation.outcome_at)
         .bind(&evaluation.outcome_reason)
         .bind(&evaluation.final_head_sha)
+        .bind(&evaluation.final_head_sha)
+        .bind(&evaluation.final_head_sha)
         .bind(&evaluation.pr_state_at_eval)
         .bind(&key.finding_id)
         .bind(sql_id(key.review_id)?)
+        .bind(&evaluation.final_head_sha)
         .bind(observed_final_head)
         .bind(&evaluation.final_head_sha)
-        .bind(evaluation.outcome_source)
         .bind(&evaluation.final_head_sha)
+        .bind(evaluation.outcome_source)
         .bind(evaluation.outcome)
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await
     }
 }
 
@@ -306,6 +444,17 @@ async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Erro
     if !versioned {
         sqlx::query(
             "ALTER TABLE review_findings ADD COLUMN coordinate_version INTEGER NOT NULL DEFAULT 0",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    let observed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('review_findings') WHERE name='observed_head')",
+    ).fetch_one(&mut *tx).await?;
+    if !observed {
+        sqlx::raw_sql(
+            "ALTER TABLE review_findings ADD COLUMN observed_head TEXT;
+                       ALTER TABLE review_findings ADD COLUMN observed_state TEXT;",
         )
         .execute(&mut *tx)
         .await?;

@@ -533,6 +533,13 @@ Pick a value matching your worker
 capacity (CPU cores × something; rule of thumb: start at the
 number of CPU cores, raise if LLM I/O dominates).
 
+`AR_OUTCOME_MAX_JUDGED` sets the Cheap-tier finding allowance for the
+outcome evaluator (default 50 per PR, zero disables judgment). Remaining
+touched findings get an unknown outcome. A reservation counts against the
+PR until its finding expires, even when feedback supersedes the result
+or the process exits before the provider responds. Automatic close-event evaluation
+is pending integration.
+
 `AR_LLM_MAX_INFLIGHT` caps simultaneous LLM provider calls
 (`complete` and `embed`, across all tiers) for the whole process.
 `AR_REVIEW_CONCURRENCY` caps whole reviews, but one review can fan

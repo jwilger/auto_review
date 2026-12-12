@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdicts"],
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "verdict", "reason"],
+        "properties": {
+          "index": { "type": "integer" },
+          "verdict": { "type": "string", "enum": ["addressed", "not_addressed", "unclear"] },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}
