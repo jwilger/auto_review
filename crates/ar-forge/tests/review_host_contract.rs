@@ -176,3 +176,17 @@ async fn default_bot_login_is_an_error() {
 
     assert!(error.message().contains("bot login"), "{error}");
 }
+
+#[tokio::test]
+#[expect(
+    clippy::tests_outside_test_module,
+    clippy::expect_used,
+    reason = "this integration test expects the public trait default to fail"
+)]
+async fn default_inline_review_comments_is_an_error() {
+    let host: &dyn ar_forge::ReviewHost = &FakeHost;
+
+    host.list_inline_review_comments("owner", "repo", 7)
+        .await
+        .expect_err("unsupported hosts cannot report an empty inventory");
+}

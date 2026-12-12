@@ -15,7 +15,7 @@ use core::time::Duration;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -1187,6 +1187,75 @@ impl ar_forge::ReviewHost for Client {
         self.list_changed_files(owner, repo, pr_number)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Row {
+            body: String,
+            extra_lines_count: Option<u64>,
+            id: u64,
+            #[serde(alias = "old_position")]
+            original_position: Option<u64>,
+            path: String,
+            position: Option<u64>,
+            resolver: Option<IgnoredAny>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let reviews = self
+            .review_submission_inventory(owner, repo, pr_number)
+            .await?;
+        let mut comments = Vec::new();
+        for review in reviews {
+            if review.comments_count == Some(0) {
+                continue;
+            }
+            // Only the review list is paginated. Each review returns all its comments.
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{}/comments",
+                    review.id
+                ))
+                .map_err(|error| host_error(&error))?;
+            let rows: Vec<Row> = json_get(&self.http, url)
+                .await
+                .map_err(|error| host_error(&error))?;
+            for row in rows {
+                let (line, side) = match (row.position, row.original_position) {
+                    (Some(line), _) if line > 0 => (Some(line), Some(ar_forge::DiffSide::New)),
+                    (_, Some(line)) if line > 0 => (Some(line), Some(ar_forge::DiffSide::Old)),
+                    _ => (None, None),
+                };
+                let line_end = match (line, row.extra_lines_count) {
+                    (Some(start), Some(extra)) if extra > 0 => {
+                        Some(start.checked_add(extra).ok_or_else(|| {
+                            ar_forge::HostError::new("invalid Forgejo comment range")
+                        })?)
+                    }
+                    _ => None,
+                };
+                comments.push(ar_forge::InlineReviewComment {
+                    author: row.user.map_or_else(String::new, |user| user.login),
+                    body: row.body,
+                    id: row.id,
+                    in_reply_to: None,
+                    line,
+                    line_end,
+                    path: row.path,
+                    resolved: Some(row.resolver.is_some()),
+                    review_id: Some(review.id),
+                    side,
+                });
+            }
+        }
+        Ok(comments)
     }
 
     #[inline]

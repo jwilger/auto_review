@@ -23,7 +23,9 @@ use async_trait::async_trait;
 use core::time::Duration;
 use jsonwebtoken::errors::Error as JwtError;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LINK, USER_AGENT,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -398,6 +400,18 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .list_changed_files(owner, repo, pr_number, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        self.client
+            .list_inline_review_comments(owner, repo, pr_number, &self.installation_token)
+            .await
     }
 
     #[inline]
@@ -911,6 +925,23 @@ impl Client {
         }
     }
 
+    /// Decode an installation GET with the usual bounded API errors.
+    async fn decode_installation_get<T>(response: reqwest::Response) -> Result<T, Error>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: cap_for_error(&body),
+            });
+        }
+
+        Ok(serde_json::from_str(&body)?)
+    }
+
     /// Dismiss one review using the installation's permission.
     async fn dismiss_review(
         &self,
@@ -1373,23 +1404,8 @@ impl Client {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let auth_value = Self::installation_auth_header(installation_token)?;
-        let response = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, auth_value)
-            .send()
-            .await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&body),
-            });
-        }
-
-        Ok(serde_json::from_str(&body)?)
+        let response = self.installation_get(url, installation_token).await?;
+        Self::decode_installation_get(response).await
     }
 
     /// The `Authorization` header value for an installation token, marked
@@ -1405,6 +1421,21 @@ impl Client {
             })?;
         auth_value.set_sensitive(true);
         Ok(auth_value)
+    }
+
+    /// Send an installation GET and preserve pagination headers.
+    async fn installation_get(
+        &self,
+        url: Url,
+        installation_token: &str,
+    ) -> Result<reqwest::Response, Error> {
+        let auth_value = Self::installation_auth_header(installation_token)?;
+        Ok(self
+            .http
+            .get(url)
+            .header(AUTHORIZATION, auth_value)
+            .send()
+            .await?)
     }
 
     /// Mint (or reuse a cached) installation access token.
@@ -1552,6 +1583,76 @@ impl Client {
             }
         }
         Ok(all)
+    }
+
+    /// Read inline anchors from the PR-wide endpoint, including replies.
+    async fn list_inline_review_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        token: &str,
+    ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+        #[derive(Deserialize)]
+        struct Comment {
+            body: String,
+            id: u64,
+            in_reply_to_id: Option<u64>,
+            line: Option<u64>,
+            path: String,
+            pull_request_review_id: Option<u64>,
+            side: Option<String>,
+            start_line: Option<u64>,
+            user: Option<ar_forge::PrReviewCommentUser>,
+        }
+
+        let mut all = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            let url = self
+                .url(&format!(
+                    "repos/{owner}/{repo}/pulls/{number}/comments?page={page}&per_page=100"
+                ))
+                .map_err(|error| host_error(&error))?;
+            let response = self
+                .installation_get(url, token)
+                .await
+                .map_err(|error| host_error(&error))?;
+            // GitHub links to previous pages even when the last page is full.
+            // Keep the short-page fallback for responses without Link headers.
+            let links = response.headers().get_all(LINK);
+            let has_links = links.iter().next().is_some();
+            let has_next = links.iter().any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|link| link.contains(r#"rel="next""#))
+            });
+            let rows: Vec<Comment> = Self::decode_installation_get(response)
+                .await
+                .map_err(|error| host_error(&error))?;
+            let complete = !has_next && (has_links || rows.len() < 100);
+            all.extend(rows.into_iter().map(|row| ar_forge::InlineReviewComment {
+                author: row.user.map_or_else(String::new, |user| user.login),
+                body: row.body,
+                id: row.id,
+                in_reply_to: row.in_reply_to_id,
+                line: row.line.map(|end| row.start_line.unwrap_or(end)),
+                line_end: row.start_line.and(row.line),
+                path: row.path,
+                resolved: None,
+                review_id: row.pull_request_review_id,
+                side: match (row.line, row.side.as_deref()) {
+                    (Some(_), Some("LEFT")) => Some(ar_forge::DiffSide::Old),
+                    (Some(_), Some("RIGHT")) => Some(ar_forge::DiffSide::New),
+                    _ => None,
+                },
+            }));
+            if complete {
+                return Ok(all);
+            }
+        }
+        Err(ar_forge::HostError::new(
+            "incomplete GitHub inline comment pagination",
+        ))
     }
 
     /// List a pull request's conversation comments, up to 30 pages of 100.
