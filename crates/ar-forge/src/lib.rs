@@ -255,7 +255,7 @@ pub trait ReviewHost: Send + Sync {
 
     /// Whether pagination may have omitted files at this result length.
     #[inline]
-    fn file_list_may_be_capped(&self, _count: usize) -> bool {
+    async fn file_list_may_be_capped(&self, _count: usize) -> bool {
         false
     }
 

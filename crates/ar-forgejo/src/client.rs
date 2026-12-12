@@ -1059,7 +1059,14 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
-    fn file_list_may_be_capped(&self, count: usize) -> bool {
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        // A short first page can still be full on a server with a lower limit.
+        if count > 0 && count < PAGINATION_PAGE_SIZE {
+            return self
+                .review_inventory_page_limit()
+                .await
+                .map_or(true, |limit| count >= limit);
+        }
         usize::try_from(PAGINATION_MAX_PAGES)
             .is_ok_and(|pages| count >= pages.saturating_mul(PAGINATION_PAGE_SIZE))
     }
@@ -1471,6 +1478,23 @@ mod tests {
 
         let diff = client.get_pr_diff("o", "r", 7).await.expect("diff");
         assert!(diff.contains("+hi"));
+    }
+
+    #[tokio::test]
+    async fn short_file_page_can_reach_server_limit() {
+        use ar_forge::ReviewHost as _;
+        let (server, client) = mock_client().await;
+        let limit: usize = 25;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/settings/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "max_response_items": limit
+            })))
+            .mount(&server)
+            .await;
+        assert!(!client.file_list_may_be_capped(24).await);
+        assert!(client.file_list_may_be_capped(25).await);
+        assert!(client.file_list_may_be_capped(5000).await);
     }
 
     #[tokio::test]

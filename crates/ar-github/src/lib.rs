@@ -287,7 +287,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
-    fn file_list_may_be_capped(&self, count: usize) -> bool {
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
         usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| count >= pages.saturating_mul(100))
     }
 

@@ -65,7 +65,8 @@ Even with `error`, Errors always request changes. Both size limits default to
 zero (unlimited). `max_changed_files` counts the full PR. `max_changed_lines`
 counts additions plus deletions, using only the delta on incremental reviews.
 A change exactly at the limit passes. The bot defers to a human if the host
-file list reaches its pagination cap or if a truncated local delta prevents
+file list reaches its pagination cap, if a short first page could be full
+under Forgejo’s server limit, or if a truncated local delta prevents
 checking a line limit. Invalid approval values also defer to a human while
 preserving the other repository settings.
 

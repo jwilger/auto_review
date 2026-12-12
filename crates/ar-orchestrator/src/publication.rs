@@ -71,8 +71,8 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
-    fn file_list_may_be_capped(&self, count: usize) -> bool {
-        self.host.file_list_may_be_capped(count)
+    async fn file_list_may_be_capped(&self, count: usize) -> bool {
+        self.host.file_list_may_be_capped(count).await
     }
 
     async fn get_compare_diff(

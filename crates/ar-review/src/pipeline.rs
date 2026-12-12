@@ -929,7 +929,7 @@ pub async fn review_pull_request_with_increment(
 }
 
 /// Identify missing evidence that prevents a confident recommendation.
-fn approval_flags(
+async fn approval_flags(
     args: &ReviewArgs<'_>,
     file_count: usize,
     policy: &ApprovalPolicy,
@@ -938,7 +938,8 @@ fn approval_flags(
     if args.approval.is_err() {
         flags.push("invalid approval policy");
     }
-    if args.changed_files_override.is_none() && args.host.file_list_may_be_capped(file_count) {
+    if args.changed_files_override.is_none() && args.host.file_list_may_be_capped(file_count).await
+    {
         flags.push("incomplete file list");
     }
     if policy.max_changed_lines > 0 && args.increment_truncated {
@@ -1022,7 +1023,7 @@ pub async fn review_pull_request_with_workspace(
     let bot_login = args.host.bot_login().await.unwrap_or_default();
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
-    let flags = approval_flags(&args, changed_files.len(), policy);
+    let flags = approval_flags(&args, changed_files.len(), policy).await;
     let inputs = ApprovalInputs {
         flags,
         author_login: args.author_login,
@@ -1253,7 +1254,7 @@ mod tests {
             })
         }
 
-        fn file_list_may_be_capped(&self, count: usize) -> bool {
+        async fn file_list_may_be_capped(&self, count: usize) -> bool {
             self.capped && count == 1
         }
 
