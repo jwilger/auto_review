@@ -7,11 +7,21 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("repository host error: {message}")]
 pub struct HostError {
+    /// A failed prerequisite prevented sending the write.
+    before_write: bool,
     /// Human-readable failure description, rendered by `Display`.
     message: String,
 }
 
 impl HostError {
+    /// Mark a failed prerequisite so callers cannot mistake it for a refused mutation.
+    #[must_use = "the returned error identifies an unattempted write"]
+    #[inline]
+    pub fn before_write(mut self) -> Self {
+        self.before_write = true;
+        self
+    }
+
     #[must_use = "reading the message has no side effect"]
     #[inline]
     pub fn message(&self) -> &str {
@@ -21,8 +31,16 @@ impl HostError {
     #[inline]
     pub fn new(message: impl Into<String>) -> Self {
         Self {
+            before_write: false,
             message: message.into(),
         }
+    }
+
+    /// Whether the client knows that the write was never attempted.
+    #[must_use = "the result distinguishes skipped writes from refusals"]
+    #[inline]
+    pub fn write_skipped(&self) -> bool {
+        self.before_write
     }
 }
 
@@ -228,7 +246,8 @@ pub trait ReviewHost: Send + Sync {
         let _: &str = message;
         Err(HostError::new(format!(
             "review dismissal not available for {owner}/{repo}#{pr_number} review {review_id}"
-        )))
+        ))
+        .before_write())
     }
 
     /// Replace the body of an existing top-level issue/PR comment.

@@ -121,7 +121,13 @@ pub(super) async fn try_dismiss(
                 "could not dismiss stale change request"
             );
         })
-        .map_err(DismissFailure::Refused)?;
+        .map_err(|error| {
+            if error.write_skipped() {
+                DismissFailure::Lookup(error)
+            } else {
+                DismissFailure::Refused(error)
+            }
+        })?;
     Ok(Cleared::Dismissed)
 }
 

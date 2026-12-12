@@ -359,7 +359,10 @@ impl ar_forge::ReviewHost for AppReviewHost {
         review_id: u64,
         message: &str,
     ) -> Result<(), ar_forge::HostError> {
-        let token = self.token(owner, repo).await?;
+        let token = self
+            .token(owner, repo)
+            .await
+            .map_err(ar_forge::HostError::before_write)?;
         self.client
             .dismiss_review(owner, repo, pr_number, review_id, message, &token)
             .await

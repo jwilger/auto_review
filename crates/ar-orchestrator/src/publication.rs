@@ -74,6 +74,22 @@ impl ReviewHost for PublicationHost<'_> {
             .await
     }
 
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), HostError> {
+        self.check(owner, repo, pr_number)
+            .await
+            .map_err(HostError::before_write)?;
+        self.host
+            .dismiss_review(owner, repo, pr_number, review_id, message)
+            .await
+    }
+
     async fn file_list_may_be_capped(&self, count: usize) -> bool {
         self.host.file_list_may_be_capped(count).await
     }
@@ -145,6 +161,17 @@ impl ReviewHost for PublicationHost<'_> {
         pr_number: u64,
     ) -> Result<Vec<PullReviewSummary>, HostError> {
         self.host.list_pull_reviews(owner, repo, pr_number).await
+    }
+
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, HostError> {
+        self.host
+            .list_pull_reviews_for_update(owner, repo, pr_number)
+            .await
     }
 
     async fn post_commit_status(
