@@ -34,6 +34,7 @@ const KNOWN_APPROVAL_KEYS: &[&str] = &[
     "max_changed_files",
     "max_changed_lines",
     "max_finding_severity",
+    "mode",
 ];
 
 /// Allow-list of the keys inside a `pr_metadata_check` mapping.

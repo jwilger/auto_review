@@ -576,6 +576,16 @@ quotes so humans can see the trigger. PR authors can still resolve a
 false block by editing the PR metadata or asking a maintainer to
 change the gate configuration on the base branch.
 
+On Forgejo and GitHub, automatic approval for merge readiness requires
+`approval.mode: on` on the trusted base branch and a deterministic Ready
+recommendation. The default `shadow` reports eligibility. Every mode keeps
+blocking findings and failed checks blocking. Before commenting, the bot
+attempts to dismiss its own stale change request. A failed dismissal can
+trigger a logged, explicitly labeled clearing approval in `on` or `shadow`
+even when human review is recommended. Branch protection can count that
+approval. Automatic approval is forbidden in `off`, for self-authored PRs
+and when the reviewer or author cannot be identified.
+
 On Forgejo and GitHub, a chat approval requires the host-reported
 commenter login to be listed in the PR base branch's
 `override_approvers`. An empty list disables approvals through chat.

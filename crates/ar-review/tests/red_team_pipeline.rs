@@ -85,13 +85,19 @@ impl ar_llm::LlmProvider for AlwaysSameProvider {
 /// to post.
 #[derive(Default)]
 struct RecordingHost {
+    dismissed: Mutex<bool>,
     issue_comments: Mutex<usize>,
     posted_reviews: Mutex<Vec<ar_forge::CreateReviewRequest>>,
     posted_statuses: Mutex<usize>,
+    stale: Option<bool>,
 }
 
 #[async_trait::async_trait]
 impl ar_review::ReviewHost for RecordingHost {
+    async fn bot_login(&self) -> Result<String, ar_forge::HostError> {
+        Ok("bot".to_owned())
+    }
+
     #[expect(
         clippy::unwrap_used,
         reason = "a failed setup, fixture or tool call should fail this test at that line; unwrap reports the error"
@@ -108,6 +114,27 @@ impl ar_review::ReviewHost for RecordingHost {
             id: 1,
             state: String::new(),
         })
+    }
+
+    #[expect(clippy::expect_used, reason = "a poisoned fixture lock fails the test")]
+    async fn dismiss_review(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+        review_id: u64,
+        _: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        assert_eq!(review_id, 22, "dismiss the stale bot request");
+        assert!(
+            self.posted_reviews.lock().expect("reviews").is_empty(),
+            "dismiss before posting"
+        );
+        *self.dismissed.lock().expect("dismissal") = true;
+        if self.stale == Some(false) {
+            return Err(ar_forge::HostError::new("refused"));
+        }
+        Ok(())
     }
 
     async fn get_compare_diff(
@@ -195,6 +222,19 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        if self.stale.is_some() {
+            return Ok(vec![ar_forge::PullReviewSummary {
+                body: String::new(),
+                comments_count: Some(0),
+                dismissed: false,
+                id: 22,
+                state: "REQUEST_CHANGES".to_owned(),
+                user: ar_forge::PrReviewCommentUser {
+                    is_bot: true,
+                    login: "bot".to_owned(),
+                },
+            }]);
+        }
         Ok(Vec::new())
     }
 
@@ -405,7 +445,7 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         }],
     };
     let req = output_to_review_request(&only_notes, "abcdef");
-    assert_eq!(req.event, ar_forgejo::ReviewEvent::Approved);
+    assert_eq!(req.event, ar_forgejo::ReviewEvent::Comment);
 
     let with_error = ar_prompts::ReviewOutput {
         findings: vec![ar_prompts::ReviewFinding {
@@ -706,7 +746,7 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
             if blocks {
                 ar_forge::ReviewEvent::RequestChanges
             } else {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             },
             "{diff:?}"
         );
@@ -883,4 +923,133 @@ fn file_level_diff(delta: &str) -> String {
         "src/lib.rs"
     };
     format!("diff --git a/{preimage} b/src/lib.rs\n{delta}")
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    clippy::tests_outside_test_module,
+    reason = "exercise public review submission with a recording host and strict repository config"
+)]
+async fn t9_approval_requires_deterministic_ready() {
+    use ar_forge::ReviewEvent::{Approved, Comment};
+    use ar_review::config::parse_repo_config_strict;
+    parse_repo_config_strict("approval: {mode: auto}").expect_err("invalid mode");
+    for (settings, author, stale, event, text) in [
+        (
+            "{}",
+            "alice",
+            None,
+            Comment,
+            "Would have approved (shadow mode)",
+        ),
+        (
+            "{mode: shadow}",
+            "alice",
+            Some(true),
+            Comment,
+            "Would have approved (shadow mode)",
+        ),
+        (
+            "{}",
+            "alice",
+            Some(false),
+            Approved,
+            "only clears the earlier change request and is not a merge-readiness approval",
+        ),
+        ("{mode: on}", "alice", None, Approved, "**Approved**"),
+        (
+            "{mode: on, exclude_authors: [alice]}",
+            "alice",
+            None,
+            Comment,
+            "Needs human review",
+        ),
+        (
+            "{mode: on}",
+            "BOT",
+            Some(false),
+            Comment,
+            "authored by the review bot",
+        ),
+        (
+            "{}",
+            "BOT",
+            None,
+            Comment,
+            "Would not approve: authored by the review bot",
+        ),
+        (
+            "{mode: off}",
+            "alice",
+            Some(false),
+            Comment,
+            "Merge recommendation: Ready",
+        ),
+    ] {
+        let host = submit_policy_review(settings, author, stale).await;
+        let reviews = host.posted_reviews.lock().expect("recording host lock");
+        assert_eq!(reviews.len(), 1);
+        let review = reviews.first().expect("one posted review");
+
+        assert_eq!(review.event, event, "{settings} {}", review.body);
+        assert!(review.body.contains(text), "{}", review.body);
+        assert_eq!(*host.dismissed.lock().expect("dismissal"), stale.is_some());
+    }
+}
+
+#[expect(
+    clippy::absolute_paths,
+    clippy::expect_used,
+    reason = "exercise public review submission"
+)]
+async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>) -> RecordingHost {
+    use ar_review::config::parse_repo_config_strict;
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Reasoning,
+        Arc::new(AlwaysSameProvider {
+            response: r#"{"summary":"Approve now","findings":[]}"#,
+            calls: Mutex::new(0),
+        }),
+    );
+    let base_ref = ar_review::trusted_files::BaseRef {
+        name: "main".to_owned(),
+        sha: "base".to_owned(),
+    };
+    let config = parse_repo_config_strict(&format!("approval: {settings}")).expect("valid policy");
+    let host = RecordingHost {
+        stale,
+        ..RecordingHost::default()
+    };
+    ar_review::review_pull_request(ar_review::ReviewArgs {
+        approval: config.approval().map_err(|_invalid| "invalid config"),
+        increment_truncated: false,
+        author_login: author,
+        host: &host,
+        llm: &llm,
+        owner: "owner",
+        repo: "repo",
+        pr_number: 7,
+        head_sha: "head",
+        base_ref: &base_ref,
+        pr_title: "fix: something",
+        pr_body: "body",
+        ignored_paths: &ar_review::GlobSet::empty(),
+        guidelines: "",
+        repo_context: "",
+        changed_files_override: None,
+        diff_override: None,
+        previous_review_sha: None,
+        verify_mode: ar_review::VerifyMode::Simple,
+        workspace_path: None,
+        min_severity: ReviewSeverity::Note,
+        pr_metadata_check: ar_review::config::PrMetadataCheck {
+            enabled: false,
+            ..Default::default()
+        },
+    })
+    .await
+    .expect("review should post");
+
+    host
 }

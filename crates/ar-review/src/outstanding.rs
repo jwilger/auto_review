@@ -33,6 +33,18 @@ pub enum Cleared {
     Unchanged,
 }
 
+/// Only a failed dismissal of a confirmed request permits a clearing approval.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) enum DismissFailure {
+    /// Could not confirm a prior request.
+    Lookup(HostError),
+    /// The dismissal call failed.
+    Refused(HostError),
+}
+
 /// Lookup and dismissal errors are separate from review submission.
 pub type DismissError = HostError;
 
@@ -52,20 +64,45 @@ pub async fn clear_stale_change_request(
     assessed_review_id: u64,
     head_sha: &str,
 ) -> Result<Cleared, DismissError> {
-    let bot_login = host.bot_login().await.inspect_err(|_| {
-        tracing::warn!(
-            owner,
-            repo,
-            pr,
-            "could not identify bot for review dismissal"
-        );
-    })?;
+    try_dismiss(host, owner, repo, pr, assessed_review_id, head_sha)
+        .await
+        .map_err(|failure| match failure {
+            DismissFailure::Lookup(error) | DismissFailure::Refused(error) => error,
+        })
+}
+
+/// Distinguish lookup failures from an attempted dismissal.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) async fn try_dismiss(
+    host: &dyn ReviewHost,
+    owner: &str,
+    repo: &str,
+    pr: u64,
+    assessed_review_id: u64,
+    head_sha: &str,
+) -> Result<Cleared, DismissFailure> {
+    let bot_login = host
+        .bot_login()
+        .await
+        .inspect_err(|_| {
+            tracing::warn!(
+                owner,
+                repo,
+                pr,
+                "could not identify bot for review dismissal"
+            );
+        })
+        .map_err(DismissFailure::Lookup)?;
     let reviews = host
         .list_pull_reviews_for_update(owner, repo, pr)
         .await
         .inspect_err(|_| {
             tracing::warn!(owner, repo, pr, "could not look up stale change request");
-        })?;
+        })
+        .map_err(DismissFailure::Lookup)?;
     let Some(review) = latest_bot_review(reviews, &bot_login) else {
         return Ok(Cleared::Unchanged);
     };
@@ -83,12 +120,17 @@ pub async fn clear_stale_change_request(
                 review_id = review.id,
                 "could not dismiss stale change request"
             );
-        })?;
+        })
+        .map_err(DismissFailure::Refused)?;
     Ok(Cleared::Dismissed)
 }
 
 /// Match before ordering. A later human review does not supersede the bot's.
-fn latest_bot_review(
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn latest_bot_review(
     reviews: Vec<PullReviewSummary>,
     bot_login: &str,
 ) -> Option<PullReviewSummary> {

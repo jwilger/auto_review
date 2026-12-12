@@ -6,6 +6,20 @@ use core::iter;
 use globset::{Glob, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
+/// Base-branch policy for automatic review events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Mode {
+    /// Never submit an approval.
+    Off,
+    /// Approve an eligible review.
+    On,
+    /// Report eligibility without approving, except to clear a refused dismissal.
+    #[default]
+    Shadow,
+}
+
 /// Additional repository restrictions. Built-in sensitive paths always apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -27,6 +41,8 @@ pub struct ApprovalPolicy {
     pub max_changed_lines: u64,
     /// Errors always request changes.
     pub max_finding_severity: ReviewSeverity,
+    /// Whether to act on a Ready recommendation.
+    pub mode: Mode,
 }
 
 impl Default for ApprovalPolicy {
@@ -39,6 +55,7 @@ impl Default for ApprovalPolicy {
             max_changed_files: 0,
             max_changed_lines: 0,
             max_finding_severity: ReviewSeverity::Warning,
+            mode: Mode::Shadow,
         }
     }
 }
@@ -72,7 +89,7 @@ pub struct ApprovalInputs<'review> {
 /// Human-readable explanation of a policy decision.
 pub type Reason = String;
 
-/// Advice only. The review event is computed independently.
+/// Deterministic eligibility, independent of the configured posting mode.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MergeRecommendation {
@@ -188,7 +205,7 @@ pub fn recommend(inputs: &ApprovalInputs<'_>, policy: &ApprovalPolicy) -> MergeR
     if author.is_empty() || inputs.bot_login.trim().is_empty() {
         return human("author or bot identity unavailable");
     }
-    if author.eq_ignore_ascii_case(inputs.bot_login) {
+    if author.eq_ignore_ascii_case(inputs.bot_login.trim()) {
         return human("authored by the review bot");
     }
     let matches = |login: &String| author.eq_ignore_ascii_case(login);

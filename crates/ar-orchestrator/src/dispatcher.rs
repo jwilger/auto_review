@@ -2667,7 +2667,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if resolves {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2777,7 +2777,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(
             reviews[0].3.event,
             if confirmed_revert && !reopened {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             } else {
                 ar_forge::ReviewEvent::RequestChanges
             },
@@ -2919,7 +2919,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::RequestChanges);
             } else {
                 assert_eq!(*resolved, ["thread-1"]);
-                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+                assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
             }
         }
     }
@@ -2951,7 +2951,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert_eq!(*host.resolved_threads.lock().unwrap(), ["thread-1"]);
         assert_eq!(
             host.review_requests.lock().unwrap()[0].3.event,
-            ar_forge::ReviewEvent::Approved
+            ar_forge::ReviewEvent::Comment
         );
     }
 
@@ -3006,7 +3006,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             if reopened {
                 ar_forge::ReviewEvent::RequestChanges
             } else {
-                ar_forge::ReviewEvent::Approved
+                ar_forge::ReviewEvent::Comment
             }
         );
         assert_eq!(reviews[0].3.comments.len(), 0);
@@ -3144,7 +3144,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("Base branch capacity is zero"));
     }
@@ -3177,7 +3177,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
         let posted = &reviews[0].3;
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.comments.is_empty(), "{:?}", posted.comments);
         assert!(!posted.body.contains("capacity is zero"));
     }
@@ -3236,7 +3236,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews.len(), 1);
-        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(reviews[0].3.event, ar_forge::ReviewEvent::Comment);
     }
 
     #[tokio::test]
@@ -3830,7 +3830,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let prompt = recorded.expect("review prompt");
         assert!(prompt.contains("pub fn new()"), "{prompt}");
         assert!(!prompt.contains("enabled: false"), "{prompt}");
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         posted
     }
 
@@ -3845,7 +3845,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         assert!(posted.body.contains(
             "Merge recommendation: Needs human review \u{2014} critical path `.auto_review.yaml`"
         ));
-        assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
+        assert_eq!(posted.event, ar_forge::ReviewEvent::Comment);
         assert!(posted.body.contains("Repository config changed"));
         assert!(posted.body.contains("enablde"), "{}", posted.body);
     }
@@ -5028,7 +5028,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .expect("both same-head reviews must publish");
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[1].3.event, ReviewEvent::RequestChanges);
-        assert_eq!(reviews[2].3.event, ReviewEvent::Approved);
+        assert_eq!(reviews[2].3.event, ReviewEvent::Comment);
         let seen = provider.seen.lock().unwrap();
         let prompt = &seen.last().unwrap().messages;
         assert!(prompt

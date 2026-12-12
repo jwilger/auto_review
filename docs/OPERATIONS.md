@@ -899,6 +899,29 @@ keeps the Forgejo version it probed at first use for the life of the process,
 so new review-thread capabilities (for example suggestion blocks on v18) are
 picked up only after a restart.
 
+### Migrating automatic approvals
+
+The default is now `shadow`. **Deployments whose branch protection relies
+on the bot's approval must set `approval.mode: on`** in the base branch's
+`.auto_review.yaml`. Use nested keys as shown below.
+
+```yaml
+approval:
+  mode: on
+```
+
+On both hosts, `on` approves only Ready reviews for merge readiness.
+`shadow` reports eligibility and `off` disables automatic approvals.
+Configure `critical_paths`, `allowed_authors`, `exclude_authors`,
+`max_finding_severity`, `max_changed_files` and `max_changed_lines` as
+described in the [user guide](./USER-GUIDE.md#merge-recommendation).
+There is no operator ceiling or `AR_APPROVAL_MAX_MODE` environment variable.
+
+Check dismissal permissions before rollout. If dismissal of the bot's
+previous change request fails, `on` and `shadow` allow a logged clearing
+approval. The host can count it as an approval despite its explanatory
+text. With `off`, manual intervention may be needed to clear the block.
+
 ## 9.1 Forgejo review-comment resolution gap
 
 Forgejo 15.0.0 does not provide a token-authenticated REST API for

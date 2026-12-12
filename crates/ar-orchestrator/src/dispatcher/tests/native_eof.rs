@@ -44,8 +44,7 @@ enum GitHubResolution {
 impl Forge {
     const fn follow_up_verdict(self) -> &'static str {
         match self {
-            Self::Forgejo => "APPROVED",
-            Self::GitHub(GitHubResolution::Granted) => "APPROVE",
+            Self::Forgejo | Self::GitHub(GitHubResolution::Granted) => "COMMENT",
             Self::GitHub(
                 GitHubResolution::Denied
                 | GitHubResolution::ReadbackFailed
@@ -350,12 +349,12 @@ fn posted_reviews(requests: &[Request], forge: Forge) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn forgejo_native_eof_revert_posts_approval() {
+async fn forgejo_native_eof_revert_posts_comment() {
     assert_native_eof_revert(Forge::Forgejo).await;
 }
 
 #[tokio::test]
-async fn github_native_eof_revert_posts_approval() {
+async fn github_native_eof_revert_posts_comment() {
     assert_native_eof_revert(Forge::GitHub(GitHubResolution::Granted)).await;
 }
 
@@ -510,7 +509,7 @@ fn assert_follow_up(requests: &[Request], forge: Forge, restored: &str) {
                 .contains("could not confirm"));
         }
         Forge::Forgejo | Forge::GitHub(GitHubResolution::Granted) => {
-            assert_resolution_before_approval(requests, forge);
+            assert_resolution_before_comment(requests, forge);
         }
     }
     if let Forge::GitHub(outcome) = forge {
@@ -534,8 +533,8 @@ fn assert_follow_up(requests: &[Request], forge: Forge, restored: &str) {
     }
 }
 
-fn assert_resolution_before_approval(requests: &[Request], forge: Forge) {
-    let approval_index = requests
+fn assert_resolution_before_comment(requests: &[Request], forge: Forge) {
+    let comment_index = requests
         .iter()
         .rposition(|request| {
             request.method.as_str() == "POST" && request.url.path() == forge.reviews_path()
@@ -552,11 +551,11 @@ fn assert_resolution_before_approval(requests: &[Request], forge: Forge) {
         })
         .unwrap();
     assert!(
-        resolve_index < approval_index,
-        "must resolve before posting approval"
+        resolve_index < comment_index,
+        "must resolve before posting a comment"
     );
     assert!(
-        requests[resolve_index..approval_index]
+        requests[resolve_index..comment_index]
             .iter()
             .skip(1)
             .any(|request| match forge {
@@ -566,6 +565,6 @@ fn assert_resolution_before_approval(requests: &[Request], forge: Forge) {
                         && body_partial_json(json!({"operationName": "ReviewThreads"}))
                             .matches(request),
             }),
-        "must read back the resolution before posting approval"
+        "must read back the resolution before posting a comment"
     );
 }

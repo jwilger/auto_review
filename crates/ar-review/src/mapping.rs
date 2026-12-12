@@ -1,6 +1,6 @@
 //! Map validated review output to a repository-host review request.
 
-use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy};
+use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommendation};
 use crate::diff::char_boundary_prefix;
 use crate::outstanding::FAILED_METADATA;
 use crate::threads::ThreadStatus;
@@ -47,7 +47,7 @@ pub(super) const UNCERTAINTY_FOOTER: &str = "\n\nThis possible blocker was not i
 /// - The review body starts with the verdict and counts derived from the
 ///   findings actually posted. Optional walkthrough and Mermaid follow.
 /// - `event` is `RequestChanges` if any finding has severity `Error`,
-///   otherwise `Approved`. Advisory findings are printed in the review body
+///   otherwise `Comment`. Advisory findings are printed in the review body
 ///   and never open conversations that require resolution.
 /// - Each unique blocking finding with a line anchor becomes one inline
 ///   `ReviewComment`; file-level blockers instead appear in the review body.
@@ -67,7 +67,7 @@ pub fn map_review(
     head_sha: &str,
     metadata_blocks: bool,
 ) -> CreateReviewRequest {
-    map_review_with_evidence(
+    let (mut request, _) = map_review_with_evidence(
         out,
         head_sha,
         metadata_blocks,
@@ -75,7 +75,9 @@ pub fn map_review(
         &ThreadStatus::default(),
         Vec::new(),
         ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
-    )
+    );
+    request.body = render_body(out, request.body);
+    request
 }
 
 /// Render unverified blockers with a request for clarifying evidence.
@@ -91,7 +93,7 @@ pub(super) fn map_review_with_evidence(
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
-) -> CreateReviewRequest {
+) -> (CreateReviewRequest, MergeRecommendation) {
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
     let mut suggestions = Vec::new();
@@ -120,12 +122,12 @@ pub(super) fn map_review_with_evidence(
     let event = if blockers > 0 || metadata_blocks || threads.blocks() {
         ReviewEvent::RequestChanges
     } else {
-        ReviewEvent::Approved
+        ReviewEvent::Comment
     };
     let verdict = if event == ReviewEvent::RequestChanges {
         "Changes requested"
     } else {
-        "Approved"
+        "Comment"
     };
     let advisory = suggestions.len();
     let metadata = if metadata_blocks { FAILED_METADATA } else { "" };
@@ -146,7 +148,8 @@ pub(super) fn map_review_with_evidence(
         inputs.flags.push("review threads require attention");
     }
     summary.push_str("\n\nMerge recommendation: ");
-    summary.push_str(&recommend(&inputs, policy).to_string());
+    let recommendation = recommend(&inputs, policy);
+    summary.push_str(&recommendation.to_string());
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
@@ -158,12 +161,15 @@ pub(super) fn map_review_with_evidence(
     );
     append_summary_findings(&mut summary, "Non-blocking suggestions", suggestions, &[]);
 
-    CreateReviewRequest {
-        body: render_body(out, summary),
-        commit_id: head_sha.to_owned(),
-        event,
-        comments,
-    }
+    (
+        CreateReviewRequest {
+            body: summary,
+            commit_id: head_sha.to_owned(),
+            event,
+            comments,
+        },
+        recommendation,
+    )
 }
 
 /// Render findings that must not open an inline conversation.
@@ -201,7 +207,11 @@ fn append_summary_findings(
 
 /// Render the top-level review body: summary, walkthrough and Mermaid
 /// sections, capped at [`REVIEW_BODY_MAX_BYTES`].
-fn render_body(out: &ReviewOutput, mut body: String) -> String {
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt normalizes restricted visibility"
+)]
+pub(super) fn render_body(out: &ReviewOutput, mut body: String) -> String {
     const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
     if !out.walkthrough.is_empty() {
         body.push_str("\n\n## Walkthrough\n\n");
@@ -514,11 +524,11 @@ mod tests {
     )]
     fn clean_output_is_an_approved_review_to_supersede_stale_request_changes() {
         let req = output_to_review_request(&output("lgtm", vec![]), "deadbeef");
-        assert_eq!(req.event, ReviewEvent::Approved);
+        assert_eq!(req.event, ReviewEvent::Comment);
         assert!(req.comments.is_empty());
         assert_eq!(
             req.body,
-            "**Approved** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Needs human review \u{2014} author or bot identity unavailable"
+            "**Comment** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Needs human review \u{2014} author or bot identity unavailable"
         );
         assert_eq!(req.commit_id, "deadbeef");
     }
@@ -546,7 +556,7 @@ mod tests {
         for severity in [ReviewSeverity::Warning, ReviewSeverity::Note] {
             let req =
                 output_to_review_request(&output("minor", vec![finding(severity, 7, None)]), "x");
-            assert_eq!(req.event, ReviewEvent::Approved);
+            assert_eq!(req.event, ReviewEvent::Comment);
             assert_eq!(req.comments.len(), 0);
             assert!(req.body.contains("Non-blocking suggestions"));
             assert!(req.body.contains("src/x.rs:7"));
@@ -620,7 +630,7 @@ mod tests {
             findings: vec![],
         };
         let req = output_to_review_request(&out, "x");
-        assert!(req.body.starts_with("**Approved**"));
+        assert!(req.body.starts_with("**Comment**"));
         assert!(!req.body.contains("TL;DR"));
         assert!(req.body.contains("## Walkthrough"));
         assert!(req.body.contains("a.rs"));
@@ -660,7 +670,7 @@ mod tests {
             findings: vec![],
         };
         let req = output_to_review_request(&out, "x");
-        assert!(req.body.starts_with("**Approved**"));
+        assert!(req.body.starts_with("**Comment**"));
         assert!(req
             .body
             .contains("unavailable\n\n## Walkthrough\n\nall the details"));

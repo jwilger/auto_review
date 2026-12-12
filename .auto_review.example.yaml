@@ -78,9 +78,13 @@ ignored_paths:
 override_approvers:
   - "jwilger"
 
-# Merge advice only. Zero means unlimited. Add globs to the built-in
+# Zero means unlimited. Add globs to the built-in
 # sensitive paths, and use host logins (case-insensitive) for authors.
 approval:
+  # shadow reports eligibility. on approves Ready reviews. off never approves
+  # automatically. In shadow or on, a refused dismissal of the bot's stale
+  # change request can trigger an explicitly labeled clearing approval.
+  mode: shadow
   max_finding_severity: warning
   max_changed_lines: 0
   max_changed_files: 0
