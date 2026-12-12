@@ -1,6 +1,6 @@
 //! Reconcile bot-owned blocking threads independently of new findings.
 
-use crate::mapping::UNCERTAINTY_FOOTER;
+use crate::mapping::{strip_marker, UNCERTAINTY_FOOTER};
 use crate::pipeline::ReviewArgs;
 use crate::workspace::{is_valid_git_sha, PreparedWorkspace};
 use ar_forge::{OwnedReviewThread, ReviewComment, ReviewThreadPosition};
@@ -199,7 +199,8 @@ pub(super) async fn reconcile(
 }
 
 /// Read provenance only from the final footer of a verified bot comment.
-fn split_comparison(body: &str) -> (&str, Option<&str>) {
+fn split_comparison(comment: &str) -> (&str, Option<&str>) {
+    let body = strip_marker(comment);
     let parsed = body
         .rsplit_once(COMPARISON_FOOTER)
         .and_then(|(finding, suffix)| {

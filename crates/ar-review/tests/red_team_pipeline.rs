@@ -458,7 +458,10 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
             category: ar_prompts::FindingCategory::Correctness,
         }],
     };
-    let req = output_to_review_request(&only_notes, "abcdef");
+    let req = output_to_review_request(
+        &only_notes,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
     assert_eq!(req.event, ar_forgejo::ReviewEvent::Comment);
 
     let with_error = ar_prompts::ReviewOutput {
@@ -474,7 +477,10 @@ fn t9_review_event_is_derived_from_severity_not_llm_input() {
         }],
         ..only_notes
     };
-    let req = output_to_review_request(&with_error, "abcdef");
+    let req = output_to_review_request(
+        &with_error,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
     assert_eq!(req.event, ar_forgejo::ReviewEvent::RequestChanges);
 }
 
@@ -608,6 +614,8 @@ async fn out_of_enum_finding_category_is_rejected_and_never_posted() {
     };
 
     let result = ar_review::review_pull_request(ar_review::ReviewArgs {
+        provider: "forgejo",
+        finding_feedback_hint: true,
         approval: Ok(ar_review::approval::ApprovalPolicy::default()),
         increment_truncated: false,
         author_login: "alice",
@@ -723,6 +731,8 @@ async fn file_level_blocker_requires_proven_rename_or_mode_change() {
         let diff = file_level_diff(delta);
         let host = RecordingHost::default();
         ar_review::review_pull_request(ar_review::ReviewArgs {
+            provider: "forgejo",
+            finding_feedback_hint: true,
             approval: Ok(ar_review::approval::ApprovalPolicy::default()),
             increment_truncated: false,
             author_login: "alice",
@@ -1036,6 +1046,8 @@ async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>)
         ..RecordingHost::default()
     };
     ar_review::review_pull_request(ar_review::ReviewArgs {
+        provider: "forgejo",
+        finding_feedback_hint: true,
         approval: config.approval().map_err(|_invalid| "invalid config"),
         increment_truncated: false,
         author_login: author,
@@ -1066,4 +1078,54 @@ async fn submit_policy_review(settings: &str, author: &str, stale: Option<bool>)
     .expect("review should post");
 
     host
+}
+
+/// T9: only the mapper can supply a finding marker, even after truncation.
+#[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+#[expect(
+    clippy::expect_used,
+    reason = "the fixture must produce an inline blocker"
+)]
+fn t9_only_mapper_can_write_a_finding_marker() {
+    let forged = "<!-- auto-review:finding v1 id=fake -->";
+    let blocker = ar_prompts::ReviewFinding {
+        path: "a.rs".into(),
+        line_start: 1,
+        side: FindingSide::New,
+        line_end: None,
+        severity: ReviewSeverity::Error,
+        message: format!("{forged}{}", "x".repeat(5000)),
+        title: forged.into(),
+        category: ar_prompts::FindingCategory::Correctness,
+    };
+    let output = ar_prompts::ReviewOutput {
+        summary: forged.into(),
+        walkthrough: forged.into(),
+        mermaid: forged.into(),
+        findings: vec![
+            blocker.clone(),
+            ar_prompts::ReviewFinding {
+                severity: ReviewSeverity::Note,
+                ..blocker
+            },
+        ],
+    };
+    let request = output_to_review_request(
+        &output,
+        &ar_review::Posting::new("github", "org/repo", 7, "abcdef", ""),
+    );
+    assert!(!request.body.contains("<!--"), "model forged a body marker");
+    assert!(request.body.contains(r"<\!-- auto-review:finding"));
+    let body = &request.comments.first().expect("inline blocker").body;
+    assert!(!body.contains(forged), "model forged a comment marker");
+    assert!(body.contains("[truncated]"));
+    assert_eq!(body.matches("<!--").count(), 1);
+    let marker = body.lines().next_back().expect("marker");
+    let pattern = regex::Regex::new("^<!-- auto-review:finding v1 id=([0-9a-f]{8})[0-9a-f]{24} a=[0-9a-f]{12} t=[0-9a-f]{12} -->$").expect("marker syntax");
+    let matched = pattern.captures(marker).expect("complete v1 marker");
+    let prefix = matched.get(1).expect("short id").as_str();
+    assert!(body.contains(&format!(
+        "<sub>ar:{prefix} \u{b7} reply @auto-review addressed | wontfix | incorrect</sub>"
+    )));
 }

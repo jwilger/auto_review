@@ -407,6 +407,12 @@ pub trait ReviewHost: Send + Sync {
         )))
     }
 
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "forgejo"
+    }
+
     /// Resolve a previously inventoried bot-owned thread. Return an error
     /// if the mutation or ownership cannot be confirmed.
     #[inline]

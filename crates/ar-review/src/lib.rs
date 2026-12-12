@@ -15,6 +15,7 @@ mod config_advisory;
 pub mod context_builder;
 pub mod diff;
 pub mod error;
+pub mod fingerprint;
 pub mod heal;
 pub mod host;
 pub mod ignored;
@@ -53,7 +54,7 @@ pub use crate::{
     heal::{generate_with_self_heal, HealConfig},
     host::ReviewHost,
     ignored::{build_glob_set, filter_changed_files, filter_diff_paths},
-    mapping::output_to_review_request,
+    mapping::{output_to_review_request, PostedFinding, Posting},
     pipeline::{
         review_pull_request, review_pull_request_with_increment,
         review_pull_request_with_workspace, ReviewArgs, ReviewOutcome, VerifyMode,

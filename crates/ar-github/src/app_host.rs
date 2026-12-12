@@ -571,6 +571,12 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .map_err(|error| host_error(&error))
     }
 
+    /// Host namespace for review finding identities.
+    #[inline]
+    fn provider(&self) -> &'static str {
+        "github"
+    }
+
     #[inline]
     async fn resolve_owned_review_thread(
         &self,

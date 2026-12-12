@@ -737,6 +737,11 @@ reviews when token usage is available and the price table has matching entries
 for the models used. Set `AR_REVIEW_COST_FOOTER=false` to keep recording
 `per_review_cost_usd` without posting that footer.
 
+The gateway shows a short finding ID and reply instructions on each inline
+comment by default. Set `AR_FINDING_FEEDBACK_HINT=false` to hide this line.
+The hidden finding marker remains available on both GitHub and Forgejo.
+This version identifies findings but does not record the disposition of replies.
+
 ### 7.2.5 Tune signal-to-noise via `AR_SEVERITY_FLOOR`
 
 Default is `warning`: every Note-severity finding is dropped

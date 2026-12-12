@@ -295,6 +295,7 @@ impl InlineDispatcher {
             self.learnings.as_deref(),
             self.vector_store.as_deref(),
             self.observer.as_deref(),
+            true,
             input,
         )
         .await;
@@ -415,6 +416,8 @@ pub struct SpawningDispatcher {
     /// tmpdirs simultaneously. None = unlimited (back-compat
     /// default; small deployments and tests don't need a cap).
     concurrency_limit: Option<Arc<Semaphore>>,
+    /// Include visible reply instructions on inline comments.
+    finding_feedback_hint: bool,
     /// Forgejo base URL handed to each review job.
     forgejo_base: Arc<str>,
     /// Forgejo bot token handed to each review job.
@@ -455,6 +458,7 @@ impl SpawningDispatcher {
         let learnings = self.learnings.clone();
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
+        let finding_feedback_hint = self.finding_feedback_hint;
         let concurrency_limit = self.concurrency_limit.clone();
         let pr_queues = Arc::clone(&self.pr_queues);
         // Outer spawn returns immediately so the webhook handler can ack.
@@ -498,6 +502,7 @@ impl SpawningDispatcher {
                     learnings.as_deref(),
                     vector_store.as_deref(),
                     observer.as_deref(),
+                    finding_feedback_hint,
                     input,
                 )
                 .await;
@@ -573,6 +578,7 @@ impl SpawningDispatcher {
     ) -> Self {
         Self {
             concurrency_limit: None,
+            finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
             history: Arc::new(InMemoryReviewHistory::new()),
@@ -599,6 +605,14 @@ impl SpawningDispatcher {
     #[must_use = "builder method: returns the updated dispatcher and does nothing if dropped"]
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.concurrency_limit = Some(Arc::new(Semaphore::new(max.max(1))));
+        self
+    }
+
+    /// Control visible feedback instructions without disabling marker IDs.
+    #[inline]
+    #[must_use = "the setting applies only to the returned dispatcher"]
+    pub fn with_finding_feedback_hint(mut self, enabled: bool) -> Self {
+        self.finding_feedback_hint = enabled;
         self
     }
 
@@ -755,6 +769,7 @@ pub async fn run_review_job(
         learnings,
         vector_store,
         observer,
+        true,
         (job, None),
     )
     .await;
@@ -783,6 +798,7 @@ async fn run_review_input(
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
+    finding_feedback_hint: bool,
     (job, admission): ReviewInput,
 ) {
     let started_at = Instant::now();
@@ -1008,6 +1024,8 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
+            provider: forgejo.provider(),
+            finding_feedback_hint,
             approval,
             increment_truncated: incremental_diff.as_ref().is_some_and(|diff| diff.truncated),
             author_login: &snapshot.author_login,
@@ -5306,6 +5324,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
     fn outcome(errors: usize, warnings: usize, notes: usize) -> ar_review::ReviewOutcome {
         ar_review::ReviewOutcome {
+            posted: Vec::new(),
             findings_count: errors.saturating_add(warnings).saturating_add(notes),
             review_id: 1,
             errors,

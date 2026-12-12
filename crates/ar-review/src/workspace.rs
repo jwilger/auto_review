@@ -2097,7 +2097,10 @@ line three of the renamed file\nline four of the renamed file\n";
             .map(|file| file.filename)
             .collect();
         crate::pipeline::drop_findings_outside_changed_paths(&mut output, &changed);
-        let review = crate::mapping::output_to_review_request(&output, &workspace.head_sha);
+        let review = crate::mapping::output_to_review_request(
+            &output,
+            &crate::Posting::new("github", "org/repo", 1, &workspace.head_sha, &diff),
+        );
 
         let anchors: Vec<_> = review
             .comments
