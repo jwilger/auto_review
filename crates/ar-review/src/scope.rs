@@ -75,15 +75,27 @@ fn range_start(range: &str, prefix: char) -> Option<u32> {
 /// Walk hunk lines, advancing each side only when that side contains the line.
 pub fn file_edits<'line>(
     section: &'line str,
+    visit: impl FnMut(FindingSide, u32, &'line str),
+) -> FileEdits {
+    walk_edits(section, visit, |_| {})
+}
+
+/// Report removals and pure insertions in preimage coordinates. Added lines in
+/// a replacement belong to its removals, not to the unchanged line after it.
+pub fn walk_edits<'line>(
+    section: &'line str,
     mut visit: impl FnMut(FindingSide, u32, &'line str),
+    mut old_edit: impl FnMut(u32),
 ) -> FileEdits {
     let mut edits = FileEdits {
         file_delta: has_file_delta(section),
         ..FileEdits::default()
     };
     let mut position = None;
+    let mut replacing = false;
     for line in section.lines() {
         if let Some(header) = line.strip_prefix("@@ ") {
+            replacing = false;
             position = (|| {
                 let mut ranges = header.split_ascii_whitespace();
                 Some((
@@ -104,14 +116,20 @@ pub fn file_edits<'line>(
         }
         match line.as_bytes().first().copied() {
             Some(b'+') => {
+                if !replacing {
+                    old_edit(*old);
+                }
                 edits.added.push(*new);
                 *new = new.saturating_add(1);
             }
             Some(b'-') => {
+                replacing = true;
+                old_edit(*old);
                 edits.deleted.push(*old);
                 *old = old.saturating_add(1);
             }
             Some(b' ') => {
+                replacing = false;
                 *old = old.saturating_add(1);
                 *new = new.saturating_add(1);
             }

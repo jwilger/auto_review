@@ -1,0 +1,138 @@
+//! Compare finding coordinates on the posted head with later edits.
+use crate::ignored::{decode_path, extract_diff_path, has_file_delta, split_diff_sections};
+use crate::scope::walk_edits;
+use alloc::collections::BTreeSet;
+use std::collections::HashMap;
+
+/// Default padding on each side of a posted range.
+pub const DEFAULT_CONTEXT: u32 = 3;
+
+/// Whether a finding needs judgment against the final revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    FileDeleted,
+    Touched,
+    Untouched,
+}
+
+/// Changes to one file, measured on the posted side.
+#[derive(Default)]
+pub struct FileHunks {
+    /// Old line numbers of removals and insertion points.
+    edits: BTreeSet<u32>,
+    /// A metadata change can affect a file-level finding without a hunk.
+    file_delta: bool,
+    /// A deletion or path change affects every anchor in the file.
+    whole_file: Option<Region>,
+}
+
+impl FileHunks {
+    /// Read Git headers only before the first hunk.
+    fn parse(section: &str) -> Self {
+        let mut file = Self {
+            file_delta: has_file_delta(section),
+            ..Self::default()
+        };
+        for line in section.lines().take_while(|line| !line.starts_with("@@ ")) {
+            if line.starts_with("deleted file mode ") || line == "+++ /dev/null" {
+                file.whole_file = Some(Region::FileDeleted);
+                break;
+            }
+            if line.starts_with("rename from ") || line.starts_with("Binary files ") {
+                file.whole_file = Some(Region::Touched);
+            }
+        }
+        walk_edits(
+            section,
+            |_, _, _| {},
+            |line| {
+                file.edits.insert(line);
+            },
+        );
+        file
+    }
+}
+
+/// Index a Git compare diff once by posted path. A copy leaves its source
+/// intact. A rename moves the anchor even if its text is unchanged.
+#[inline]
+#[must_use = "the index carries the preimage coordinates"]
+pub fn compare_files(diff: &str) -> HashMap<String, FileHunks> {
+    split_diff_sections(diff)
+        .into_iter()
+        .filter_map(|section| {
+            let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
+            let path = headers
+                .filter_map(|line| line.strip_prefix("rename from "))
+                .find_map(|path| decode_path(path, ""))
+                .or_else(|| extract_diff_path(section))?;
+            Some((path.into_owned(), FileHunks::parse(section)))
+        })
+        .collect()
+}
+
+/// Test an inclusive posted range with saturating context. A zero line
+/// denotes a file-level finding. An absent file has no changes.
+#[inline]
+#[must_use = "only the returned region describes whether judgment is needed"]
+pub fn region_touched(
+    file_hunks: &FileHunks,
+    line_start: u32,
+    line_end: Option<u32>,
+    context: u32,
+) -> Region {
+    if let Some(region) = file_hunks.whole_file {
+        return region;
+    }
+    let first = line_start.saturating_sub(context);
+    let last = line_end
+        .unwrap_or(line_start)
+        .max(line_start)
+        .saturating_add(context);
+    if (line_start == 0 && (file_hunks.file_delta || !file_hunks.edits.is_empty()))
+        || file_hunks.edits.range(first..=last).next().is_some()
+    {
+        Region::Touched
+    } else {
+        Region::Untouched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{region_touched, FileHunks, Region};
+    #[test]
+    fn mode_change_touches_only_a_file_level_finding() {
+        let file = FileHunks::parse("diff --git a/p b/p\nold mode 100644\nnew mode 100755\n");
+        assert_eq!(region_touched(&file, 0, None, 3), Region::Touched);
+        assert_eq!(region_touched(&file, 10, None, 3), Region::Untouched);
+    }
+
+    #[test]
+    fn old_side_edits_exclude_unchanged_hunk_context() {
+        for (patch, expected) in [
+            ("@@ -6 +6 @@\n-before\n+after", Region::Untouched),
+            ("@@ -7 +7 @@\n-before\n+after", Region::Touched),
+            ("@@ -10 +300 @@\n-before\n+after", Region::Touched),
+            ("@@ -15 +15 @@\n-before\n+after", Region::Touched),
+            (
+                "@@ -15,2 +15,2 @@\n context\n-before\n+after",
+                Region::Untouched,
+            ),
+            ("@@ -11,0 +12 @@\n+inserted", Region::Touched),
+            (
+                "@@ -2,0 +3,20 @@\n+new\n@@ -12 +32,0 @@\n-old",
+                Region::Touched,
+            ),
+            ("deleted file mode 100644", Region::FileDeleted),
+            ("--- a/p\n+++ /dev/null", Region::FileDeleted),
+            ("rename from p\nrename to q", Region::Touched),
+        ] {
+            assert_eq!(
+                region_touched(&FileHunks::parse(patch), 10, Some(12), 3),
+                expected,
+                "{patch}"
+            );
+        }
+    }
+}

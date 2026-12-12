@@ -25,6 +25,7 @@ pub enum FeedbackVerb {
 pub enum Verdict {
     Addressed,
     NotAddressed,
+    Pending,
     Unknown,
 }
 
