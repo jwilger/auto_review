@@ -175,6 +175,15 @@ pub fn recommend(inputs: &ApprovalInputs<'_>, policy: &ApprovalPolicy) -> MergeR
         Err(_) => return human("invalid critical path pattern"),
         Ok(None) => {}
     }
+    if inputs.changed_files.iter().any(|file| {
+        (file.status.eq_ignore_ascii_case("renamed") || file.status.eq_ignore_ascii_case("copied"))
+            && file
+                .previous_filename
+                .as_deref()
+                .is_none_or(|path| path.trim().is_empty())
+    }) {
+        return human("source path unavailable");
+    }
     let author = inputs.author_login.trim();
     if author.is_empty() || inputs.bot_login.trim().is_empty() {
         return human("author or bot identity unavailable");

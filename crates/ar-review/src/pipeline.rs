@@ -1602,6 +1602,31 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture deserialization must succeed")]
+    async fn unknown_source_defers_even_with_zero_line_counts() {
+        for status in ["renamed", "copied"] {
+            for source in [
+                "",
+                r#", "previous_filename":"" "#,
+                r#", "previous_filename":"  " "#,
+            ] {
+                let file: ChangedFile = serde_json::from_str(&format!(
+                    r#"{{"filename":"src/lib.rs","status":"{status}","additions":0,"deletions":0{source}}}"#
+                )).expect("host file");
+                let posted = posted_with_evidence(None, false, None, Some(&[file])).await;
+                assert!(
+                    posted
+                        .body
+                        .contains("Needs human review \u{2014} source path unavailable"),
+                    "{}",
+                    posted.body
+                );
+                assert_eq!(posted.event, ReviewEvent::Approved);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn incomplete_host_inventory_defers_to_human() {
         let posted = posted_with_evidence(None, true, None, None).await;
         assert!(posted

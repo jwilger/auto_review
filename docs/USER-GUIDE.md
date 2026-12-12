@@ -64,12 +64,15 @@ the PR itself. An empty `allowed_authors` list allows all other logins.
 Even with `error`, Errors always request changes. Both size limits default to
 zero (unlimited). `max_changed_files` counts the full PR. `max_changed_lines`
 counts additions plus deletions, using only the delta on incremental reviews.
-A change exactly at the limit passes. The bot defers to a human if the host
-file list reaches its pagination cap, if a short first page could be full
-under Forgejo’s server limit, or if missing file counts or a truncated local
-delta prevent checking a line limit. Explicit zeroes are valid. A missing config uses defaults. If the bot cannot fetch
-or parse the base config, it defers to a human. Unknown approval keys and
-invalid values also
+A change exactly at the limit passes. Explicit zeroes are valid.
+
+The bot defers to a human if it cannot check the source of a rename or copy,
+if a file list reaches its pagination cap, or if a short first page could be
+full under Forgejo’s server limit. It also defers when missing line counts or
+a truncated local delta prevent checking a line limit.
+
+A missing config uses defaults. If the bot cannot fetch or parse the base
+config, it defers to a human. Unknown approval keys and invalid values also
 defer to a human while preserving the other repository settings.
 
 ## Reading inline comments
