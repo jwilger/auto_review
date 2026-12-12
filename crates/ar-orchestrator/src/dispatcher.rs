@@ -1809,6 +1809,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 \"code\":\"too_large\"}],\"status\":\"406\"}";
 
     struct CannedProvider {
+        input_tokens: u32,
         responses: Mutex<Vec<String>>,
         seen: Mutex<Vec<CompleteRequest>>,
     }
@@ -1836,6 +1837,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         fn new(responses: Vec<&str>) -> Self {
             Self {
+                input_tokens: 0,
                 responses: Mutex::new(responses.into_iter().map(String::from).collect()),
                 seen: Mutex::new(Vec::new()),
             }
@@ -1854,9 +1856,17 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 .unwrap_or_else(|| r#"{"summary":"ok","findings":[]}"#.to_owned());
             Ok(CompleteResponse {
                 content: next,
-                input_tokens: 0,
+                input_tokens: self.input_tokens,
                 output_tokens: 0,
             })
+        }
+
+        fn completion_model_name(&self) -> String {
+            "gpt-4o".to_owned()
+        }
+
+        fn provider_base_url(&self) -> String {
+            "https://api.openai.com/v1".to_owned()
         }
     }
 
@@ -4961,14 +4971,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await;
 
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
-        let provider = Arc::new(CannedProvider::new(vec![
-            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"},{"finding_index":1,"keep":true,"reasoning":"real"},{"finding_index":2,"keep":true,"reasoning":"real"}]}"#,
-            r#"{"summary":"mixed","findings":[
-                {"path":"src/lib.rs","line_start":2,"severity":"error","message":"LOCAL-FINDING"},
-                {"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"body"},
-                {"path":"src/lib.rs","line_start":2,"severity":"warning","category":"security","message":"body"}
-            ]}"#,
-        ]));
+        let provider = Arc::new(priced_review_with_capped_suggestions());
         let llm = Router::new()
             .with(
                 ModelTier::Reasoning,
@@ -5020,16 +5023,46 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
 
-        assert_persisted_review(&db_path, head_sha).await;
-        assert_posted_observation(&observer);
+        let cost = assert_persisted_review(&db_path, head_sha).await;
+        assert_posted_observation(&observer, cost);
     }
 
-    fn assert_posted_observation(observer: &RecordingObserver) {
+    fn priced_review_with_capped_suggestions() -> CannedProvider {
+        // Eight distinct security suggestions fill the review body. A duplicate and
+        // the reliability suggestion beyond the cap must not inflate posted counts.
+        let line: u32 = 2;
+        let mut findings = vec![serde_json::json!({
+            "path":"src/lib.rs", "line_start":line, "severity":"error", "message":"LOCAL-FINDING"
+        })];
+        for index in [0].into_iter().chain(u8::MIN..8) {
+            findings.push(serde_json::json!({
+                "path":"src/lib.rs", "line_start":line, "severity":"warning",
+                "category":"security", "message":format!("{index}{}", "x".repeat(4096))
+            }));
+        }
+        findings.push(serde_json::json!({
+            "path":"src/lib.rs", "line_start":line, "severity":"warning",
+            "category":"reliability", "message":"omitted"
+        }));
+        let verdicts: Vec<_> = (0..findings.len())
+            .map(|index| serde_json::json!({"finding_index":index,"keep":true,"reasoning":"real"}))
+            .collect();
+        CannedProvider {
+            input_tokens: 1000,
+            ..CannedProvider::new(vec![
+                &serde_json::json!({"verdicts":verdicts}).to_string(),
+                &serde_json::json!({"summary":"mixed","findings":findings}).to_string(),
+            ])
+        }
+    }
+
+    fn assert_posted_observation(observer: &RecordingObserver, cost: f64) {
         let expected = FindingCategory::ALL.map(|category| {
-            usize::from(matches!(
-                category,
-                FindingCategory::Correctness | FindingCategory::Security
-            ))
+            if category == FindingCategory::Security {
+                8
+            } else {
+                usize::from(category == FindingCategory::Correctness)
+            }
         });
         assert!(observer
             .seen
@@ -5039,12 +5072,12 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .any(|observation| matches!(
                 observation,
                 ReviewObservation::Succeeded {
-                    category_counts, errors: 1, notes: 0, warnings: 1, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 2
-                } if *category_counts == expected && estimated_cost_usd.abs() < f64::EPSILON
+                    category_counts, errors: 1, notes: 0, warnings: 8, estimated_cost_usd, duration: _duration, verifier_dropped: 0, findings_count: 9
+                } if *category_counts == expected && estimated_cost_usd.to_bits() == cost.to_bits()
             )));
     }
 
-    async fn assert_persisted_review(db_path: &Path, head_sha: &str) {
+    async fn assert_persisted_review(db_path: &Path, head_sha: &str) -> f64 {
         let db_url = format!("sqlite://{}", db_path.display());
         let pr_number: i64 = 7;
         let pool = sqlx::SqlitePool::connect(&db_url)
@@ -5061,7 +5094,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await
         .expect("read persisted cost");
 
-        assert_eq!(cost, f64::default());
+        assert!(cost > f64::default());
         let rows: Vec<(String, String, bool, i64, f64, String)> = sqlx::query_as(
             "SELECT r.provider,r.head_sha,r.incremental,r.errors,r.cost_usd,f.outcome
              FROM review_runs r JOIN review_findings f USING(review_id)
@@ -5081,6 +5114,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 "pending".into()
             )]
         );
+        cost
     }
 
     #[tokio::test]

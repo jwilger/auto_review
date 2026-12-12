@@ -1145,7 +1145,7 @@ pub async fn review_pull_request_with_workspace(
     let default_policy = ApprovalPolicy::default();
     let policy = args.approval.as_ref().unwrap_or(&default_policy);
     let inputs = approval_inputs(&args, &changed_files, &bot_login, increment, policy).await;
-    let (mut req, recommendation, findings) = map_review_with_evidence(
+    let (mut req, recommendation, mapped) = map_review_with_evidence(
         &output,
         &posting_context(&args, &repo_full, &diff, workspace),
         metadata_blocker.is_some(),
@@ -1162,7 +1162,8 @@ pub async fn review_pull_request_with_workspace(
         &mut req,
     )
     .await;
-    req.body = render_body(&output, req.body);
+    let (body, findings) = render_body(&output, &req.body, mapped);
+    req.body = body;
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
         append_pre_merge_checks(&mut req.body, &validation);
