@@ -766,7 +766,7 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     Mock::given(method("POST"))
         .and(path(comments))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": reply_id})))
-        .expect(1)
+        .expect(if recorded { 2 } else { 1 })
         .mount(&fixture.server)
         .await;
     let provider = Arc::new(ScriptedProvider::new(script.to_vec()));
@@ -851,6 +851,26 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
                     .contains(reply)),
         "expected reply containing {reply:?}"
     );
+    if recorded {
+        // A new comment passes delivery deduplication but repeats the same vote.
+        payload["comment"]["id"] = 2048_u64.into();
+        let response = fixture
+            .post_payload("issue_comment", payload, "same-vote")
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        eventually(|| async {
+            fixture.requests().await.iter().any(|request| {
+                request.method.as_str() == "POST"
+                    && request.url.path() == comments
+                    && request.body_json::<Value>().unwrap()["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("No new feedback recorded")
+            })
+        })
+        .await;
+        fixture.idle().await;
+    }
     let count = usize::from(recorded);
     assert!(fixture.state.metrics.render().contains(&format!(
         "auto_review_finding_feedback_total{{verb=\"incorrect\"}} {count}\n"
