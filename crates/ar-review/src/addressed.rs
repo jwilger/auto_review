@@ -42,6 +42,9 @@ impl FileHunks {
                 file.whole_file = Some(Region::Touched);
             }
         }
+        if file.whole_file.is_some() {
+            return file;
+        }
         walk_edits(
             section,
             |_, _, _| {},

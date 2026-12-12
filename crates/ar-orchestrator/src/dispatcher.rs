@@ -4581,11 +4581,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let pr = pr_repo_with(
             &[(
                 "src/lib.rs",
-                "fn write() {\n    check_capacity();\n    store();\n}\n",
+                "fn write() {\n    check_capacity();\n    check_space();\n    check_size();\n    store();\n}\n",
             )],
             &[(
                 "src/lib.rs",
-                "// a\n// b\n// c\n// d\nfn write() {\n    store();\n}\n",
+                "// a\n// b\n// c\n// d\nfn write() {\n    // one\n    // two\n    // three\n    // four\n    // five\n    // six\n    store();\n}\n",
             )],
             &[],
         );
@@ -4594,7 +4594,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .with_pr_base_sha(&pr.base_sha)
             .with_pr_head_sha(&pr.head_sha);
         let provider = Arc::new(CannedProvider::new(vec![
-            r#"{"summary":"Guard removed","findings":[{"path":"src/lib.rs","line_start":2,"side":"old","severity":"error","message":"Keep the capacity check before storing."}]}"#,
+            r#"{"summary":"Guard removed","findings":[{"path":"src/lib.rs","line_start":2,"line_end":3,"side":"old","severity":"error","message":"Keep the capacity check before storing."},{"path":"src/lib.rs","line_start":4,"line_end":5,"side":"old","severity":"error","message":"Check size before calling store."}]}"#,
         ]));
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("findings.db");
@@ -4609,13 +4609,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
             .await
             .unwrap();
-        let line: i64 = sqlx::query_scalar("SELECT line_start FROM review_findings")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ranges: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT line_start,line_end FROM review_findings ORDER BY line_end")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         let reviews = host.review_requests.lock().unwrap();
         assert_eq!(reviews[0].3.comments[0].old_position, Some(2));
-        assert_eq!(line, 6);
+        assert_eq!(ranges, [(6, 6), (6, 12)]);
     }
 
     #[tokio::test]
