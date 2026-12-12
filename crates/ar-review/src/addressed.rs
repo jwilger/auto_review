@@ -255,7 +255,12 @@ pub fn compare_files(
         }
         // Git can delete or rename a file and add another at its old path.
         let file = files.entry(path.into_owned()).or_default();
-        let change = FileHunks::parse(section);
+        let mut change = FileHunks::parse(section);
+        // Mode headers may precede a truncated binary payload. A zero
+        // text edit count cannot distinguish those cases.
+        if change.file_delta && change.edits.is_empty() {
+            change.whole_file.get_or_insert(Region::Touched);
+        }
         if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
             *file = change;
         }

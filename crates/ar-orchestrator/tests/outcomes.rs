@@ -37,6 +37,9 @@ copy to copied
 diff --git a/created b/created
 new file mode 100644
 index 0000000..e69de29
+diff --git a/mode b/mode
+old mode 100644
+new mode 100755
 diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 ";
@@ -52,6 +55,7 @@ fn inventory(base: &str) -> serde_json::Value {
             file("new", "renamed", 0, 0),
             file("copied", "copied", 0, 0),
             file("created", "added", 0, 0),
+            file("mode", "modified", 0, 0),
             file("binary", "modified", 0, 0),
         ],
         "missing" => vec![file("a", "modified", 1, 1), file("far", "modified", 1, 1)],
@@ -209,7 +213,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         .record_findings(
             &run,
             &[
-                "near", "far", "gone", "old", "binary", "new", "copied", "created",
+                "near", "far", "gone", "old", "binary", "new", "copied", "created", "mode",
             ]
             .map(finding),
         )
@@ -274,6 +278,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
     let expected = [
         "pending",
         "addressed",
+        "pending",
         "pending",
         "pending",
         "pending",
