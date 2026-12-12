@@ -238,7 +238,11 @@ unsupported claims. (c) The model never speaks to the Forgejo API
 directly: `mapping.rs` translates structured findings to API calls,
 and the schema validator strips anything that doesn't fit. (d)
 Repo `.auto_review.yaml` `guidelines` field is also untrusted by
-design — same framing.
+design — same framing. (e) The outcome judge fences each title, message
+excerpt, path, line range and file’s hunks separately. Trusted indexes
+stay outside the fences. The decoder rejects malformed or extra fields
+and discards duplicate or out-of-range indexes. A valid in-range answer
+can still be wrong.
 _Residual risk:_ a sufficiently capable injection could nudge the
 model into spurious-but-passing-verification findings (false
 positives, not RCE). Bounded by review-comment surface; cannot
@@ -561,7 +565,11 @@ _Path:_ PR with a 200,000-line diff to drive up tokens billed.
 _Mitigation:_ Diff cap, deterministic triage skip (`pr_is_skippable`
 skips PRs whose changed files are all trivial by path/extension, with
 no LLM call), per-PR token budget; oversize diffs hit the cap and the
-LLM only sees the first N bytes.
+LLM only sees the first N bytes. The outcome judge budgets
+`AR_OUTCOME_MAX_JUDGED` findings per PR evaluation across reviewed heads
+(default 50, zero disables calls). Each Cheap-tier request contains at most
+ten findings, each with at most 4096 bytes of file hunks before fencing.
+Excess findings remain unknown.
 _Residual risk:_ operator chooses the cap; default is conservative.
 
 ### T9. Confused-deputy via Forgejo API
@@ -656,7 +664,8 @@ threat-model claims fail CI when a regression slips in:
   the same holds for prior discussion and repository context;
   `t3_hidden_characters_cannot_reassemble_a_close_marker`: zero-width,
   bidi and tag characters cannot hide a marker prefix), T7 (oversized diff
-  cap), T8 (single-file flat-truncation fallback), and T9
+  cap), `t3_judge_rejects_injected_verdicts` (fenced hunks, closed verdict
+  schema and batch-local index checks), T8 (single-file flat-truncation fallback), and T9
   (confused-deputy via Forgejo API: schema rejects unknown
   fields, severity is closed-enum, and normal review events are
   derived from finding severity rather than LLM-selected event

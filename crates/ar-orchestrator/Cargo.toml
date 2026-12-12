@@ -23,6 +23,7 @@ ar-review = { path = "../ar-review" }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-unbundled", "macros"] }
 
 [dev-dependencies]
+ar-llm = { path = "../ar-llm", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 # End-to-end synthetic test in tests/synthetic_e2e.rs drives the full

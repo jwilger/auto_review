@@ -1,10 +1,13 @@
-//! Deterministic stage of finding outcome evaluation.
+//! Finding outcome evaluation with optional Cheap-tier judgment.
 use alloc::collections::BTreeMap;
 use ar_forge::{PathEvidence, ReviewHost};
 use ar_index::findings::{
     Evaluation, EvaluationSource, FindingKey, FindingPr, FindingStore, StoredFinding, Verdict,
 };
-use ar_review::addressed::{compare_files, region_touched, FileHunks, Region, DEFAULT_CONTEXT};
+use ar_review::addressed::{
+    compare_files, judge_addressed, region_touched, FileHunks, Region, Verdict as Judgment,
+    DEFAULT_CONTEXT,
+};
 use std::collections::HashMap;
 use std::time::SystemTime;
 
@@ -30,6 +33,38 @@ pub enum EvaluationError {
     /// The store could not read or update a finding.
     #[error(transparent)]
     Store(#[from] sqlx::Error),
+}
+
+/// Cheap-tier evaluator with one allowance across all reviewed heads.
+pub struct OutcomeJudge<'llm> {
+    /// Maximum findings per pull request evaluation.
+    limit: usize,
+    /// Shared router, including provider concurrency limits.
+    llm: &'llm ar_llm::Router,
+}
+
+impl<'llm> OutcomeJudge<'llm> {
+    /// Evaluate all findings, including the touched regions.
+    ///
+    /// # Errors
+    /// Returns storage errors and head conflicts as in [`evaluate_pr_outcomes`].
+    #[inline]
+    pub async fn evaluate_pr_outcomes(
+        &self,
+        host: &dyn ReviewHost,
+        store: &dyn FindingStore,
+        key: &FindingPr,
+        final_head_sha: &str,
+        pr_state: &str,
+    ) -> Result<(), EvaluationError> {
+        evaluate(host, store, key, final_head_sha, pr_state, Some(self)).await
+    }
+    /// Build an evaluator with an explicit PR budget. Zero disables calls.
+    #[inline]
+    #[must_use = "the judge runs only when evaluated"]
+    pub const fn new(llm: &'llm ar_llm::Router, limit: usize) -> Self {
+        Self { limit, llm }
+    }
 }
 
 /// Decide which findings still need judgment. A failed compare provides no
@@ -89,12 +124,30 @@ pub async fn evaluate_pr_outcomes(
     final_head_sha: &str,
     pr_state: &str,
 ) -> Result<(), EvaluationError> {
+    evaluate(host, store, key, final_head_sha, pr_state, None).await
+}
+
+/// Collect bounded evidence across heads and retain the snapshot for conditional writes.
+async fn evaluate(
+    host: &dyn ReviewHost,
+    store: &dyn FindingStore,
+    key: &FindingPr,
+    final_head_sha: &str,
+    pr_state: &str,
+    judge: Option<&OutcomeJudge<'_>>,
+) -> Result<(), EvaluationError> {
+    let mut remaining = judge.map_or(0, |configured| configured.limit);
+    let mut items = Vec::new();
+    let mut targets = Vec::new();
     let mut groups = BTreeMap::<String, Vec<StoredFinding>>::new();
     for row in store.findings_for_pr(key).await? {
-        if row.outcome_source.as_deref() == Some("feedback")
-            || (row.outcome_source.as_deref() == Some("llm_judge")
-                && row.final_head_sha.as_deref() == Some(final_head_sha))
+        if row.outcome_source.as_deref() == Some("feedback") {
+            continue;
+        }
+        if row.outcome_source.as_deref() == Some("llm_judge")
+            && row.final_head_sha.as_deref() == Some(final_head_sha)
         {
+            remaining = remaining.saturating_sub(1);
             continue;
         }
         groups.entry(row.head_sha.clone()).or_default().push(row);
@@ -103,69 +156,65 @@ pub async fn evaluate_pr_outcomes(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
-        let files = if posted == final_head_sha {
-            Some(Comparison::default())
-        } else {
-            host.get_outcome_diff(&key.owner, &key.repo, &posted, final_head_sha)
-                .await
-                .ok()
-                .map(|diff| {
-                    let evidence = compare_files(&diff.diff, diff.inventory.as_deref());
-                    Comparison {
-                        path_evidence: diff.path_evidence,
-                        unverified: !evidence.complete
-                            || diff.inventory.is_none()
-                            || diff.diff.lines().any(|line| line == "GIT binary patch"),
-                        files: evidence.files,
-                    }
-                })
-        };
+        let files = compare(host, key, &posted, final_head_sha).await;
         for row in rows {
-            // A transient failure cannot invalidate a successful comparison
-            // between the same two immutable revisions.
-            let observed = classify(files.as_ref(), &row);
-            let outcome = if matches!(observed, Verdict::Unknown)
-                && row.final_head_sha.as_deref() == Some(final_head_sha)
-                && row.outcome_source.as_deref() == Some("deterministic")
-            {
-                match row.outcome.as_str() {
-                    "pending" => Verdict::Pending,
-                    "not_addressed" => Verdict::NotAddressed,
-                    _ => Verdict::Unknown,
-                }
-            } else {
-                observed
+            let outcome = observed_outcome(files.as_ref(), &row, final_head_sha);
+            let target = FindingKey {
+                finding_id: row.finding.finding_id.clone(),
+                review_id: row.review_id,
             };
-            if row.final_head_sha.as_deref() == Some(final_head_sha)
-                && row.pr_state_at_eval.as_deref() == Some(pr_state)
-                && row.outcome_source.as_deref() == Some("deterministic")
-                && matches!(
-                    (row.outcome.as_str(), outcome),
-                    ("unknown", Verdict::Unknown)
-                        | ("pending", Verdict::Pending)
-                        | ("not_addressed", Verdict::NotAddressed)
-                )
-            {
+            let needs_judge = judge.is_some() && matches!(outcome, Verdict::Pending);
+            let unchanged_result = unchanged(&row, final_head_sha, pr_state, needs_judge, outcome);
+            if needs_judge && remaining > 0 {
+                if let Some(item) = files
+                    .as_ref()
+                    .and_then(|changes| changes.files.get(&row.finding.path))
+                    .and_then(|file| file.judge_item(row.finding))
+                {
+                    items.push(item);
+                    targets.push((target, row.final_head_sha));
+                    remaining = remaining.saturating_sub(1);
+                    continue;
+                }
+            }
+            if unchanged_result {
                 continue;
             }
             store
                 .set_outcome_if_current(
-                    &FindingKey {
-                        finding_id: row.finding.finding_id,
-                        review_id: row.review_id,
-                    },
+                    &target,
                     &Evaluation {
                         final_head_sha: final_head_sha.to_owned(),
-                        outcome,
+                        outcome: if needs_judge {
+                            Verdict::Unknown
+                        } else {
+                            outcome
+                        },
                         outcome_at,
                         outcome_reason: None,
-                        outcome_source: EvaluationSource::Deterministic,
+                        outcome_source: if needs_judge {
+                            EvaluationSource::Skipped
+                        } else {
+                            EvaluationSource::Deterministic
+                        },
                         pr_state_at_eval: pr_state.to_owned(),
                     },
                     row.final_head_sha.as_deref(),
                 )
                 .await?;
         }
+    }
+    if let Some(configured) = judge {
+        let decisions = judge_addressed(configured.llm, &items).await;
+        store_judgments(
+            store,
+            final_head_sha,
+            pr_state,
+            outcome_at,
+            targets,
+            decisions,
+        )
+        .await?;
     }
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.
@@ -176,4 +225,110 @@ pub async fn evaluate_pr_outcomes(
         return Err(EvaluationError::HeadConflict);
     }
     Ok(())
+}
+
+/// Read comparison evidence once per posted revision.
+async fn compare(
+    host: &dyn ReviewHost,
+    key: &FindingPr,
+    posted: &str,
+    final_head_sha: &str,
+) -> Option<Comparison> {
+    if posted == final_head_sha {
+        Some(Comparison::default())
+    } else {
+        host.get_outcome_diff(&key.owner, &key.repo, posted, final_head_sha)
+            .await
+            .ok()
+            .map(|diff| {
+                let evidence = compare_files(&diff.diff, diff.inventory.as_deref());
+                Comparison {
+                    path_evidence: diff.path_evidence,
+                    unverified: !evidence.complete
+                        || diff.inventory.is_none()
+                        || diff.diff.lines().any(|line| line == "GIT binary patch"),
+                    files: evidence.files,
+                }
+            })
+    }
+}
+
+/// Preserve positional alignment between the model input and the conditional writes.
+async fn store_judgments(
+    store: &dyn FindingStore,
+    final_head_sha: &str,
+    pr_state: &str,
+    outcome_at: i64,
+    targets: Vec<(FindingKey, Option<String>)>,
+    decisions: Vec<Judgment>,
+) -> Result<(), EvaluationError> {
+    for ((target, observed), decision) in targets.into_iter().zip(decisions) {
+        let (outcome, outcome_reason) = match decision {
+            Judgment::Addressed(reason) => (Verdict::Addressed, Some(reason)),
+            Judgment::NotAddressed(reason) => (Verdict::NotAddressed, Some(reason)),
+            Judgment::Unknown => (Verdict::Unknown, None),
+        };
+        store
+            .set_outcome_if_current(
+                &target,
+                &Evaluation {
+                    final_head_sha: final_head_sha.to_owned(),
+                    outcome,
+                    outcome_at,
+                    outcome_reason,
+                    outcome_source: EvaluationSource::LlmJudge,
+                    pr_state_at_eval: pr_state.to_owned(),
+                },
+                observed.as_deref(),
+            )
+            .await?;
+    }
+
+    Ok(())
+}
+
+/// A transient failure cannot invalidate an earlier comparison between immutable revisions.
+fn observed_outcome(
+    files: Option<&Comparison>,
+    row: &StoredFinding,
+    final_head_sha: &str,
+) -> Verdict {
+    let observed = classify(files, row);
+    if matches!(observed, Verdict::Unknown)
+        && row.final_head_sha.as_deref() == Some(final_head_sha)
+        && row.outcome_source.as_deref() == Some("deterministic")
+    {
+        match row.outcome.as_str() {
+            "pending" => Verdict::Pending,
+            "not_addressed" => Verdict::NotAddressed,
+            _ => Verdict::Unknown,
+        }
+    } else {
+        observed
+    }
+}
+
+/// Skip writes when a retry reaches the same deterministic result.
+fn unchanged(
+    row: &StoredFinding,
+    final_head_sha: &str,
+    pr_state: &str,
+    needs_judge: bool,
+    outcome: Verdict,
+) -> bool {
+    if row.final_head_sha.as_deref() != Some(final_head_sha)
+        || row.pr_state_at_eval.as_deref() != Some(pr_state)
+    {
+        return false;
+    }
+    if needs_judge {
+        return row.outcome_source.as_deref() == Some("skipped");
+    }
+    row.outcome_source.as_deref() == Some("deterministic")
+        && matches!(
+            (row.outcome.as_str(), outcome),
+            ("unknown", Verdict::Unknown)
+                | ("pending", Verdict::Pending)
+                | ("not_addressed", Verdict::NotAddressed)
+        )
 }

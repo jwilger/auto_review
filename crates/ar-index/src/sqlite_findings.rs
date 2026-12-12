@@ -266,9 +266,9 @@ impl<T: Database> FindingStore for T {
             final_head_sha=?, pr_state_at_eval=?
             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'
               AND (final_head_sha IS ? OR final_head_sha IS ?)
-              AND (? <> 'deterministic' OR final_head_sha IS NOT ? OR
+              AND (final_head_sha IS NOT ? OR
                    (outcome_source IS NOT 'llm_judge' AND
-                    (? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
+                    (? <> 'deterministic' OR ? <> 'unknown' OR outcome NOT IN ('pending', 'not_addressed'))))",
         )
         .bind(evaluation.outcome)
         .bind(evaluation.outcome_source)
@@ -280,8 +280,8 @@ impl<T: Database> FindingStore for T {
         .bind(sql_id(key.review_id)?)
         .bind(observed_final_head)
         .bind(&evaluation.final_head_sha)
-        .bind(evaluation.outcome_source)
         .bind(&evaluation.final_head_sha)
+        .bind(evaluation.outcome_source)
         .bind(evaluation.outcome)
         .execute(self.pool())
         .await?;

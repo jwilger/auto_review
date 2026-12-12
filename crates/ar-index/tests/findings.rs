@@ -79,7 +79,7 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             finding_id: "id".into(),
             review_id: 2,
         };
-        let evaluation = Evaluation {
+        let mut evaluation = Evaluation {
             final_head_sha: "last".into(),
             outcome: Verdict::NotAddressed,
             outcome_at: 11,
@@ -87,6 +87,8 @@ async fn findings_preserve_feedback_and_scope() -> Result<(), Box<dyn Error>> {
             outcome_source: EvaluationSource::LlmJudge,
             pr_state_at_eval: "merged".into(),
         };
+        store.set_outcome(&key, &evaluation).await?;
+        evaluation.outcome = Verdict::Unknown;
         store.set_outcome(&key, &evaluation).await?;
         let [row]: [_; 1] = store
             .findings_for_pr(&run.pr)

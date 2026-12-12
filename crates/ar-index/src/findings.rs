@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub enum EvaluationSource {
     Deterministic,
     LlmJudge,
+    /// No model judgment attempted because evidence or allowance was missing.
+    Skipped,
 }
 
 /// Supported feedback replies.

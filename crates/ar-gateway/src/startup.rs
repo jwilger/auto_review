@@ -17,6 +17,7 @@ use ar_index::{
     SqliteVectorStore, VectorStore,
 };
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
+use ar_orchestrator::outcomes::OutcomeJudge;
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
@@ -2236,6 +2237,16 @@ fn log_git_version(version_output: &str) {
         None => tracing::info!(version, "git OK"),
         Some(warning) => tracing::warn!(version, "{warning}"),
     }
+}
+
+/// Build the bounded evaluator for close events and backfills.
+#[inline]
+#[must_use = "the judge must be invoked to evaluate a pull request"]
+pub fn outcome_judge(llm: &LlmRouter) -> OutcomeJudge<'_> {
+    OutcomeJudge::new(
+        llm,
+        parse_env::<usize>("AR_OUTCOME_MAX_JUDGED").unwrap_or(50),
+    )
 }
 
 #[cfg(test)]

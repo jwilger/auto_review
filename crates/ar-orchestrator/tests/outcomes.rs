@@ -8,7 +8,8 @@ use ar_index::findings::{
     ReviewRun, Verdict,
 };
 use ar_index::{FindingStore, InMemoryFindingStore};
-use ar_orchestrator::outcomes::evaluate_pr_outcomes;
+use ar_llm::testing::ScriptedProvider;
+use ar_orchestrator::outcomes::{evaluate_pr_outcomes, OutcomeJudge};
 use core::error::Error;
 use tokio::sync::Notify;
 use wiremock::matchers::{header, method, path, query_param};
@@ -613,5 +614,108 @@ async fn failed_overlap_preserves_the_judge_queue() -> Result<(), Box<dyn Error>
                 .all(|row| row.final_head_sha.as_deref() == Some("next")));
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert outcomes while fixture errors propagate"
+)]
+async fn judge_touched_findings() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    let reply = serde_json::json!({"verdicts":[
+        {"index":u8::MIN,"verdict":"addressed","reason":"\u{e9}".repeat(501)},
+        {"index":u8::from(true),"verdict":"not_addressed","reason":"still present"}
+    ]})
+    .to_string();
+    let model = Arc::new(ScriptedProvider::new(vec![&reply]));
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    let judge = OutcomeJudge::new(&llm, 2);
+    judge
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    let rows = store.findings_for_pr(&pr).await?;
+    let near = rows.first().ok_or("no rows")?;
+    assert_eq!(near.outcome, "addressed");
+    assert_eq!(near.outcome_source.as_deref(), Some("llm_judge"));
+    assert_eq!(near.outcome_reason, Some("\u{e9}".repeat(500)));
+    let gone = rows.get(2).ok_or("no removal")?;
+    assert_eq!(gone.outcome, "not_addressed");
+    assert_eq!(gone.outcome_reason.as_deref(), Some("still present"));
+    assert!(rows.iter().all(|row| row.outcome != "pending"));
+    assert_eq!(model.call_count(), 1);
+    let requests = model.requests();
+    let request = requests.first().ok_or("no request")?;
+    let prompt = &request.messages.first().ok_or("no prompt")?.content;
+    for required in [
+        "issue",
+        "short",
+        "near",
+        "10",
+        "12",
+        "@@ -15 +15 @@",
+        "+target",
+    ] {
+        assert!(prompt.contains(required), "{required}");
+    }
+    assert!(!prompt.contains("@@ -20 +20 @@"));
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "assert judgments while fixture errors propagate"
+)]
+async fn judge_budget_survives_replay() -> Result<(), Box<dyn Error>> {
+    let server = MockServer::start().await;
+    let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
+    comparisons(&server).await;
+    let store = InMemoryFindingStore::new().await?;
+    let pr = populate(&store).await?;
+    let model = Arc::new(ScriptedProvider::new(vec![
+        r#"{"verdicts":[{"index":0,"verdict":"addressed","reason":"fixed"}]}"#,
+    ]));
+    let llm = ar_llm::Router::new().with(
+        ar_llm::ModelTier::Cheap,
+        Arc::<ScriptedProvider>::clone(&model),
+    );
+    evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
+    OutcomeJudge::new(&llm, 0)
+        .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+        .await?;
+    assert!(store
+        .findings_for_pr(&pr)
+        .await?
+        .iter()
+        .all(|row| row.outcome != "pending"));
+    assert_eq!(model.call_count(), 0);
+    let judge = OutcomeJudge::new(&llm, 1);
+    for () in [(), ()] {
+        judge
+            .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
+            .await?;
+        let rows = store.findings_for_pr(&pr).await?;
+        assert_eq!(rows.first().ok_or("no rows")?.outcome, "addressed");
+        assert_eq!(rows.get(2).ok_or("no removal")?.outcome, "unknown");
+    }
+    assert_eq!(model.call_count(), 1);
+    let requests = model.requests();
+    let prompt = &requests
+        .first()
+        .ok_or("no request")?
+        .messages
+        .first()
+        .ok_or("no prompt")?
+        .content;
+    assert_eq!(prompt.matches("<<<UNTRUSTED_DATA ").count(), 5);
     Ok(())
 }
