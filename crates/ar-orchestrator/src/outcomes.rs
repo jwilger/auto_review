@@ -47,7 +47,11 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
     let Some(file) = changes.files.get(&finding.path) else {
         return match changes.path_evidence.get(&finding.path).copied() {
             Some(PathEvidence::Unchanged) => Verdict::NotAddressed,
-            Some(PathEvidence::Changed) if finding.line_start == 0 => Verdict::Pending,
+            Some(PathEvidence::Changed)
+                if finding.line_start == 0 || row.coordinate_version != 1 =>
+            {
+                Verdict::Pending
+            }
             Some(PathEvidence::Changed) => Verdict::Unknown,
             None => untouched,
         };
@@ -104,13 +108,13 @@ pub async fn evaluate_pr_outcomes(
                 .await
                 .ok()
                 .map(|diff| {
-                    let files = compare_files(&diff.diff, diff.inventory.as_deref());
+                    let evidence = compare_files(&diff.diff, diff.inventory.as_deref());
                     Comparison {
                         path_evidence: diff.path_evidence,
-                        unverified: files.is_none()
+                        unverified: !evidence.complete
                             || diff.inventory.is_none()
                             || diff.diff.lines().any(|line| line == "GIT binary patch"),
-                        files: files.unwrap_or_default(),
+                        files: evidence.files,
                     }
                 })
         };

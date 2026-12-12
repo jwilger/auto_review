@@ -15,6 +15,16 @@ pub enum Region {
     Untouched,
 }
 
+/// Validated edits remain positive evidence even in incomplete responses.
+#[non_exhaustive]
+#[derive(Default)]
+pub struct DiffEvidence {
+    /// Whether the entire patch is valid and matches the supplied inventory.
+    pub complete: bool,
+    /// Indexed changes from individually validated sections.
+    pub files: HashMap<String, FileHunks>,
+}
+
 /// Changes to one file, measured on the posted side.
 #[derive(Default)]
 pub struct FileHunks {
@@ -213,61 +223,72 @@ fn covered(mut seen: HashMap<String, Counts>, expected: &[ar_forge::ChangedFile]
         })
 }
 
+/// Accumulate one complete section without relying on later sections.
+fn record_section(
+    section: &str,
+    files: &mut HashMap<String, FileHunks>,
+    seen: &mut HashMap<String, Counts>,
+) -> Option<()> {
+    let path = extract_diff_path(section)?;
+    let counts = seen.entry(path.to_string()).or_default();
+    complete_hunks(section, counts)?;
+    let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
+    // A finding on a removed path can be addressed by restoring
+    // that path. Keep the destination as well as the rename source.
+    if let Some(source) = headers
+        .clone()
+        .find_map(|line| line.strip_prefix("rename from "))
+    {
+        let original = decode_path(source, "")?;
+        counts.source = Some((original.to_string(), "renamed"));
+        files
+            .entry(original.into_owned())
+            .or_default()
+            .whole_file
+            .get_or_insert(Region::Touched);
+    }
+    if let Some(source) = headers
+        .clone()
+        .find_map(|line| line.strip_prefix("copy from "))
+    {
+        counts.source = Some((decode_path(source, "")?.into_owned(), "copied"));
+    }
+    // Git can delete or rename a file and add another at its old path.
+    let file = files.entry(path.into_owned()).or_default();
+    let mut change = FileHunks::parse(section);
+    // Mode headers may precede a truncated binary payload. A zero
+    // text edit count cannot distinguish those cases.
+    if change.file_delta && change.edits.is_empty() {
+        change.whole_file.get_or_insert(Region::Touched);
+    }
+    if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
+        *file = change;
+    }
+    Some(())
+}
+
 /// Index a Git compare diff once by posted path. A copy leaves its source
 /// intact. A rename moves the anchor even if its text is unchanged.
 /// An empty comparison is valid, but an unusable body or an unreadable
 /// file header cannot establish that the posted files were untouched.
 #[inline]
 #[must_use = "the index carries the preimage coordinates"]
-pub fn compare_files(
-    diff: &str,
-    inventory: Option<&[ar_forge::ChangedFile]>,
-) -> Option<HashMap<String, FileHunks>> {
+pub fn compare_files(diff: &str, inventory: Option<&[ar_forge::ChangedFile]>) -> DiffEvidence {
     if !diff.is_empty() && !diff.starts_with("diff --git ") {
-        return None;
+        return DiffEvidence::default();
     }
-    let mut files = HashMap::<String, FileHunks>::new();
-    let mut seen = HashMap::<String, Counts>::new();
+    let mut files = HashMap::new();
+    let mut seen = HashMap::new();
+    let mut valid = true;
     for section in split_diff_sections(diff) {
-        let path = extract_diff_path(section)?;
-        let counts = seen.entry(path.to_string()).or_default();
-        complete_hunks(section, counts)?;
-        let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
-        // A finding on a removed path can be addressed by restoring
-        // that path. Keep the destination as well as the rename source.
-        if let Some(source) = headers
-            .clone()
-            .find_map(|line| line.strip_prefix("rename from "))
-        {
-            let original = decode_path(source, "")?;
-            counts.source = Some((original.to_string(), "renamed"));
-            files
-                .entry(original.into_owned())
-                .or_default()
-                .whole_file
-                .get_or_insert(Region::Touched);
-        }
-        if let Some(source) = headers
-            .clone()
-            .find_map(|line| line.strip_prefix("copy from "))
-        {
-            counts.source = Some((decode_path(source, "")?.into_owned(), "copied"));
-        }
-        // Git can delete or rename a file and add another at its old path.
-        let file = files.entry(path.into_owned()).or_default();
-        let mut change = FileHunks::parse(section);
-        // Mode headers may precede a truncated binary payload. A zero
-        // text edit count cannot distinguish those cases.
-        if change.file_delta && change.edits.is_empty() {
-            change.whole_file.get_or_insert(Region::Touched);
-        }
-        if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
-            *file = change;
+        if record_section(section, &mut files, &mut seen).is_none() {
+            valid = false;
         }
     }
-    inventory
-        .is_none_or(|expected| covered(seen, expected))
-        .then_some(files)
+    DiffEvidence {
+        files,
+        complete: valid && inventory.is_none_or(|expected| covered(seen, expected)),
+    }
 }
 
 /// Test an inclusive posted range with saturating context. A zero line

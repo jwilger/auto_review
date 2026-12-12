@@ -388,6 +388,31 @@ async fn legacy_changed_files_need_judgment() -> Result<(), Box<dyn Error>> {
         .find(|row| row.review_id == 2)
         .ok_or("legacy row")?;
     assert_eq!(far.outcome, "pending");
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/o/r/compare/first..next.diff"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(""))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (head, id) in [("first", "1"), ("next", "2")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/repos/o/r/git/trees/{head}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "truncated": false,
+                "tree":[{"type":"blob","path":"far","sha":id.repeat(40),"mode":"100644"}]
+            })))
+            .mount(&server)
+            .await;
+    }
+    let forgejo = ar_forgejo::Client::new(&server.uri(), "test")?;
+    evaluate_pr_outcomes(&forgejo, &store, &pr, "next", "merged").await?;
+    let forgejo_rows = store.findings_for_pr(&pr).await?;
+    let legacy = forgejo_rows
+        .iter()
+        .find(|row| row.review_id == 2)
+        .ok_or("legacy")?;
+    assert_eq!(legacy.outcome, "pending");
     Ok(())
 }
 
@@ -412,7 +437,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .and(path("/o/r/compare/first..last.diff"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string("diff --git a/near b/near\n@@ -10 +10 @@\n-x\n+y\n"),
+                .set_body_string("diff --git a/near b/near\n@@ -10 +10 @@\n-x\n+y\ndiff --git a/old b/old\n@@ -1 +1 @@\n-a\n"),
         )
         .expect(1)
         .mount(&server)
