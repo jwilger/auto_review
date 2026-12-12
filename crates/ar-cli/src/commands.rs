@@ -854,11 +854,13 @@ pub async fn evaluate_outcomes(
         )?),
         OutcomeProvider::Github => {
             let signer = GitHubAppJwt::from_rsa_pem(
-                required("GITHUB_APP_ID")?.parse()?,
+                required("GITHUB_APP_ID")?.trim().parse()?,
                 normalize_pem_from_env(&required("GITHUB_APP_PRIVATE_KEY")?).as_bytes(),
             )?;
-            let api =
-                env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".to_owned());
+            let api = env::var("GITHUB_API_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| "https://api.github.com".to_owned());
             Box::new(AppReviewHost::new(ar_github::Client::with_app_signer(
                 &api, signer,
             )?))

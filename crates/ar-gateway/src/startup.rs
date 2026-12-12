@@ -38,6 +38,7 @@ use std::{
 };
 #[cfg(unix)]
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
+use tokio::sync::mpsc;
 use tokio::{
     net::TcpListener,
     process::Command as AsyncCommand,
@@ -48,6 +49,8 @@ use tokio::{
 
 /// The default API root for GitHub App requests.
 const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+/// Bound the number of pending close events across both hosts.
+const OUTCOME_QUEUE_CAPACITY: usize = 128;
 
 /// Prefix of a bundle or runtime installed in the Nix store.
 const PACKAGED_NIX_STORE_PREFIX: &str = "/nix/store";
@@ -1940,7 +1943,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         .with_metrics(metrics)
         .with_chat_comment_cursors(chat_comment_cursors)
         .with_info(info);
-    if parse_env::<u8>("AR_OUTCOME_EVALUATION") != Some(0) {
+    {
         let forgejo = forgejo_host
             .clone()
             .map(|host| -> Arc<dyn ar_forge::ReviewHost> { host });
@@ -1950,24 +1953,26 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
                 Arc::<ar_github::AppReviewHost>::clone(&deps.host)
             });
         let outcome_router = Arc::clone(&llm_router);
-        state.outcomes = Some(Arc::new(move |key, head, status| {
-            let selected = match key.provider.as_str() {
-                "github" => github.clone(),
-                "forgejo" => forgejo.clone(),
-                _ => None,
-            };
-            let Some(host) = selected else { return };
-            let store = Arc::clone(&findings);
-            let llm = Arc::clone(&outcome_router);
+        let (tx, mut rx) = mpsc::channel(OUTCOME_QUEUE_CAPACITY);
+        state.configure_outcomes(parse_env("AR_OUTCOME_EVALUATION"), tx);
+        if state.outcomes.is_some() {
             tokio::spawn(async move {
-                if let Err(error) = outcome_judge(&llm)
-                    .evaluate_pr_outcomes(host.as_ref(), store.as_ref(), &key, &head, status)
-                    .await
-                {
-                    tracing::warn!(?key, %error, "PR outcome evaluation failed");
+                while let Some((key, head, status)) = rx.recv().await {
+                    let selected = match key.provider.as_str() {
+                        "github" => github.as_deref(),
+                        "forgejo" => forgejo.as_deref(),
+                        _ => None,
+                    };
+                    let Some(host) = selected else { continue };
+                    if let Err(error) = outcome_judge(&outcome_router)
+                        .evaluate_pr_outcomes(host, findings.as_ref(), &key, &head, status)
+                        .await
+                    {
+                        tracing::warn!(?key, %error, "PR outcome evaluation failed");
+                    }
                 }
             });
-        }));
+        }
     }
     if let Some(forgejo) = forgejo_host.as_ref() {
         state = state.with_forgejo(Arc::clone(forgejo)).with_chat(ChatDeps {
@@ -2319,10 +2324,14 @@ pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRout
 #[inline]
 #[must_use = "the judge must be invoked to evaluate a pull request"]
 pub fn outcome_judge(llm: &LlmRouter) -> OutcomeJudge<'_> {
-    OutcomeJudge::new(
-        llm,
-        parse_env::<usize>("AR_OUTCOME_MAX_JUDGED").unwrap_or(50),
-    )
+    // Reserving a judgment slot makes even an unknown verdict final for
+    // this head. Leave findings retryable if there is no provider to call.
+    let limit = if llm.provider(ModelTier::Cheap).is_ok() {
+        parse_env::<usize>("AR_OUTCOME_MAX_JUDGED").unwrap_or(50)
+    } else {
+        0
+    };
+    OutcomeJudge::new(llm, limit)
 }
 
 #[cfg(test)]

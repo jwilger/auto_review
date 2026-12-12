@@ -1256,28 +1256,29 @@ mod tests {
     async fn signed_close_evaluates_only_the_final_head_on_each_host() {
         let server = MockServer::start().await;
         for provider in ["forgejo", "github"] {
-            for (action, merged, enabled) in [
-                ("closed", true, true),
-                ("closed", true, false),
-                ("closed", false, true),
-                ("opened", false, true),
-                ("synchronize", false, true),
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).unwrap();
+            let secret = hex::encode(bytes);
+            for (action, merged, setting) in [
+                ("closed", true, None),
+                ("closed", true, Some(0)),
+                ("closed", false, Some(1)),
+                ("opened", false, None),
+                ("synchronize", false, None),
+                ("synchronized", false, None),
             ] {
                 let dispatcher = RecordingDispatcher::new();
                 let mut state = AppState::new(
-                    "forgejo-secret",
+                    secret.as_str(),
                     Arc::<RecordingDispatcher>::clone(&dispatcher),
                 )
-                .with_github(github_deps(
-                    &server.uri(),
+                .with_github(GitHubDeps::new(
+                    secret.as_str(),
+                    app_host(&server.uri()),
                     Arc::<RecordingDispatcher>::clone(&dispatcher),
                 ));
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                if enabled {
-                    state.outcomes = Some(Arc::new(move |key, head, status| {
-                        tx.send((key, head, status)).unwrap();
-                    }));
-                }
+                let (tx, mut rx) = mpsc::channel(1);
+                state.configure_outcomes(setting, tx);
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "action": action, "number": PR_NUMBER, "installation": {"id": INSTALLATION_ID},
                     "pull_request": {"number": PR_NUMBER, "title":"test", "draft": false,
@@ -1286,7 +1287,7 @@ mod tests {
                     "repository":{"name":"r","full_name":"o/r","default_branch":"main","owner":{"login":"o","id":PR_NUMBER}},
                     "sender":{"login":"u","id":INSTALLATION_ID}
                 })).unwrap();
-                let signature = sign(&format!("{provider}-secret"), &payload);
+                let signature = sign(&secret, &payload);
                 let request = if provider == "github" {
                     github_request("pull_request", &payload, Some(&signature))
                 } else {
@@ -1304,7 +1305,7 @@ mod tests {
                 if action == "closed" {
                     assert!(dispatcher.jobs().is_empty());
                 }
-                if enabled && action == "closed" {
+                if setting != Some(0) && action == "closed" {
                     let (key, head, status) = rx.try_recv().unwrap();
                     assert_eq!(key.provider, provider);
                     assert_eq!(

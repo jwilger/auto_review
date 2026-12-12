@@ -780,7 +780,11 @@ pub(crate) fn accept_close(
             repo,
             pr_number,
         };
-        schedule(key, head, if merged { "merged" } else { "closed" });
+        if let Err(error) = schedule.try_send((key, head, if merged { "merged" } else { "closed" }))
+        {
+            let (skipped, sha, _) = error.into_inner();
+            tracing::warn!(?skipped, %sha, "outcome queue unavailable, backfill with outcomes evaluate");
+        }
     }
     (StatusCode::ACCEPTED, "").into_response()
 }

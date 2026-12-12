@@ -52,10 +52,10 @@ use ratelimit::TokenBucket;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Instant;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{mpsc, Mutex, OnceCell};
 
 /// Enqueue a final-head evaluation without waiting for host or model calls.
-type OutcomeEvaluator = Arc<dyn Fn(FindingPr, String, &'static str) + Send + Sync>;
+type OutcomeEvaluator = mpsc::Sender<(FindingPr, String, &'static str)>;
 
 #[expect(
     clippy::arbitrary_source_item_ordering,
@@ -463,6 +463,11 @@ pub struct ChatDeps {
     reason = "Group handler wiring and runtime overrides by purpose rather than name"
 )]
 impl AppState {
+    /// Only an explicit zero disables the automatic close hook.
+    fn configure_outcomes(&mut self, setting: Option<u8>, evaluator: OutcomeEvaluator) {
+        self.outcomes = (setting != Some(0)).then_some(evaluator);
+    }
+
     #[inline]
     pub fn new(webhook_secret: impl Into<String>, dispatcher: Arc<dyn JobDispatcher>) -> Self {
         Self {

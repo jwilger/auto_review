@@ -107,7 +107,9 @@ state directory). An in-memory store cannot be backfilled.
 The command reads the closed PR's final head, updates findings and prints
 one count per outcome, including human dismissals. It uses the gateway's
 optional `LLM_CHEAP_MODEL` settings and `AR_OUTCOME_MAX_JUDGED` budget
-(default 50 per PR, 0 skips model calls). Set `AR_OUTCOME_EVALUATION=0`
+(default 50 per PR, 0 skips model calls). With no Cheap model, touched findings
+remain unknown and eligible for backfill after a model is configured.
+Set `AR_OUTCOME_EVALUATION=0`
 to disable automatic evaluation on close. Manual backfills remain available.
 
 ## Debugging and benchmarks
