@@ -21,6 +21,7 @@ diff --git a/far b/far
 +new
 diff --git a/gone b/gone
 deleted file mode 100644
+index e69de29..0000000
 diff --git a/gone b/gone
 new file mode 120000
 @@ -0,0 +1 @@
@@ -35,16 +36,9 @@ copy from source
 copy to copied
 diff --git a/created b/created
 new file mode 100644
+index 0000000..e69de29
 diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
-diff --git a/literal b/literal
-GIT binary patch
-literal 6
-NcmYdHD@iS4000Or0uulL
-
-literal 7
-OcmYdFP0KGzWdHyQ?E-WF
-
 ";
 
 /// GitHub serves metadata and a diff on the same route.
@@ -76,6 +70,32 @@ async fn comparisons(server: &MockServer) {
             "badbinary",
             ResponseTemplate::new(200).set_body_string(
                 "diff --git a/other b/other\nGIT binary patch\nliteral 1\nA.....\n\n",
+            ),
+        ),
+        (
+            "nonempty",
+            ResponseTemplate::new(200).set_body_string(
+                "diff --git a/other b/other\nnew file mode 100644\nindex 0000000..ce01362\n",
+            ),
+        ),
+        (
+            "opaque",
+            ResponseTemplate::new(200).set_body_string(
+                "diff --git a/other b/other\nGIT binary patch\nliteral 1\nA00000\n\n",
+            ),
+        ),
+        (
+            "literal",
+            ResponseTemplate::new(200).set_body_string(
+                "diff --git a/far b/far
+GIT binary patch
+literal 6
+NcmYdHD@iS4000Or0uulL
+
+literal 7
+OcmYdFP0KGzWdHyQ?E-WF
+
+",
             ),
         ),
         ("lost", ResponseTemplate::new(404)),
@@ -143,7 +163,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         .record_findings(
             &run,
             &[
-                "near", "far", "gone", "old", "binary", "literal", "new", "copied", "created",
+                "near", "far", "gone", "old", "binary", "new", "copied", "created",
             ]
             .map(finding),
         )
@@ -177,6 +197,9 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         (9, "cutbinary"),
         (10, "cutnew"),
         (11, "badbinary"),
+        (12, "nonempty"),
+        (13, "opaque"),
+        (14, "literal"),
     ] {
         run.review_id = id;
         run.head_sha = head.into();
@@ -208,17 +231,19 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "pending",
         "pending",
         "pending",
+        "not_addressed",
+        "unknown",
+        "not_addressed",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
         "pending",
-        "not_addressed",
-        "unknown",
-        "not_addressed",
-        "unknown",
-        "unknown",
-        "unknown",
-        "unknown",
-        "unknown",
-        "unknown",
-        "unknown",
     ];
     assert_eq!(rows.len(), expected.len());
     for (row, outcome) in rows.iter().zip(expected) {
@@ -265,7 +290,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
                 .get("accept")
                 .is_some_and(|value| value == "application/vnd.github.v3.diff"))
             .count(),
-        16
+        22
     );
     server.reset().await;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
@@ -317,10 +342,9 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/o/r/compare/rewritten..last.diff"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string("diff --git a/far b/far\ndeleted file mode 100644\n"),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "diff --git a/far b/far\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        ))
         .expect(1)
         .mount(&server)
         .await;

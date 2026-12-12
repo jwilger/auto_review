@@ -62,48 +62,12 @@ impl FileHunks {
     }
 }
 
-/// Git binary records have a length header, one or more base85 lines,
-/// and a blank terminator. A reverse record can follow the forward one.
-fn complete_binary_patch(section: &str) -> Option<()> {
-    let (_, body) = section.split_once("\nGIT binary patch\n")?;
-    let records = body.strip_suffix("\n\n")?.split("\n\n");
-    for (index, record) in records.enumerate() {
-        let (header, data) = record.split_once('\n')?;
-        let size = header
-            .strip_prefix("literal ")
-            .or_else(|| header.strip_prefix("delta "))?;
-        size.parse::<u64>().ok()?;
-        if index > 1 || data.is_empty() {
-            return None;
-        }
-        for line in data.lines() {
-            let (prefix, encoded) = line.as_bytes().split_first()?;
-            let bytes = match *prefix {
-                b'A'..=b'Z' => prefix.checked_sub(b'A')?.checked_add(1)?,
-                b'a'..=b'z' => prefix.checked_sub(b'a')?.checked_add(27)?,
-                _ => return None,
-            };
-            if encoded.len() != usize::from(bytes.div_ceil(4)).checked_mul(5)?
-                || !encoded
-                    .as_chunks::<5>()
-                    .0
-                    .iter()
-                    .copied()
-                    .all(valid_binary_word)
-            {
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
 /// An incomplete response cannot prove that later edits are absent.
 fn complete_hunks(section: &str) -> Option<()> {
     let mut remaining = None;
     for line in section.lines().skip(1) {
         if line == "GIT binary patch" && remaining.is_none() {
-            return complete_binary_patch(section);
+            return Some(());
         }
         if line.starts_with("@@") {
             if remaining.is_some_and(|counts| counts != (0, 0)) {
@@ -138,6 +102,21 @@ fn complete_hunks(section: &str) -> Option<()> {
     }
 }
 
+/// The SHA-1 and SHA-256 IDs of Git's empty blob (hash of "blob 0\0").
+/// Git may abbreviate both sides of the index to a common prefix length.
+fn empty_blob(pair: &str, added: bool) -> bool {
+    let Some((old, new)) = pair.split_once("..") else {
+        return false;
+    };
+    let (absent, present) = if added { (old, new) } else { (new, old) };
+    present.len() >= 7
+        && present.len() == absent.len()
+        && absent.bytes().all(|byte| byte == b'0')
+        && ("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".starts_with(present)
+            || "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+                .starts_with(present))
+}
+
 /// Unified diffs omit the count for a single line.
 fn hunk_count(range: &str) -> Option<u32> {
     let (start_text, count_text) = range.split_once(',').unwrap_or((range, "1"));
@@ -150,20 +129,31 @@ fn hunk_count(range: &str) -> Option<u32> {
 /// index line or a pair of text file headers cannot establish that.
 fn metadata_change(section: &str) -> bool {
     let mut copied = false;
-    let mut index = false;
-    let mut whole_file = false;
+    let mut index = None;
+    let mut creation = None;
     for line in section.lines().skip(1) {
         if line.starts_with("--- ") || line.starts_with("+++ ") {
             return false;
         }
-        whole_file |= line.starts_with("Binary files ") && line.ends_with(" differ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("new file mode ")
-            || (copied && line.starts_with("copy to "));
-        copied |= line.starts_with("copy from ");
-        index |= line.starts_with("index ");
+        if line.starts_with("Binary files ") && line.ends_with(" differ") {
+            return section.lines().last() == Some(line);
+        }
+        if line.starts_with("new file mode ") {
+            creation = Some(true);
+        } else if line.starts_with("deleted file mode ") {
+            creation = Some(false);
+        } else if let Some(pair) = line.strip_prefix("index ") {
+            index = Some(pair);
+        } else {
+            copied |= line.starts_with("copy from ");
+        }
     }
-    whole_file || (!index && has_file_delta(section))
+    if let Some(added) = creation {
+        return index.is_some_and(|pair| empty_blob(pair, added));
+    }
+    index.is_none()
+        && (has_file_delta(section)
+            || copied && section.lines().any(|line| line.starts_with("copy to ")))
 }
 
 /// Index a Git compare diff once by posted path. A copy leaves its source
@@ -226,21 +216,6 @@ pub fn region_touched(
     } else {
         Region::Untouched
     }
-}
-
-/// Each Git base85 group encodes an unsigned four-byte word.
-fn valid_binary_word(group: [u8; 5]) -> bool {
-    const DIGITS: &[u8] =
-        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
-    group
-        .iter()
-        .try_fold(0, |value: u32, byte| {
-            let digit = DIGITS.iter().position(|candidate| candidate == byte)?;
-            value
-                .checked_mul(85)?
-                .checked_add(u32::try_from(digit).ok()?)
-        })
-        .is_some()
 }
 
 #[cfg(test)]

@@ -8,21 +8,36 @@ use ar_review::addressed::{compare_files, region_touched, FileHunks, Region, DEF
 use std::collections::HashMap;
 use std::time::SystemTime;
 
+/// Embedded binary records are opaque to the text diff parser. The path
+/// changed, but the payload cannot prove that later files are absent.
+#[derive(Default)]
+struct Comparison {
+    /// Changes positively identified in the diff.
+    files: HashMap<String, FileHunks>,
+    /// No negative verdict is safe without checking the compressed stream.
+    opaque: bool,
+}
+
 /// Decide which findings still need judgment. A failed compare provides no
 /// evidence about a finding, including whether its file still exists.
-fn classify(files: Option<&HashMap<String, FileHunks>>, row: &StoredFinding) -> Verdict {
+fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
     let Some(changes) = files else {
         return Verdict::Unknown;
     };
+    let untouched = if changes.opaque {
+        Verdict::Unknown
+    } else {
+        Verdict::NotAddressed
+    };
     let finding = &row.finding;
-    let Some(file) = changes.get(&finding.path) else {
-        return Verdict::NotAddressed;
+    let Some(file) = changes.files.get(&finding.path) else {
+        return untouched;
     };
     if row.coordinate_version != 1 {
         return Verdict::Pending;
     }
     match region_touched(file, finding.line_start, finding.line_end, DEFAULT_CONTEXT) {
-        Region::Untouched => Verdict::NotAddressed,
+        Region::Untouched => untouched,
         Region::Touched | Region::FileDeleted => Verdict::Pending,
     }
 }
@@ -60,17 +75,23 @@ pub async fn evaluate_pr_outcomes(
         .map_or(0, |dur| dur.as_secs().cast_signed());
     for (posted, rows) in groups {
         let files = if posted == final_head_sha {
-            Some(HashMap::new())
+            Some(Comparison::default())
         } else {
             host.get_outcome_diff(&key.owner, &key.repo, &posted, final_head_sha)
                 .await
                 .ok()
-                .and_then(|diff| compare_files(&diff))
+                .and_then(|diff| {
+                    Some(Comparison {
+                        files: compare_files(&diff)?,
+                        opaque: diff.lines().any(|line| line == "GIT binary patch"),
+                    })
+                })
         };
         for row in rows {
             // A transient failure cannot invalidate a successful comparison
             // between the same two immutable revisions.
-            let outcome = if files.is_none()
+            let observed = classify(files.as_ref(), &row);
+            let outcome = if matches!(observed, Verdict::Unknown)
                 && row.final_head_sha.as_deref() == Some(final_head_sha)
                 && row.outcome_source.as_deref() == Some("deterministic")
             {
@@ -80,7 +101,7 @@ pub async fn evaluate_pr_outcomes(
                     _ => Verdict::Unknown,
                 }
             } else {
-                classify(files.as_ref(), &row)
+                observed
             };
             if row.final_head_sha.as_deref() == Some(final_head_sha)
                 && row.pr_state_at_eval.as_deref() == Some(pr_state)
