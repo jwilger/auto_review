@@ -162,8 +162,8 @@ impl ar_review::ReviewHost for RecordingHost {
         Ok(vec![ar_forge::ChangedFile {
             filename: "src/lib.rs".to_owned(),
             status: "modified".to_owned(),
-            additions: 1,
-            deletions: 1,
+            additions: Some(1),
+            deletions: Some(1),
             changes: 2,
             patch: None,
             previous_filename: None,

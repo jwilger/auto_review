@@ -1310,8 +1310,8 @@ mod tests {
             Ok(vec![ChangedFile {
                 filename: "src/lib.rs".to_owned(),
                 status: "modified".to_owned(),
-                additions: 1,
-                deletions: 1,
+                additions: Some(1),
+                deletions: Some(1),
                 changes: 2,
                 patch: None,
                 previous_filename: None,
@@ -1518,6 +1518,7 @@ mod tests {
         diff: Option<&str>,
         capped: bool,
         delta: Option<&crate::LocalDiff>,
+        files: Option<&[ChangedFile]>,
     ) -> CreateReviewRequest {
         let host = FakeReviewHost {
             capped,
@@ -1545,7 +1546,7 @@ mod tests {
             ignored_paths: &ignored_paths,
             guidelines: "",
             repo_context: "",
-            changed_files_override: None,
+            changed_files_override: files,
             diff_override: diff,
             previous_review_sha: None,
             verify_mode: VerifyMode::Simple,
@@ -1563,12 +1564,46 @@ mod tests {
     }
 
     async fn posted_host_review(diff: Option<&str>) -> CreateReviewRequest {
-        posted_with_evidence(diff, false, None).await
+        posted_with_evidence(diff, false, None, None).await
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "fixture deserialization must succeed")]
+    async fn missing_line_counts_differ_from_reported_zeroes() {
+        for (counts, expected) in [
+            (
+                r#", "additions":0, "deletions":0"#,
+                "Merge recommendation: Ready",
+            ),
+            (
+                "",
+                "Needs human review \u{2014} changed line counts unavailable",
+            ),
+            (
+                r#", "additions":0"#,
+                "Needs human review \u{2014} changed line counts unavailable",
+            ),
+            (
+                r#", "deletions":0"#,
+                "Needs human review \u{2014} changed line counts unavailable",
+            ),
+        ] {
+            let file: ChangedFile = serde_json::from_str(&format!(
+                r#"{{"filename":"src/lib.rs","previous_filename":"lib.rs","status":"renamed"{counts}}}"#
+            )).expect("host file");
+            let posted = posted_with_evidence(None, false, None, Some(&[file])).await;
+            assert!(
+                posted.body.contains(expected),
+                "counts={counts} body={}",
+                posted.body
+            );
+            assert_eq!(posted.event, ReviewEvent::Approved);
+        }
     }
 
     #[tokio::test]
     async fn incomplete_host_inventory_defers_to_human() {
-        let posted = posted_with_evidence(None, true, None).await;
+        let posted = posted_with_evidence(None, true, None, None).await;
         assert!(posted
             .body
             .contains("Needs human review \u{2014} incomplete file list"));
@@ -1581,7 +1616,7 @@ mod tests {
             text: "@@ -0,0 +1,30 @@\n+one\n".to_owned(),
             truncated: true,
         };
-        let posted = posted_with_evidence(None, false, Some(&delta)).await;
+        let posted = posted_with_evidence(None, false, Some(&delta), None).await;
         assert!(posted
             .body
             .contains("Needs human review \u{2014} incomplete incremental diff"));
@@ -1647,8 +1682,8 @@ mod tests {
         let changed_files = [".env", ".env.example", "keys/review.pem"].map(|path| ChangedFile {
             filename: path.to_owned(),
             status: "added".to_owned(),
-            additions: 1,
-            deletions: 0,
+            additions: Some(1),
+            deletions: Some(0),
             changes: 1,
             patch: None,
             previous_filename: None,

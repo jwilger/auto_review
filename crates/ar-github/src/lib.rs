@@ -2242,9 +2242,9 @@ mod tests {
             filename: filename.to_owned(),
             patch: patch.map(str::to_owned),
             status: status.to_owned(),
-            additions: 0,
+            additions: Some(0),
             changes: 0,
-            deletions: 0,
+            deletions: Some(0),
             previous_filename: None,
         }
     }

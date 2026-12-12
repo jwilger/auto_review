@@ -455,12 +455,14 @@ pub struct CreatedReview {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct ChangedFile {
-    #[serde(default)]
-    pub additions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
     #[serde(default)]
     pub changes: u32,
-    #[serde(default)]
-    pub deletions: u32,
+    /// Missing host statistics are distinct from a measured zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
     pub filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,

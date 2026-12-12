@@ -1558,7 +1558,7 @@ mod tests {
         let files = client.list_changed_files("o", "r", 7).await.expect("files");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "src/x.rs");
-        assert_eq!(files[0].additions, 3);
+        assert_eq!(files[0].additions, Some(3));
     }
 
     #[tokio::test]

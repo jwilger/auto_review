@@ -481,11 +481,11 @@ impl PreparedWorkspace {
         Ok(parse_name_status_z(&name_status)
             .into_iter()
             .map(|(status, filename, previous_filename)| {
-                let (additions, deletions) = counts.get(&filename).copied().unwrap_or((0, 0));
+                let stats = counts.get(&filename).copied();
                 ChangedFile {
-                    additions,
-                    changes: additions.saturating_add(deletions),
-                    deletions,
+                    additions: stats.map(|(added, _)| added),
+                    changes: stats.map_or(0, |(added, deleted)| added.saturating_add(deleted)),
+                    deletions: stats.map(|(_, deleted)| deleted),
                     filename,
                     patch: None,
                     previous_filename,
@@ -2152,9 +2152,9 @@ line three of the renamed file\nline four of the renamed file\n";
     )]
     fn changed(filename: &str, status: &str, additions: u32, deletions: u32) -> ChangedFile {
         ChangedFile {
-            additions,
+            additions: Some(additions),
             changes: additions + deletions,
-            deletions,
+            deletions: Some(deletions),
             filename: filename.to_owned(),
             patch: None,
             previous_filename: None,

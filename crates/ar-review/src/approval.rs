@@ -195,15 +195,20 @@ pub fn recommend(inputs: &ApprovalInputs<'_>, policy: &ApprovalPolicy) -> MergeR
         return human("changed file limit exceeded");
     }
     if policy.max_changed_lines > 0 {
-        let lines = inputs.increment.map_or_else(
-            || {
-                inputs.changed_files.iter().fold(0, |sum: u64, file| {
-                    sum.saturating_add(u64::from(file.additions))
-                        .saturating_add(u64::from(file.deletions))
-                })
-            },
-            delta_lines,
-        );
+        let lines = if let Some(diff) = inputs.increment {
+            delta_lines(diff)
+        } else {
+            let mut total: u64 = 0;
+            for file in inputs.changed_files {
+                let (Some(added), Some(deleted)) = (file.additions, file.deletions) else {
+                    return human("changed line counts unavailable");
+                };
+                total = total
+                    .saturating_add(u64::from(added))
+                    .saturating_add(u64::from(deleted));
+            }
+            total
+        };
         if lines > policy.max_changed_lines {
             return human("changed line limit exceeded");
         }
@@ -225,8 +230,8 @@ mod tests {
             filename: path.to_owned(),
             previous_filename: None,
             status: "modified".to_owned(),
-            additions: 4,
-            deletions: 2,
+            additions: Some(4),
+            deletions: Some(2),
             changes: 6,
             patch: None,
         }

@@ -2107,8 +2107,8 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             Ok(vec![ar_forge::ChangedFile {
                 filename: self.changed_filename.unwrap_or("src/lib.rs").to_owned(),
                 status: "modified".to_owned(),
-                additions: 1,
-                deletions: 0,
+                additions: Some(1),
+                deletions: Some(0),
                 changes: 1,
                 patch: None,
                 previous_filename: None,

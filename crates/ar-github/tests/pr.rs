@@ -255,8 +255,8 @@ async fn list_changed_files_uses_installation_token_and_paginates() -> TestResul
     assert_eq!(files.len(), 101);
     assert_eq!(files[0].filename, "src/lib.rs");
     assert_eq!(files[0].status, "modified");
-    assert_eq!(files[0].additions, 3);
-    assert_eq!(files[0].deletions, 1);
+    assert_eq!(files[0].additions, Some(3));
+    assert_eq!(files[0].deletions, Some(1));
     assert_eq!(files[0].changes, 4);
     assert_eq!(files[0].patch.as_deref(), Some("@@ -1 +1 @@\n-old\n+new"));
     assert_eq!(files[100].filename, "README.md");
