@@ -339,8 +339,11 @@ pub trait ReviewHost: Send + Sync {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<String, HostError> {
-        self.get_compare_diff(owner, repo, base, head).await
+    ) -> Result<OutcomeDiff, HostError> {
+        Ok(OutcomeDiff {
+            diff: self.get_compare_diff(owner, repo, base, head).await?,
+            inventory: None,
+        })
     }
 
     async fn get_pr_diff(
@@ -550,6 +553,18 @@ pub struct ChangedFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_filename: Option<String>,
     pub status: String,
+}
+
+/// Direct tree comparison and optional independent evidence of coverage.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "workspace host adapters construct comparisons by struct literal"
+)]
+pub struct OutcomeDiff {
+    /// Unified Git diff on the posted coordinates.
+    pub diff: String,
+    /// First-page comparison inventory when the provider offers one.
+    pub inventory: Option<Vec<ChangedFile>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

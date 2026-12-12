@@ -452,7 +452,7 @@ impl ar_forge::ReviewHost for AppReviewHost {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<String, ar_forge::HostError> {
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
         let token = self.token(owner, repo).await?;
         self.client
             .get_outcome_diff(owner, repo, base, head, &token)

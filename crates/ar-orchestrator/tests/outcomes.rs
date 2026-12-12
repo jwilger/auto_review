@@ -41,6 +41,38 @@ diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 ";
 
+/// Independent evidence of which files and edits the compare must cover.
+fn inventory(base: &str) -> serde_json::Value {
+    let file = |name: &str, status: &str, added: u32, deleted: u32| serde_json::json!({"filename":name,"status":status,"additions":added,"deletions":deleted});
+    let mut files = match base {
+        "first" => vec![
+            file("near", "modified", 1, 1),
+            file("far", "modified", 1, 1),
+            file("gone", "changed", 1, 0),
+            file("new", "renamed", 0, 0),
+            file("copied", "copied", 0, 0),
+            file("created", "added", 0, 0),
+            file("binary", "modified", 0, 0),
+        ],
+        "missing" => vec![file("a", "modified", 1, 1), file("far", "modified", 1, 1)],
+        "short" => vec![file("far", "modified", 2, 2)],
+        "rename" => vec![file("b", "renamed", 0, 0)],
+        "literal" | "cut" | "partial" => vec![file("far", "modified", 0, 0)],
+        _ => vec![file("other", "added", 0, 0)],
+    };
+    for entry in &mut files {
+        match entry["status"].as_str() {
+            Some("renamed") => {
+                entry["previous_filename"] =
+                    serde_json::json!(if base == "first" { "old" } else { "a" });
+            }
+            Some("copied") => entry["previous_filename"] = serde_json::json!("source"),
+            _ => (),
+        }
+    }
+    serde_json::Value::Array(files)
+}
+
 /// GitHub serves metadata and a diff on the same route.
 async fn comparisons(server: &MockServer) {
     for (base, response) in [
@@ -98,6 +130,21 @@ OcmYdFP0KGzWdHyQ?E-WF
 ",
             ),
         ),
+        (
+            "rename",
+            ResponseTemplate::new(200).set_body_string(
+                "diff --git a/a b/b\nsimilarity index 80%\nrename from a\nrename to b\n",
+            ),
+        ),
+        (
+            "missing",
+            ResponseTemplate::new(200).set_body_string("diff --git a/a b/a\n@@ -1 +1 @@\n-x\n+y\n"),
+        ),
+        (
+            "short",
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/far b/far\n@@ -1 +1 @@\n-x\n+y\n"),
+        ),
         ("lost", ResponseTemplate::new(404)),
         (
             "invalid",
@@ -114,10 +161,9 @@ OcmYdFP0KGzWdHyQ?E-WF
         let merge_base = if base == "rewritten" { "older" } else { base };
         Mock::given(method("GET"))
             .and(path(format!("/repos/o/r/compare/{base}...last")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"merge_base_commit":{"sha":merge_base}})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"merge_base_commit":{"sha":merge_base},"files":inventory(base)}),
+            ))
             .mount(server)
             .await;
     }
@@ -200,6 +246,9 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         (12, "nonempty"),
         (13, "opaque"),
         (14, "literal"),
+        (15, "rename"),
+        (16, "missing"),
+        (17, "short"),
     ] {
         run.review_id = id;
         run.head_sha = head.into();
@@ -244,6 +293,9 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "unknown",
         "unknown",
         "pending",
+        "unknown",
+        "unknown",
+        "unknown",
     ];
     assert_eq!(rows.len(), expected.len());
     for (row, outcome) in rows.iter().zip(expected) {
@@ -290,7 +342,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
                 .get("accept")
                 .is_some_and(|value| value == "application/vnd.github.v3.diff"))
             .count(),
-        22
+        28
     );
     server.reset().await;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;

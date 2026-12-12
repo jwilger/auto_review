@@ -82,8 +82,8 @@ pub async fn evaluate_pr_outcomes(
                 .ok()
                 .and_then(|diff| {
                     Some(Comparison {
-                        files: compare_files(&diff)?,
-                        opaque: diff.lines().any(|line| line == "GIT binary patch"),
+                        files: compare_files(&diff.diff, diff.inventory.as_deref())?,
+                        opaque: diff.diff.lines().any(|line| line == "GIT binary patch"),
                     })
                 })
         };

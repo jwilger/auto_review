@@ -370,7 +370,7 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<String, ar_forge::HostError> {
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
         self.client
             .get_outcome_diff(owner, repo, base, head, &self.installation_token)
             .await
@@ -1229,22 +1229,34 @@ impl Client {
         base: &str,
         head: &str,
         token: &str,
-    ) -> Result<String, Error> {
+    ) -> Result<ar_forge::OutcomeDiff, Error> {
+        #[derive(serde::Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Metadata {
+            files: Vec<ar_forge::ChangedFile>,
+            merge_base_commit: Commit,
+        }
         let url = self.url(&format!(
             "repos/{owner}/{repo}/compare/{base}...{head}?per_page=1"
         ))?;
-        let metadata: serde_json::Value = self.get_with_installation_token(url, token).await?;
-        if metadata
-            .pointer("/merge_base_commit/sha")
-            .and_then(serde_json::Value::as_str)
-            != Some(base)
-        {
+        let metadata: Metadata = self.get_with_installation_token(url, token).await?;
+        // The first page lists at most 300 files. At that boundary a
+        // complete inventory and a truncated one are indistinguishable.
+        if metadata.merge_base_commit.sha != base || metadata.files.len() >= 300 {
             return Err(Error::Api {
                 status: 200,
-                body: "posted revision is not the comparison base".to_owned(),
+                body: "unverified base or incomplete comparison inventory".to_owned(),
             });
         }
-        self.get_compare_diff(owner, repo, base, head, token).await
+        Ok(ar_forge::OutcomeDiff {
+            diff: self
+                .get_compare_diff(owner, repo, base, head, token)
+                .await?,
+            inventory: Some(metadata.files),
+        })
     }
 
     /// Fetch a pull request.

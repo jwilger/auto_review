@@ -1165,9 +1165,13 @@ impl ar_forge::ReviewHost for Client {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<String, ar_forge::HostError> {
+    ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
         self.compare_range(owner, repo, &format!("{base}..{head}"))
             .await
+            .map(|diff| ar_forge::OutcomeDiff {
+                diff,
+                inventory: None,
+            })
             .map_err(|error| host_error(&error))
     }
 
