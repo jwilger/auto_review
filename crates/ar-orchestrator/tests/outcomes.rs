@@ -52,6 +52,11 @@ async fn comparisons(server: &MockServer) {
             ResponseTemplate::new(200).set_body_string("diff --git a/far b/far\n@@ -10 +10 @@\n"),
         ),
         ("rewritten", ResponseTemplate::new(200).set_body_string("")),
+        (
+            "cut",
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/far b/far\nindex ab12..cd34 100644\n"),
+        ),
         ("lost", ResponseTemplate::new(404)),
         (
             "invalid",
@@ -147,6 +152,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         (5, "invalid"),
         (6, "partial"),
         (7, "rewritten"),
+        (8, "cut"),
     ] {
         run.review_id = id;
         run.head_sha = head.into();
@@ -182,6 +188,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
         "not_addressed",
         "unknown",
         "not_addressed",
+        "unknown",
         "unknown",
         "unknown",
         "unknown",
@@ -231,7 +238,7 @@ async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
                 .get("accept")
                 .is_some_and(|value| value == "application/vnd.github.v3.diff"))
             .count(),
-        8
+        10
     );
     server.reset().await;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;

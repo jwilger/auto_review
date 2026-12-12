@@ -95,9 +95,11 @@ fn complete_hunks(section: &str) -> Option<()> {
             }
         }
     }
-    remaining
-        .is_none_or(|counts| counts == (0, 0))
-        .then_some(())
+    match remaining {
+        Some((0, 0)) => Some(()),
+        None if metadata_change(section) => Some(()),
+        _ => None,
+    }
 }
 
 /// Unified diffs omit the count for a single line.
@@ -106,6 +108,28 @@ fn hunk_count(range: &str) -> Option<u32> {
     let start = start_text.parse::<u32>().ok()?;
     let count = count_text.parse::<u32>().ok()?;
     (count == 0 || start > 0).then_some(count)
+}
+
+/// A mode-only edit or path operation needs no text hunk. A plain
+/// index line or a pair of text file headers cannot establish that.
+fn metadata_change(section: &str) -> bool {
+    let mut copied = false;
+    let mut index = false;
+    for line in section.lines().skip(1) {
+        if line.starts_with("Binary files ") && line.ends_with(" differ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("new file mode ")
+            || (copied && line.starts_with("copy to "))
+        {
+            return true;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") {
+            return false;
+        }
+        copied |= line.starts_with("copy from ");
+        index |= line.starts_with("index ");
+    }
+    !index && has_file_delta(section)
 }
 
 /// Index a Git compare diff once by posted path. A copy leaves its source
@@ -191,6 +215,11 @@ mod tests {
                 "@@ -15,2 +15,2 @@\n context\n-before\n+after",
                 Region::Untouched,
             ),
+            // Both forms insert after 15, outside the padded range.
+            ("@@ -15,0 +16 @@\n+inserted", Region::Untouched),
+            ("@@ -15 +15,2 @@\n context\n+inserted", Region::Untouched),
+            ("@@ -14,0 +15 @@\n+inserted", Region::Touched),
+            ("@@ -14 +14,2 @@\n context\n+inserted", Region::Touched),
             ("@@ -11,0 +12 @@\n+inserted", Region::Touched),
             (
                 "@@ -2,0 +3,20 @@\n+new\n@@ -12 +32,0 @@\n-old",
