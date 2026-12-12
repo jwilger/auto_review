@@ -10,8 +10,10 @@
 //! are advisory, not load-bearing.
 
 use alloc::sync::Arc;
+use ar_index::findings::FeedbackVerb;
+use ar_orchestrator::outcomes::{EvaluationResult, FindingOutcome, OutcomeObserver};
 use ar_orchestrator::{ReviewObservation, ReviewObserver};
-use ar_review::FindingCategory;
+use ar_review::{FindingCategory, ReviewSeverity};
 use core::fmt::{Display, Write as _};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
@@ -22,6 +24,30 @@ const COST_BUCKETS_USD: [f64; 8] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
 const FINDINGS_BUCKETS: [u64; 8] = [0, 1, 2, 3, 5, 8, 13, 21];
 /// Severity values in observation order.
 const SEVERITIES: [&str; 3] = ["error", "warning", "note"];
+
+/// Feedback spellings are the canonical chat verbs.
+const VERBS: [FeedbackVerb; 3] = [
+    FeedbackVerb::Addressed,
+    FeedbackVerb::Incorrect,
+    FeedbackVerb::Wontfix,
+];
+
+/// Only these final states may enter a scrape.
+const OUTCOMES: [(FindingOutcome, &str); 7] = [
+    (FindingOutcome::Addressed, "addressed"),
+    (FindingOutcome::NotAddressed, "not_addressed"),
+    (FindingOutcome::DismissedIncorrect, "dismissed_incorrect"),
+    (FindingOutcome::DismissedWontFix, "dismissed_wont_fix"),
+    (FindingOutcome::Pending, "pending"),
+    (FindingOutcome::Unknown, "unknown"),
+    (FindingOutcome::ClosedUnmerged, "closed_unmerged"),
+];
+
+/// Results in scrape order.
+const RESULTS: [(EvaluationResult, &str); 2] = [
+    (EvaluationResult::Ok, "ok"),
+    (EvaluationResult::Failed, "failed"),
+];
 
 /// Bucket bounds (in seconds) for the review-duration histogram.
 /// Tuned for review work: most fast on cached PRs, long-tail
@@ -64,6 +90,15 @@ pub struct Metrics {
     pub jobs_dispatched: AtomicU64,
     pub chat_commands_received: AtomicU64,
     pub chat_handler_unconfigured: AtomicU64,
+
+    /// Final finding states by outcome and severity.
+    outcomes: [[AtomicU64; SEVERITIES.len()]; OUTCOMES.len()],
+    /// Completed and failed close evaluations.
+    evaluations: [AtomicU64; 2],
+    /// Cheap-tier batches attempted.
+    judge_calls: AtomicU64,
+    /// Successfully inserted feedback rows by verb.
+    feedback: [AtomicU64; VERBS.len()],
 
     // Review-outcome counters (fed by the orchestrator's
     // ReviewObserver trait via `MetricsObserver`).
@@ -328,6 +363,46 @@ impl Metrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Account for a confirmed insert, independent of reply delivery.
+    pub(crate) fn record_feedback(&self, verb: FeedbackVerb) {
+        for (label, counter) in VERBS.iter().zip(&self.feedback) {
+            if *label == verb {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Emit every allowed combination so idle series exist before the first observation.
+    fn render_quality(&self, out: &mut String) {
+        render_family(
+            out,
+            "auto_review_finding_feedback_total",
+            "New finding feedback records.",
+            "verb",
+            VERBS.map(FeedbackVerb::as_str),
+            &self.feedback,
+        );
+        render_family(
+            out,
+            "auto_review_outcome_evaluations_total",
+            "PR outcome evaluation attempts.",
+            "result",
+            RESULTS.map(|(_, label)| label),
+            &self.evaluations,
+        );
+        let name = "auto_review_finding_outcomes_total";
+        let _header = writeln!(out, "# HELP {name} Findings observed at close by outcome and severity.\n# TYPE {name} counter");
+        for ((_, outcome), counters) in OUTCOMES.into_iter().zip(&self.outcomes) {
+            for (severity, counter) in SEVERITIES.iter().zip(counters) {
+                let _sample = writeln!(
+                    out,
+                    "{name}{{outcome=\"{outcome}\",severity=\"{severity}\"}} {}",
+                    counter.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
     /// Render counters in the Prometheus text exposition format.
     /// One `# HELP` and `# TYPE` line per metric, then a single
     /// sample line. We don't emit `_created` timestamps; scrapers
@@ -341,6 +416,11 @@ impl Metrics {
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(1024);
         let metrics: &[(&str, &str, &AtomicU64)] = &[
+            (
+                "auto_review_outcome_judge_calls_total",
+                "Finding outcome judge batches attempted.",
+                &self.judge_calls,
+            ),
             (
                 "auto_review_webhooks_pull_request_total",
                 "Pull-request webhook events received with a valid signature.",
@@ -521,6 +601,7 @@ impl Metrics {
             out.push_str(&counter.load(Ordering::Relaxed).to_string());
             out.push('\n');
         }
+        self.render_quality(&mut out);
         self.render_local_diff_fallbacks(&mut out);
         self.render_duration_histogram(&mut out);
         render_family(
@@ -673,6 +754,38 @@ impl MetricsObserver {
     #[inline]
     pub fn new(metrics: Arc<Metrics>) -> Self {
         Self { metrics }
+    }
+}
+
+impl OutcomeObserver for MetricsObserver {
+    #[inline]
+    fn evaluation(&self, result: EvaluationResult) {
+        for ((value, _), counter) in RESULTS.into_iter().zip(&self.metrics.evaluations) {
+            if value == result {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn finding(&self, outcome: FindingOutcome, severity: ReviewSeverity) {
+        for ((value, _), counters) in OUTCOMES.into_iter().zip(&self.metrics.outcomes) {
+            if value == outcome {
+                let [errors, warnings, notes] = counters.each_ref();
+                let counter = match severity {
+                    ReviewSeverity::Error => errors,
+                    ReviewSeverity::Warning => warnings,
+                    ReviewSeverity::Note => notes,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn judge_call(&self) {
+        self.metrics.judge_calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 

@@ -235,7 +235,29 @@ up to the highest finite boundary of $5.
 For estimated total spend on successful reviews over the same window, query
 `sum(increase(auto_review_review_cost_usd_sum[1d]))`.
 
+The **Review quality** row shows the seven-day addressed rate
+(`auto_review:finding_addressed_ratio:7d`) alongside outcome and feedback
+counts. Divide addressed findings on merged PRs by the sum of addressed,
+not addressed and dismissed findings on those PRs. Both incorrect and
+won’t-fix dismissals count against the rate. Unknown and pending verdicts
+and PRs closed without merging are excluded. With no decisions the rate
+has no value. Treat it as a lower bound because fixes outside the reviewed
+region can go undetected.
 
+Each successful gateway evaluation adds one observation per finding to
+`auto_review_finding_outcomes_total`, using `closed_unmerged` for an
+unmerged close. Reopening and closing a PR counts again. Feedback after
+close does not revise earlier samples, and offline backfills do not update
+gateway counters. The Prometheus estimate is approximate. Use the findings
+store for authoritative results. `auto_review_finding_feedback_total` counts
+new records by verb, and `auto_review_outcome_judge_calls_total` counts
+attempted batches, including attempts that time out.
+
+`AutoReviewOutcomeEvaluationFailures` warns when more than 10% of a
+gateway’s `auto_review_outcome_evaluations_total` attempts over the last
+hour fail for ten minutes straight. Check the gateway logs for storage
+errors, head conflicts and timeouts. An unknown finding verdict alone
+does not mean the evaluation failed.
 
 **Scrape metrics** at `GET /metrics` from your Prometheus and dashboard:
 

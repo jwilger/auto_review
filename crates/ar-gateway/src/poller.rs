@@ -305,7 +305,14 @@ impl ChatPoller {
         } else {
             finish_chat_route(&self.cursors, key, id, &route, false).await;
         }
-        match handler.handle_resolved(ctx, command, selected).await {
+        match handler
+            .handle_resolved_observed(ctx, command, selected, |verb| {
+                if let Some(state) = self.automatic_admission.as_ref() {
+                    state.metrics.record_feedback(verb);
+                }
+            })
+            .await
+        {
             Ok(()) => {
                 if let Some(metrics) = self.metrics.as_ref() {
                     metrics.record_poll_mention_dispatched();

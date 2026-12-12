@@ -4,7 +4,9 @@ use super::*;
 use crate::dedup::RecentDeliveries;
 use crate::forgejo_review::recover_submissions;
 use crate::forgejo_submissions::Submissions;
+use crate::metrics::MetricsObserver;
 use crate::poller::{claim_chat_comment, ChatPoller, CommentCursor, SharedCommentCursors};
+use crate::startup::outcome_judge;
 use ar_forgejo::Client;
 use ar_llm::testing::ScriptedProvider;
 use core::future::{ready, Future};
@@ -431,6 +433,93 @@ async fn forgejo_webhook_admits_followup_independently_of_chat_claim() {
     .await;
 }
 
+#[expect(clippy::unwrap_used, reason = "the test requires a posted finding")]
+async fn posted_finding(store: &dyn ar_index::FindingStore) -> FindingPr {
+    use ar_index::findings::{Finding, ReviewRun};
+    let run = ReviewRun {
+        pr: FindingPr {
+            provider: "forgejo".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            pr_number: PR,
+        },
+        review_id: 42,
+        head_sha: "deadbeef".into(),
+        posted_at: 10,
+        incremental: false,
+        findings_posted: 1,
+        errors: 1,
+        warnings: 0,
+        notes: 0,
+        verifier_dropped: 2,
+        cost_usd: 0.015,
+    };
+    let findings = [Finding {
+        finding_id: "abcdef01".repeat(4),
+        fp_anchor: "anchor".into(),
+        fp_text: "text".into(),
+        path: "a.rs".into(),
+        line_start: 1,
+        line_end: Some(2),
+        severity: "error".into(),
+        category: "correctness".into(),
+        title: "issue".into(),
+        message_excerpt: "short".into(),
+    }];
+    store.record_findings(&run, &findings).await.unwrap();
+    run.pr
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture requires successful close and merge evaluations"
+)]
+async fn quality_counts_reconciled_outcomes_on_each_close() {
+    let fixture = Fixture::new(POLICY, "deadbeef", Arc::default()).await;
+    let store = ar_index::InMemoryFindingStore::new().await.unwrap();
+    let pr = posted_finding(&store).await;
+    let host = fixture.state.forgejo.as_ref().unwrap().host.as_ref();
+    let llm = ar_llm::Router::new();
+    let observer = MetricsObserver::new(Arc::clone(&fixture.state.metrics));
+    let judge = outcome_judge(&llm).with_observer(&observer);
+    for status in ["closed", "merged", "merged"] {
+        judge
+            .evaluate_pr_outcomes(host, &store, &pr, "deadbeef", status)
+            .await
+            .unwrap();
+    }
+    assert!(judge
+        .evaluate_pr_outcomes(host, &store, &pr, "stale", "closed")
+        .await
+        .is_err());
+    let text = fixture.state.metrics.render();
+    assert!(text.contains("auto_review_outcome_evaluations_total{result=\"failed\"} 1\n"));
+
+    assert!(text.contains(
+        "auto_review_finding_outcomes_total{outcome=\"closed_unmerged\",severity=\"error\"} 1\n"
+    ));
+    assert!(text.contains(
+        "auto_review_finding_outcomes_total{outcome=\"not_addressed\",severity=\"error\"} 2\n"
+    ));
+    assert!(text.contains("auto_review_outcome_evaluations_total{result=\"ok\"} 3\n"));
+    assert!(text.contains("auto_review_outcome_judge_calls_total 0\n"));
+}
+
+#[tokio::test]
+async fn signed_feedback_counts_insert_once_across_delivery_paths() {
+    for poller_first in [false, true] {
+        assert_forgejo_chat_comment_jobs(
+            POLICY,
+            "@auto-review incorrect ar:abcdef01",
+            &[],
+            "Recorded: incorrect",
+            poller_first,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn signed_forgejo_feedback_lists_open_findings_without_classification() {
     for poller_first in [false, true] {
@@ -656,6 +745,10 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
     fixture.state.findings = Some(Arc::new(
         ar_index::InMemoryFindingStore::new().await.unwrap(),
     ));
+    let recorded = body == "@auto-review incorrect ar:abcdef01";
+    if recorded {
+        posted_finding(fixture.state.findings.as_deref().unwrap()).await;
+    }
     if draft_allowed.is_some() {
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/o/r/raw/.auto_review.yaml"))
@@ -758,6 +851,10 @@ async fn assert_forgejo_chat_comment_jobs_with_draft(
                     .contains(reply)),
         "expected reply containing {reply:?}"
     );
+    let count = usize::from(recorded);
+    assert!(fixture.state.metrics.render().contains(&format!(
+        "auto_review_finding_feedback_total{{verb=\"incorrect\"}} {count}\n"
+    )));
 }
 
 #[expect(

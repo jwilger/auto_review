@@ -533,7 +533,10 @@ async fn handle_comment(
         }) {
             schedule();
         }
-        if let Err(error) = handler.handle_resolved(ctx, command, &route).await {
+        if let Err(error) = handler
+            .handle_resolved_observed(ctx, command, &route, |verb| metrics.record_feedback(verb))
+            .await
+        {
             tracing::error!(
                 %owner, %repo, pr = issue_number, %error,
                 "github chat handler failed"

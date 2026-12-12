@@ -8,9 +8,39 @@ use ar_review::addressed::{
     compare_for_judgment, judge_addressed, region_touched, FileHunks, JudgeItem, Region,
     Verdict as Judgment, BATCH_SIZE, DEFAULT_CONTEXT,
 };
+use ar_review::ReviewSeverity;
 use core::mem;
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
+
+/// Closed set of finding states reported by a close evaluation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FindingOutcome {
+    Addressed,
+    ClosedUnmerged,
+    DismissedIncorrect,
+    DismissedWontFix,
+    NotAddressed,
+    Pending,
+    Unknown,
+}
+
+/// Result of one PR evaluation, independent of individual verdicts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EvaluationResult {
+    Failed,
+    Ok,
+}
+
+/// No repository identifiers or free text cross this boundary.
+pub trait OutcomeObserver: Send + Sync {
+    /// Count a completed evaluation or a failure, including a worker timeout.
+    fn evaluation(&self, result: EvaluationResult);
+    /// Report a reconciled finding once per successful evaluation.
+    fn finding(&self, outcome: FindingOutcome, severity: ReviewSeverity);
+    /// Count a judge batch before awaiting the provider.
+    fn judge_call(&self);
+}
 
 /// A reserved batch is persisted before collecting the next one.
 #[derive(Default)]
@@ -31,6 +61,9 @@ impl Batch {
         pr_state: &str,
         outcome_at: i64,
     ) -> Result<(), EvaluationError> {
+        if let Some(observer) = judge.observer {
+            observer.judge_call();
+        }
         let decisions = judge_addressed(judge.llm, &self.items).await;
         self.items.clear();
         store_judgments(
@@ -93,6 +126,8 @@ pub struct OutcomeJudge<'llm> {
     limit: usize,
     /// Shared router, including provider concurrency limits.
     llm: &'llm ar_llm::Router,
+    /// Optional close-event telemetry.
+    observer: Option<&'llm dyn OutcomeObserver>,
 }
 
 impl<'llm> OutcomeJudge<'llm> {
@@ -109,13 +144,33 @@ impl<'llm> OutcomeJudge<'llm> {
         final_head_sha: &str,
         pr_state: &str,
     ) -> Result<(), EvaluationError> {
-        evaluate(host, store, key, final_head_sha, pr_state, Some(self)).await
+        let result = evaluate(host, store, key, final_head_sha, pr_state, Some(self)).await;
+        if let Some(observer) = self.observer {
+            observer.evaluation(if result.is_ok() {
+                EvaluationResult::Ok
+            } else {
+                EvaluationResult::Failed
+            });
+        }
+        result
     }
     /// Build an evaluator with an explicit PR budget. Zero disables calls.
     #[inline]
     #[must_use = "the judge runs only when evaluated"]
     pub const fn new(llm: &'llm ar_llm::Router, limit: usize) -> Self {
-        Self { limit, llm }
+        Self {
+            limit,
+            llm,
+            observer: None,
+        }
+    }
+
+    /// Observe close events without counting offline backfills.
+    #[inline]
+    #[must_use = "use the configured judge"]
+    pub const fn with_observer(mut self, observer: &'llm dyn OutcomeObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 }
 
@@ -316,13 +371,40 @@ async fn evaluate(
     }
     // A conditional no-op may mean feedback, a judgment or a conflicting
     // head. Check the entire PR in one read, including rows skipped above.
-    if store.findings_for_pr(key).await?.iter().any(|row| {
+    let rows = store.findings_for_pr(key).await?;
+    if rows.iter().any(|row| {
         row.outcome_source.as_deref() != Some("feedback")
             && row.final_head_sha.as_deref() != Some(final_head_sha)
     }) {
         return Err(EvaluationError::HeadConflict);
     }
+    if let Some(observer) = judge.and_then(|configured| configured.observer) {
+        observe(observer, &rows, pr_state);
+    }
     Ok(())
+}
+
+/// Decode only known values from the final snapshot. A human dismissal
+/// can replace an automated verdict even while a batch is in flight.
+fn observe(observer: &dyn OutcomeObserver, rows: &[StoredFinding], state: &str) {
+    for row in rows {
+        let severity = match row.finding.severity.as_str() {
+            "error" => ReviewSeverity::Error,
+            "warning" => ReviewSeverity::Warning,
+            "note" => ReviewSeverity::Note,
+            _ => continue,
+        };
+        let outcome = match (state, row.outcome.as_str()) {
+            ("closed", _) => FindingOutcome::ClosedUnmerged,
+            ("merged", "addressed") => FindingOutcome::Addressed,
+            ("merged", "not_addressed") => FindingOutcome::NotAddressed,
+            ("merged", "dismissed_incorrect") => FindingOutcome::DismissedIncorrect,
+            ("merged", "dismissed_wont_fix") => FindingOutcome::DismissedWontFix,
+            ("merged", "pending") => FindingOutcome::Pending,
+            _ => FindingOutcome::Unknown,
+        };
+        observer.finding(outcome, severity);
+    }
 }
 
 /// Read comparison evidence once per posted revision.

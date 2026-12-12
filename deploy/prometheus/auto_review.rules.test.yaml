@@ -103,3 +103,45 @@ tests:
         exp_samples:
           - labels: 'auto_review:review_cost_usd_p95:1d{}'
             value: 0
+
+  # Weight findings across gateways and severities. Unmerged and
+  # undecided rows are deliberately much larger than the denominator.
+  - interval: 1h
+    input_series:
+      - series: 'auto_review_finding_outcomes_total{instance="a",severity="error",outcome="addressed"}'
+        values: '0+2x168'
+      - series: 'auto_review_finding_outcomes_total{instance="b",severity="warning",outcome="not_addressed"}'
+        values: '0+4x168'
+      - series: 'auto_review_finding_outcomes_total{instance="a",severity="note",outcome="dismissed_incorrect"}'
+        values: '0+1x168'
+      - series: 'auto_review_finding_outcomes_total{instance="a",severity="note",outcome="dismissed_wont_fix"}'
+        values: '0+1x168'
+      - series: 'auto_review_finding_outcomes_total{instance="b",severity="note",outcome="unknown"}'
+        values: '0+50x168'
+      - series: 'auto_review_finding_outcomes_total{instance="a",severity="error",outcome="pending"}'
+        values: '0+50x168'
+      - series: 'auto_review_finding_outcomes_total{instance="b",severity="error",outcome="closed_unmerged"}'
+        values: '0+50x168'
+    promql_expr_test:
+      - expr: auto_review:finding_addressed_ratio:7d
+        eval_time: 7d
+        exp_samples:
+          - labels: 'auto_review:finding_addressed_ratio:7d{}'
+            value: 0.25
+
+  - interval: 1m
+    input_series:
+      - series: 'auto_review_outcome_evaluations_total{instance="a",result="failed"}'
+        values: '0+2x90'
+      - series: 'auto_review_outcome_evaluations_total{instance="a",result="ok"}'
+        values: '0+8x90'
+      - series: 'auto_review_outcome_evaluations_total{instance="b",result="failed"}'
+        values: '0+1x90'
+      - series: 'auto_review_outcome_evaluations_total{instance="b",result="ok"}'
+        values: '0+9x90'
+    promql_expr_test:
+      - expr: ALERTS{alertname="AutoReviewOutcomeEvaluationFailures",alertstate="firing"}
+        eval_time: 90m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AutoReviewOutcomeEvaluationFailures",alertstate="firing",instance="a",severity="warning",service="auto_review"}'
+            value: 1

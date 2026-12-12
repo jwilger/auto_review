@@ -353,6 +353,43 @@
         {"expr": "auto_review:findings_per_review:1d", "legendFormat": "mean", "refId": "A"}
       ],
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "row",
+      "title": "Review quality",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 60},
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Addressed rate (7d)",
+      "description": "Lower bound across merged PRs. Dismissals count against the rate. Pending and unknown findings are excluded.",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 61},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "auto_review:finding_addressed_ratio:7d", "legendFormat": "addressed", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Finding outcomes at close (7d)",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 61},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum by (outcome) (increase(auto_review_finding_outcomes_total[7d]))", "legendFormat": "{{outcome}}", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Recorded feedback (7d)",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 61},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum by (verb) (increase(auto_review_finding_feedback_total[7d]))", "legendFormat": "{{verb}}", "refId": "A"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}}
     }
   ],
   "refresh": "30s",

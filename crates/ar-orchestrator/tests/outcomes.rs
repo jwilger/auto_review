@@ -9,9 +9,14 @@ use ar_index::findings::{
 };
 use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_llm::testing::ScriptedProvider;
-use ar_orchestrator::outcomes::{evaluate_pr_outcomes, EvaluationError, OutcomeJudge};
+use ar_orchestrator::outcomes::{
+    evaluate_pr_outcomes, EvaluationError, EvaluationResult, FindingOutcome, OutcomeJudge,
+    OutcomeObserver,
+};
+use ar_review::ReviewSeverity;
 use core::error::Error;
 use core::future;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -48,6 +53,18 @@ new mode 100755
 diff --git a/binary b/binary
 Binary files a/binary and b/binary differ
 ";
+
+/// Distinguish batch count from the number of findings sent.
+#[derive(Default)]
+struct JudgeCalls(AtomicUsize);
+
+impl OutcomeObserver for JudgeCalls {
+    fn evaluation(&self, _: EvaluationResult) {}
+    fn finding(&self, _: FindingOutcome, _: ReviewSeverity) {}
+    fn judge_call(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Hold the first response until the concurrent close has committed.
 struct DelayedJudge {
@@ -702,7 +719,8 @@ async fn judge_touched_findings() -> Result<(), Box<dyn Error>> {
         ar_llm::ModelTier::Cheap,
         Arc::<ScriptedProvider>::clone(&model),
     );
-    let judge = OutcomeJudge::new(&llm, 2);
+    let calls = JudgeCalls::default();
+    let judge = OutcomeJudge::new(&llm, 2).with_observer(&calls);
     judge
         .evaluate_pr_outcomes(&host, &store, &pr, "last", "merged")
         .await?;
@@ -716,6 +734,7 @@ async fn judge_touched_findings() -> Result<(), Box<dyn Error>> {
     assert_eq!(gone.outcome_reason.as_deref(), Some("still present"));
     assert!(rows.iter().all(|row| row.outcome != "pending"));
     assert_eq!(model.call_count(), 1);
+    assert_eq!(calls.0.load(Ordering::Relaxed), model.call_count());
     let requests = model.requests();
     let request = requests.first().ok_or("no request")?;
     let prompt = &request.messages.first().ok_or("no prompt")?.content;

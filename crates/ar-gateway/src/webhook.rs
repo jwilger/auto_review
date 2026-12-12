@@ -432,6 +432,19 @@ async fn handle_issue_comment(
     (StatusCode::ACCEPTED, "").into_response()
 }
 
+/// Make webhook and poller deduplication visible in debug logs.
+fn log_chat_claim(claim: Option<&ChatClaim>, key: &PrKey, comment_id: u64) {
+    if matches!(
+        claim,
+        Some(&(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped))
+    ) {
+        tracing::debug!(
+            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
+            "chat mention already claimed or below the poll watermark; skipping chat"
+        );
+    }
+}
+
 /// Classify once, including when the poller has already claimed chat execution.
 async fn route_comment_chat(
     state: &AppState,
@@ -465,15 +478,7 @@ async fn route_comment_chat(
     } else {
         None
     };
-    if matches!(
-        claim,
-        Some(ChatClaim::Pending(_) | ChatClaim::SelectedReReview | ChatClaim::Skipped)
-    ) {
-        tracing::debug!(
-            owner = %key.owner, repo = %key.repo, pr = key.pr_number, comment_id,
-            "chat mention already claimed or below the poll watermark; skipping chat"
-        );
-    }
+    log_chat_claim(claim.as_ref(), &key, comment_id);
     let (owns_chat, route) = match claim {
         None => (true, None),
         Some(ChatClaim::Owned(route)) => (true, Some(route)),
@@ -487,6 +492,7 @@ async fn route_comment_chat(
         }
     };
 
+    let metrics = Arc::clone(&state.metrics);
     let findings = state.findings.clone();
     let commenter_login = evt.sender.login;
     let bot_login = Arc::clone(&state.bot_login);
@@ -530,7 +536,10 @@ async fn route_comment_chat(
         if !owns_chat {
             return;
         }
-        if let Err(error) = handler.handle_resolved(ctx, command, selected).await {
+        if let Err(error) = handler
+            .handle_resolved_observed(ctx, command, selected, |verb| metrics.record_feedback(verb))
+            .await
+        {
             tracing::error!(
                 owner = %key.owner, repo = %key.repo, issue = key.pr_number, %error,
                 command = %cmd_for_log,
@@ -2272,6 +2281,30 @@ mod tests {
         assert!(text.contains("# HELP auto_review_webhooks_pull_request_total"));
         assert!(text.contains("# TYPE auto_review_webhooks_pull_request_total counter"));
         assert!(text.contains("auto_review_jobs_dispatched_total 0\n"));
+        assert!(text.contains("auto_review_outcome_judge_calls_total 0\n"));
+        for result in ["ok", "failed"] {
+            assert!(text.contains(&format!(
+                "auto_review_outcome_evaluations_total{{result=\"{result}\"}} 0\n"
+            )));
+        }
+        for verb in ["addressed", "incorrect", "wontfix"] {
+            assert!(text.contains(&format!(
+                "auto_review_finding_feedback_total{{verb=\"{verb}\"}} 0\n"
+            )));
+        }
+        for outcome in [
+            "addressed",
+            "not_addressed",
+            "dismissed_incorrect",
+            "dismissed_wont_fix",
+            "pending",
+            "unknown",
+            "closed_unmerged",
+        ] {
+            for severity in ["error", "warning", "note"] {
+                assert!(text.contains(&format!("auto_review_finding_outcomes_total{{outcome=\"{outcome}\",severity=\"{severity}\"}} 0\n")));
+            }
+        }
         for severity in ["error", "warning", "note"] {
             assert!(text.contains(&format!(
                 "auto_review_findings_posted_total{{severity=\"{severity}\"}} 0\n"

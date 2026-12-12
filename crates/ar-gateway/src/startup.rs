@@ -18,7 +18,7 @@ use ar_index::{
     SqliteVectorStore, VectorStore,
 };
 use ar_llm::{ModelTier, OpenAiProvider, Router as LlmRouter};
-use ar_orchestrator::outcomes::OutcomeJudge;
+use ar_orchestrator::outcomes::{EvaluationResult, OutcomeJudge, OutcomeObserver};
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
@@ -1959,16 +1959,22 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         let (tx, rx) = mpsc::channel(OUTCOME_QUEUE_CAPACITY);
         state.configure_outcomes(parse_env("AR_OUTCOME_EVALUATION"), tx);
         if state.outcomes.is_some() {
+            let telemetry = MetricsObserver::new(Arc::clone(&state.metrics));
             tokio::spawn(async move {
                 let (gh, fj, store, router_ref) = (&github, &forgejo, &findings, &outcome_router);
-                run_outcomes(rx, |key, head, status| async move {
+                let sink = &telemetry;
+                run_outcomes(rx, sink, |key, head, status| async move {
                     let selected = match key.provider.as_str() {
                         "github" => gh.as_deref(),
                         "forgejo" => fj.as_deref(),
                         _ => None,
                     };
-                    let Some(host) = selected else { return };
+                    let Some(host) = selected else {
+                        sink.evaluation(EvaluationResult::Failed);
+                        return;
+                    };
                     if let Err(error) = outcome_judge(router_ref)
+                        .with_observer(sink)
                         .evaluate_pr_outcomes(host, store.as_ref(), &key, &head, status)
                         .await
                     {
@@ -2328,6 +2334,7 @@ pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRout
 /// Drain signed close deliveries one at a time across both hosts.
 async fn run_outcomes<F>(
     mut rx: mpsc::Receiver<(FindingPr, String, &'static str)>,
+    observer: &dyn OutcomeObserver,
     mut evaluate: impl FnMut(FindingPr, String, &'static str) -> F,
 ) where
     F: Future<Output = ()>,
@@ -2338,6 +2345,7 @@ async fn run_outcomes<F>(
             .await
             .is_err()
         {
+            observer.evaluation(EvaluationResult::Failed);
             tracing::warn!(%pr, "PR outcome evaluation timed out after five minutes");
         }
     }
@@ -2597,7 +2605,9 @@ mod tests {
         }
         drop(tx);
         let completed = &RefCell::new(Vec::new());
-        let worker = run_outcomes(rx, |key, _, _| async move {
+        let metrics = Arc::new(Metrics::default());
+        let observer = MetricsObserver::new(Arc::clone(&metrics));
+        let worker = run_outcomes(rx, &observer, |key, _, _| async move {
             if key.provider == "github" {
                 sleep(Duration::from_secs(600)).await;
             }
@@ -2605,6 +2615,9 @@ mod tests {
         });
         timeout(Duration::from_secs(301), worker).await.unwrap();
         assert_eq!(completed.borrow().as_slice(), ["forgejo"]);
+        assert!(metrics
+            .render()
+            .contains("auto_review_outcome_evaluations_total{result=\"failed\"} 1\n"));
     }
 
     #[tokio::test]

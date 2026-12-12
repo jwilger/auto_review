@@ -383,6 +383,7 @@ impl ChatHandler<'_> {
         verb: FeedbackVerb,
         finding_ref: Option<&str>,
         reason: Option<String>,
+        recorded: impl FnOnce(FeedbackVerb),
     ) -> Result<(), ChatError> {
         use ar_index::findings::{Feedback, FindingKey, FindingPr};
         let Some(store) = self.findings else {
@@ -477,6 +478,7 @@ impl ChatHandler<'_> {
         if !inserted {
             return self.post(ctx, &format!("No new feedback recorded for `ar:{id}`. Each person can use each verb once per posting.")).await;
         }
+        recorded(verb);
         self.post(ctx, &format!("Recorded: {} for `ar:{id}`", verb.as_str()))
             .await
     }
@@ -758,15 +760,31 @@ impl ChatHandler<'_> {
     ///
     /// Returns a chat error if the selected action fails.
     #[inline]
-    #[expect(
-        clippy::pattern_type_mismatch,
-        reason = "borrow the captured PR from the chosen route"
-    )]
     pub async fn handle_resolved(
         &self,
         ctx: ChatContext<'_>,
         command: ChatCommand,
         route: &CommandRoute,
+    ) -> Result<(), ChatError> {
+        self.handle_resolved_observed(ctx, command, route, |_| {})
+            .await
+    }
+
+    /// Notify the caller after a feedback insert, before posting the reply.
+    ///
+    /// # Errors
+    /// Returns a chat error if the selected action fails.
+    #[inline]
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow the captured PR from the chosen route"
+    )]
+    pub async fn handle_resolved_observed(
+        &self,
+        ctx: ChatContext<'_>,
+        command: ChatCommand,
+        route: &CommandRoute,
+        recorded: impl FnOnce(FeedbackVerb),
     ) -> Result<(), ChatError> {
         let approval = match &route.0 {
             &Route::Automatic(reply) => return self.post(ctx, reply).await,
@@ -781,7 +799,7 @@ impl ChatHandler<'_> {
                 finding_ref,
                 reason,
             } => {
-                self.handle_feedback(ctx, verb, finding_ref.as_deref(), reason)
+                self.handle_feedback(ctx, verb, finding_ref.as_deref(), reason, recorded)
                     .await?;
             }
             ChatCommand::Help => {

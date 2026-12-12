@@ -55,6 +55,13 @@ groups:
             )
           )
 
+      # All merged decisions across gateways. A window without decisions
+      # yields NaN. The store is authoritative after a PR is reopened.
+      - record: auto_review:finding_addressed_ratio:7d
+        expr: |
+          sum(increase(auto_review_finding_outcomes_total{outcome="addressed"}[7d]))
+            / sum(increase(auto_review_finding_outcomes_total{outcome=~"addressed|not_addressed|dismissed_.*"}[7d]))
+
       # Rolling averages weighted by successful reviews across gateways.
       # Empty windows have no mean or quantile (NaN).
       - record: auto_review:findings_per_review:1d
@@ -295,3 +302,18 @@ groups:
             `auto-review ops doctor --llm-base-url <URL>
             --llm-reasoning-model "$LLM_REASONING_MODEL"` to
             confirm the model is loaded and reachable.
+
+      - alert: AutoReviewOutcomeEvaluationFailures
+        expr: |
+          sum without (result) (increase(auto_review_outcome_evaluations_total{result="failed"}[1h]))
+            / sum without (result) (increase(auto_review_outcome_evaluations_total[1h])) > 0.10
+        for: 10m
+        labels:
+          severity: warning
+          service: auto_review
+        annotations:
+          summary: "More than 10% of PR outcome evaluations failed over the last hour"
+          description: |
+            Check gateway logs for evaluation errors or timeouts. Inspect
+            findings database availability and host response times before
+            relying on the addressed rate.
