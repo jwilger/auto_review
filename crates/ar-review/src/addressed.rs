@@ -39,6 +39,9 @@ impl FileHunks {
                 break;
             }
             if line.starts_with("rename from ")
+                || line.starts_with("copy to ")
+                || line.starts_with("new file mode ")
+                || line == "--- /dev/null"
                 || line.starts_with("Binary files ")
                 || line == "GIT binary patch"
             {
@@ -72,10 +75,17 @@ pub fn compare_files(diff: &str) -> Option<HashMap<String, FileHunks>> {
     let mut files = HashMap::<String, FileHunks>::new();
     for section in split_diff_sections(diff) {
         let mut headers = section.lines().take_while(|line| !line.starts_with("@@ "));
-        let path = headers
-            .find_map(|line| line.strip_prefix("rename from "))
-            .and_then(|path| decode_path(path, ""))
-            .or_else(|| extract_diff_path(section))?;
+        // A finding on a removed path can be addressed by restoring
+        // that path. Keep the destination as well as the rename source.
+        if let Some(source) = headers.find_map(|line| line.strip_prefix("rename from ")) {
+            let path = decode_path(source, "")?;
+            files
+                .entry(path.into_owned())
+                .or_default()
+                .whole_file
+                .get_or_insert(Region::Touched);
+        }
+        let path = extract_diff_path(section)?;
         // Git can delete or rename a file and add another at its old path.
         let file = files.entry(path.into_owned()).or_default();
         let change = FileHunks::parse(section);

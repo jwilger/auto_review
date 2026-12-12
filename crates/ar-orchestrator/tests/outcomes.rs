@@ -11,6 +11,38 @@ use core::error::Error;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+const COMPARE: &str = "diff --git a/near b/near
+@@ -15 +15 @@
+-old
++new
+diff --git a/far b/far
+@@ -20 +20 @@
+-old
++new
+diff --git a/gone b/gone
+deleted file mode 100644
+diff --git a/gone b/gone
+new file mode 120000
+@@ -0,0 +1 @@
++target
+diff --git a/old b/new
+similarity index 100%
+rename from old
+rename to new
+diff --git a/source b/copied
+similarity index 100%
+copy from source
+copy to copied
+diff --git a/created b/created
+new file mode 100644
+diff --git a/binary b/binary
+Binary files a/binary and b/binary differ
+diff --git a/literal b/literal
+GIT binary patch
+literal 0
+HcmV?d00001
+";
+
 /// A finding on lines 10–12 at each posted head.
 fn finding(file: &str) -> Finding {
     Finding {
@@ -50,7 +82,10 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
     store
         .record_findings(
             &run,
-            &["near", "far", "gone", "old", "binary", "literal"].map(finding),
+            &[
+                "near", "far", "gone", "old", "binary", "literal", "new", "copied", "created",
+            ]
+            .map(finding),
         )
         .await?;
     store
@@ -88,33 +123,8 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
 async fn evaluate_once_per_posted_head() -> Result<(), Box<dyn Error>> {
     let server = MockServer::start().await;
     let host = InstallationReviewHost::new(Client::new(&server.uri(), "app")?, "installation");
-    let diff = "diff --git a/near b/near
-@@ -15 +15 @@
--old
-+new
-diff --git a/far b/far
-@@ -20 +20 @@
--old
-+new
-diff --git a/gone b/gone
-deleted file mode 100644
-diff --git a/gone b/gone
-new file mode 120000
-@@ -0,0 +1 @@
-+target
-diff --git a/old b/new
-similarity index 100%
-rename from old
-rename to new
-diff --git a/binary b/binary
-Binary files a/binary and b/binary differ
-diff --git a/literal b/literal
-GIT binary patch
-literal 0
-HcmV?d00001
-";
     for (base, response) in [
-        ("first", ResponseTemplate::new(200).set_body_string(diff)),
+        ("first", ResponseTemplate::new(200).set_body_string(COMPARE)),
         ("lost", ResponseTemplate::new(404)),
         (
             "invalid",
@@ -135,6 +145,9 @@ HcmV?d00001
     let expected = [
         "pending",
         "addressed",
+        "pending",
+        "pending",
+        "pending",
         "pending",
         "pending",
         "pending",
