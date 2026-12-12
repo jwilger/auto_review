@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod dispatcher;
 pub mod dynamodb_history;
+mod findings;
 mod publication;
 pub mod review_history;
 pub mod sqlite_history;

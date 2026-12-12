@@ -1000,6 +1000,7 @@ pub async fn review_once(args: ReviewOnceArgs) -> Result<()> {
         &args.forgejo_url,
         &args.token,
         &history,
+        None,
         // review-once is a one-shot debug command — no learnings
         // store wired in. Future: take a path to a SQLite file.
         None,
@@ -1368,11 +1369,40 @@ pub async fn forget_learning(args: ForgetLearningArgs) -> Result<()> {
     reason = "`history purge` reports what it dropped (or would drop) on stdout"
 )]
 pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
+    use ar_index::FindingStore as _;
     /// Seconds in a day.
     const SECS_PER_DAY: i64 = 86_400;
-    let store = ar_orchestrator::SqliteReviewHistory::open(&args.history_db)
+    // Only environment settings have the gateway's whitespace normalization.
+    // Explicit flags are literal file names, even when they start with a space.
+    let history_path = match args.history_db {
+        Some(path) => path,
+        None => PathBuf::from(
+            env::var("AR_HISTORY_DB")
+                .context("set --history-db or AR_HISTORY_DB")?
+                .trim(),
+        ),
+    };
+    let history_db = history_path.as_path();
+    anyhow::ensure!(
+        !history_db.as_os_str().is_empty(),
+        "history database path cannot be blank"
+    );
+    let findings_path = if let Some(path) = args.findings_db {
+        (path != Path::new(":memory:")).then_some(path)
+    } else {
+        let configured = env::var_os("AR_FINDINGS_DB");
+        let value = configured
+            .as_ref()
+            .map(|path| {
+                path.to_str()
+                    .context("AR_FINDINGS_DB must contain valid Unicode")
+            })
+            .transpose()?;
+        ar_index::resolve_findings_path(history_db, value)
+    };
+    let store = ar_orchestrator::SqliteReviewHistory::open(history_db)
         .await
-        .with_context(|| format!("open history db at {}", args.history_db.display()))?;
+        .with_context(|| format!("open history db at {}", history_db.display()))?;
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since_epoch| since_epoch.as_secs())
@@ -1381,28 +1411,36 @@ pub async fn purge_history(args: PurgeHistoryArgs) -> Result<()> {
     let older_than_days = i64::try_from(args.older_than_days).unwrap_or(i64::MAX);
     let cutoff = now.saturating_sub(older_than_days.saturating_mul(SECS_PER_DAY));
 
+    let findings = match findings_path {
+        Some(path) if path.try_exists()? => Some(path),
+        Some(_) | None => None,
+    };
     if args.dry_run {
-        // Count rows that *would* be dropped. We don't have a
-        // count helper; list_known + a fresh in-memory shaped
-        // query would be ugly. Use a direct sqlx query via a
-        // reopened pool — but we'd be duplicating the schema. The
-        // pragmatic fix: list everything, then re-look up each
-        // updated_at by adding a method. For v1 we report the
-        // total row count and the cutoff, so operators see the
-        // upper bound.
         let total = store.list_known().await?.len();
         println!(
-            "Dry run: would drop rows with updated_at < {} ({} day(s) ago).",
+            "Dry run: would drop history rows with updated_at < {} ({} day(s) ago).",
             cutoff, args.older_than_days
         );
-        println!("  Current total rows: {total}");
-        println!(
-            "  (Re-run without --dry-run to perform the deletion; \
-             actual count printed then.)"
-        );
+        println!("  Current total history rows: {total}");
+        if let Some(path) = findings {
+            let runs = ar_index::SqliteFindingStore::count_older_than(&path, cutoff)
+                .await
+                .context("count expired review runs")?;
+            println!("  Would purge {runs} review run(s) with posted_at < {cutoff} and their findings and feedback.");
+        }
         return Ok(());
     }
 
+    if let Some(path) = findings {
+        let db = ar_index::SqliteFindingStore::open(&path)
+            .await
+            .with_context(|| format!("open findings db at {}", path.display()))?;
+        let runs = db
+            .purge_older_than(cutoff)
+            .await
+            .context("purge review runs and findings")?;
+        println!("Purged {runs} review run(s) and their findings and feedback.");
+    }
     let dropped = store
         .purge_older_than(cutoff)
         .await
@@ -3309,7 +3347,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3347,7 +3386,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: false,
         };
@@ -3384,7 +3424,8 @@ mod tests {
             .unwrap();
         drop(seed_store);
         let args = PurgeHistoryArgs {
-            history_db: path.clone(),
+            findings_db: Some(PathBuf::from(":memory:")),
+            history_db: Some(path.clone()),
             older_than_days: 90,
             dry_run: true,
         };

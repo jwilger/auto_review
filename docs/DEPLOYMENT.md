@@ -34,6 +34,8 @@ LLM_REASONING_MODEL=qwen2.5-coder:32b
 # paths under its state directory; use :memory: only for volatile evaluation.
 AR_LEARNINGS_DB=/var/lib/auto_review/learnings.db
 AR_HISTORY_DB=/var/lib/auto_review/review_history.db
+# Defaults to findings.db beside history. Set :memory: to avoid disk retention.
+# AR_FINDINGS_DB=/var/lib/auto_review/findings.db
 AR_VECTOR_DB=/var/lib/auto_review/vector.db
 AR_DEDUP_DB=/var/lib/auto_review/webhook_dedup.db
 

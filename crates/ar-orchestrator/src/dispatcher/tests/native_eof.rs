@@ -438,6 +438,7 @@ async fn assert_native_eof_revert(forge: Forge) {
         None,
         None,
         None,
+        None,
         job_at(original),
     )
     .await;
@@ -469,6 +470,7 @@ async fn assert_native_eof_revert(forge: Forge) {
         "",
         "",
         &history,
+        None,
         None,
         None,
         None,

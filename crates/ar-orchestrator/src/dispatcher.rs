@@ -1,9 +1,10 @@
+use crate::findings;
 use crate::publication::{same_admission_state, PublicationHost};
 use crate::review_history::{InMemoryReviewHistory, PrKey, ReviewHistory};
 use alloc::sync::{Arc, Weak};
 use ar_forge::{PullRequestSummary, ReviewHost};
 use ar_forgejo::{Client as ForgejoClient, CommitStatus, CommitStatusState, PullRequestEvent};
-use ar_index::{LearningsStore, VectorStore};
+use ar_index::{FindingStore, LearningsStore, VectorStore};
 use ar_llm::Router as LlmRouter;
 use ar_review::approval::ApprovalPolicy;
 use ar_review::{
@@ -255,6 +256,8 @@ impl JobDispatcher for NoOpDispatcher {
     reason = "ar-cli (commands) imports this public name; renaming it breaks that dependent"
 )]
 pub struct InlineDispatcher {
+    /// Store of published review results.
+    findings: Option<Arc<dyn FindingStore>>,
     /// Review history used for same-SHA dedup and incremental diffs.
     history: Arc<dyn ReviewHistory>,
     /// Repository host the review reads from and posts to.
@@ -275,6 +278,7 @@ impl InlineDispatcher {
     #[inline]
     pub fn new_with_host(host: Arc<dyn ReviewHost>, llm: Arc<LlmRouter>) -> Self {
         Self {
+            findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
             learnings: None,
@@ -292,6 +296,7 @@ impl InlineDispatcher {
             "",
             "",
             self.history.as_ref(),
+            self.findings.as_deref(),
             self.learnings.as_deref(),
             self.vector_store.as_deref(),
             self.observer.as_deref(),
@@ -299,6 +304,14 @@ impl InlineDispatcher {
             input,
         )
         .await;
+    }
+
+    /// Persist successfully posted runs and findings.
+    #[inline]
+    #[must_use = "builder method returns the updated dispatcher"]
+    pub fn with_findings(mut self, findings: Arc<dyn FindingStore>) -> Self {
+        self.findings = Some(findings);
+        self
     }
 
     /// Replace the default in-memory history.
@@ -418,6 +431,8 @@ pub struct SpawningDispatcher {
     concurrency_limit: Option<Arc<Semaphore>>,
     /// Include visible reply instructions on inline comments.
     finding_feedback_hint: bool,
+    /// Store of published review results.
+    findings: Option<Arc<dyn FindingStore>>,
     /// Forgejo base URL handed to each review job.
     forgejo_base: Arc<str>,
     /// Forgejo bot token handed to each review job.
@@ -455,6 +470,7 @@ impl SpawningDispatcher {
         let base = Arc::clone(&self.forgejo_base);
         let token = Arc::clone(&self.forgejo_token);
         let history = Arc::clone(&self.history);
+        let findings = self.findings.clone();
         let learnings = self.learnings.clone();
         let vector_store = self.vector_store.clone();
         let observer = self.observer.clone();
@@ -499,6 +515,7 @@ impl SpawningDispatcher {
                     &base,
                     &token,
                     history.as_ref(),
+                    findings.as_deref(),
                     learnings.as_deref(),
                     vector_store.as_deref(),
                     observer.as_deref(),
@@ -581,6 +598,7 @@ impl SpawningDispatcher {
             finding_feedback_hint: true,
             forgejo_base: Arc::from(forgejo_base.into()),
             forgejo_token: Arc::from(forgejo_token.into()),
+            findings: None,
             history: Arc::new(InMemoryReviewHistory::new()),
             host,
             learnings: None,
@@ -613,6 +631,14 @@ impl SpawningDispatcher {
     #[must_use = "the setting applies only to the returned dispatcher"]
     pub fn with_finding_feedback_hint(mut self, enabled: bool) -> Self {
         self.finding_feedback_hint = enabled;
+        self
+    }
+
+    /// Persist successfully posted runs and findings.
+    #[inline]
+    #[must_use = "builder method returns the updated dispatcher"]
+    pub fn with_findings(mut self, findings: Arc<dyn FindingStore>) -> Self {
+        self.findings = Some(findings);
         self
     }
 
@@ -755,6 +781,7 @@ pub async fn run_review_job(
     forgejo_base: &str,
     forgejo_token: &str,
     history: &dyn ReviewHistory,
+    findings: Option<&dyn FindingStore>,
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
@@ -766,6 +793,7 @@ pub async fn run_review_job(
         forgejo_base,
         forgejo_token,
         history,
+        findings,
         learnings,
         vector_store,
         observer,
@@ -795,6 +823,7 @@ async fn run_review_input(
     forgejo_base: &str,
     forgejo_token: &str,
     history: &dyn ReviewHistory,
+    findings: Option<&dyn FindingStore>,
     learnings: Option<&dyn LearningsStore>,
     vector_store: Option<&dyn VectorStore>,
     observer: Option<&dyn ReviewObserver>,
@@ -1124,6 +1153,16 @@ async fn run_review_input(
     // Best-effort: a record failure just means the next review
     // will be a full one (same effective behaviour).
     if let Ok(outcome) = result.as_ref() {
+        if let Some(store) = findings {
+            findings::record(
+                store,
+                forgejo.provider(),
+                &job,
+                incremental_diff.is_some(),
+                outcome,
+            )
+            .await;
+        }
         if let Err(err) = history
             .record_with_cost(&pr_key, &job.head_sha, outcome.estimated_total_cost_usd)
             .await
@@ -1899,6 +1938,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_fetches: Mutex<usize>,
         pr_head_sha: Mutex<Option<String>>,
         pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
+        reject_review: bool,
         resolved_threads: Mutex<Vec<String>>,
         review_published: Notify,
         review_requests: Mutex<Vec<(String, String, u64, ar_forge::CreateReviewRequest)>>,
@@ -2008,6 +2048,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                     entered.notify_one();
                     release.notified().await;
                 }
+            }
+            if self.reject_review {
+                return Err(ar_forge::HostError::new("review rejected"));
             }
             self.review_requests.lock().unwrap().push((
                 owner.to_owned(),
@@ -2608,7 +2651,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             .await
             .unwrap();
         let llm = router_with(provider);
-        run_review_job(host, &llm, "", "", &history, None, None, None, job).await;
+        run_review_job(host, &llm, "", "", &history, None, None, None, None, job).await;
     }
 
     #[tokio::test]
@@ -3452,6 +3495,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 None,
                 None,
                 None,
+                None,
                 job_at(&pr.head_sha),
             )
             .await;
@@ -3801,6 +3845,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             None,
+            None,
             ReviewJob {
                 base_sha: Some("stale-base".into()),
                 ..job_at(&pr.head_sha)
@@ -3899,6 +3944,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             "",
             "",
             &InMemoryReviewHistory::new(),
+            None,
             None,
             None,
             None,
@@ -4239,6 +4285,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &InMemoryReviewHistory::new(),
             None,
             None,
+            None,
             observer.map(as_dyn_observer),
             job_at(head_sha),
         )
@@ -4456,6 +4503,55 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 ("trunk".to_owned(), ".auto_review.yml".to_owned()),
             ]
         );
+    }
+    #[tokio::test]
+    async fn failed_reviews_leave_no_runs_and_store_errors_preserve_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("findings.db");
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let history = InMemoryReviewHistory::new();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut host = RecordingReviewHost::default().with_pr_head_sha(sha);
+        for expected in [None, Some(sha)] {
+            host.reject_review = expected.is_none();
+            if expected.is_some() {
+                sqlx::query("CREATE TRIGGER reject_run BEFORE INSERT ON review_runs BEGIN SELECT RAISE(ABORT, 'full'); END")
+                    .execute(&pool).await.unwrap();
+            }
+            let llm = router_with(Arc::new(CannedProvider::new(vec![
+                r#"{"summary":"looks fine","findings":[]}"#,
+            ])));
+            run_review_job(
+                &host,
+                &llm,
+                "",
+                "",
+                &history,
+                Some(&store),
+                None,
+                None,
+                None,
+                job_at(sha),
+            )
+            .await;
+            assert_eq!(
+                history
+                    .last_reviewed(&job_at(sha).pr_key())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+            let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(runs, 0);
+        }
+        assert_eq!(host.review_requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4775,6 +4871,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             None,
             None,
             None,
+            None,
             ReviewJob {
                 owner: "o".into(),
                 repo: "r".into(),
@@ -4854,15 +4951,24 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
 
         let forgejo = ForgejoClient::new(&server.uri(), "tok").expect("client");
         let provider = Arc::new(CannedProvider::new(vec![
-            r#"{"summary":"looks fine","findings":[]}"#,
+            r#"{"verdicts":[{"finding_index":0,"keep":true,"reasoning":"real"}]}"#,
+            r#"{"summary":"one issue","findings":[{"path":"src/lib.rs","line_start":2,"severity":"error","message":"LOCAL-FINDING"}]}"#,
         ]));
-        let llm = router_with(provider);
+        let llm = Router::new()
+            .with(
+                ModelTier::Reasoning,
+                Arc::<CannedProvider>::clone(&provider),
+            )
+            .with(ModelTier::Cheap, provider);
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("history.db");
         let history = SqliteReviewHistory::open(&db_path)
             .await
             .expect("sqlite history");
+        let findings = ar_index::SqliteFindingStore::open(&db_path)
+            .await
+            .expect("findings");
         history
             .record(
                 &PrKey {
@@ -4881,6 +4987,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &server.uri(),
             "tok",
             &history,
+            Some(&findings),
             None,
             None,
             None,
@@ -4897,6 +5004,10 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         )
         .await;
 
+        assert_persisted_review(&db_path, head_sha).await;
+    }
+
+    async fn assert_persisted_review(db_path: &Path, head_sha: &str) {
         let db_url = format!("sqlite://{}", db_path.display());
         let pr_number: i64 = 7;
         let pool = sqlx::SqlitePool::connect(&db_url)
@@ -4913,7 +5024,26 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         .await
         .expect("read persisted cost");
 
-        assert_eq!(cost, 0.0);
+        assert_eq!(cost, f64::default());
+        let rows: Vec<(String, String, bool, i64, f64, String)> = sqlx::query_as(
+            "SELECT r.provider,r.head_sha,r.incremental,r.errors,r.cost_usd,f.outcome
+             FROM review_runs r JOIN review_findings f USING(review_id)
+             WHERE r.review_id=1239 AND f.path='src/lib.rs' AND f.line_start=2",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("query findings");
+        assert_eq!(
+            rows,
+            vec![(
+                "forgejo".into(),
+                head_sha.into(),
+                true,
+                1,
+                cost,
+                "pending".into()
+            )]
+        );
     }
 
     #[tokio::test]

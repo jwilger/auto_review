@@ -8,9 +8,11 @@ extern crate alloc;
 
 pub mod dynamodb_learnings;
 pub mod embed;
+pub mod findings;
 pub mod learnings;
 pub mod repo_scope;
 pub mod sensitive;
+pub mod sqlite_findings;
 pub mod sqlite_learnings;
 pub mod sqlite_vector_store;
 pub mod symbols;
@@ -36,11 +38,13 @@ pub use crate::{
         embed_symbols, embed_symbols_with_config, EmbedConfig, EmbedError, EmbeddedSymbol,
         DEFAULT_EMBED_BATCH_SIZE, DEFAULT_EMBED_INPUT_CAP_BYTES,
     },
+    findings::{resolve_findings_path, FindingStore},
     learnings::{
         InMemoryLearningsStore, LearningRecord, LearningSource, LearningsError, LearningsFilter,
         LearningsStore, ScoredLearning,
     },
     repo_scope::{parse_legacy_correction_repo, RepoScope},
+    sqlite_findings::{InMemoryFindingStore, SqliteFindingStore},
     sqlite_learnings::SqliteLearningsStore,
     sqlite_vector_store::SqliteVectorStore,
     symbols::{

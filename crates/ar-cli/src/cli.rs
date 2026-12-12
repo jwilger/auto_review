@@ -627,17 +627,19 @@ pub struct ForgetLearningArgs {
 )]
 #[derive(clap::Args, Debug)]
 pub struct PurgeHistoryArgs {
-    /// Path to the gateway's SQLite review-history database.
-    /// Reads `AR_HISTORY_DB` by default — same env var the
-    /// gateway uses, so an operator on the gateway host runs
-    /// with just `--older-than-days N`.
-    #[arg(long, env = "AR_HISTORY_DB")]
-    pub history_db: PathBuf,
+    /// Findings file. Defaults to `AR_FINDINGS_DB` or findings.db next to
+    /// the history database. Use :memory: to skip findings.
+    #[arg(long)]
+    pub findings_db: Option<PathBuf>,
 
-    /// Drop rows whose `updated_at` is older than this many
-    /// days. 90 is a reasonable default for repos where
-    /// most PRs close within a quarter; raise for repos with
-    /// long-lived feature branches.
+    /// Path to the gateway's SQLite review-history database.
+    /// Required unless `AR_HISTORY_DB` is set.
+    #[arg(long)]
+    pub history_db: Option<PathBuf>,
+
+    /// Drop history rows last updated and runs posted more than this
+    /// many days ago. Deleting a run removes its findings and feedback.
+    /// Allow more time for long-lived feature branches.
     #[arg(long)]
     pub older_than_days: u64,
 

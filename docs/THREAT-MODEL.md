@@ -487,6 +487,14 @@ providers should treat embedded snippets like other LLM-bound repository
 content and choose `AR_VECTOR_DB=:memory:` or rotate/delete the SQLite store if
 long-term snippet retention is undesirable.
 
+The gateway also retains review costs, paths, titles, up to 280 characters
+of each inline finding message, and any recorded feedback including actor
+logins and reasons. These can reveal private code and discussion. Restrict
+access to the findings database and backups. Set `AR_FINDINGS_DB=:memory:`
+to avoid persistence. Otherwise schedule `auto-review history purge` with
+the gateway's database paths. Expiring a run also removes its findings and
+feedback. Rotate backups separately.
+
 ### T6a. Unauthenticated operator endpoints
 
 _Attacker:_ A4.
