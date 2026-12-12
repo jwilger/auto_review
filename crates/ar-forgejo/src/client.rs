@@ -1212,21 +1212,26 @@ impl ar_forge::ReviewHost for Client {
             .compare_range(owner, repo, &format!("{base}..{head}"))
             .await
             .map_err(|error| host_error(&error))?;
-        let mut unchanged_paths = HashSet::new();
+        let mut path_evidence = HashMap::new();
         if let (Some(before), Some(after)) = (
             self.blob_page(owner, repo, base).await,
             self.blob_page(owner, repo, head).await,
         ) {
             for (path, blob) in before {
-                if after.get(&path) == Some(&blob) {
-                    unchanged_paths.insert(path);
+                if let Some(current) = after.get(&path) {
+                    let evidence = if current == &blob {
+                        ar_forge::PathEvidence::Unchanged
+                    } else {
+                        ar_forge::PathEvidence::Changed
+                    };
+                    path_evidence.insert(path, evidence);
                 }
             }
         }
         Ok(ar_forge::OutcomeDiff {
             diff,
             inventory: None,
-            unchanged_paths,
+            path_evidence,
         })
     }
 

@@ -1256,7 +1256,7 @@ impl Client {
                 .get_compare_diff(owner, repo, base, head, token)
                 .await?,
             inventory: Some(metadata.files),
-            unchanged_paths: HashSet::new(),
+            path_evidence: HashMap::new(),
         })
     }
 

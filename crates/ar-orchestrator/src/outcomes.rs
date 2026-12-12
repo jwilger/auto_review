@@ -1,11 +1,11 @@
 //! Deterministic stage of finding outcome evaluation.
 use alloc::collections::BTreeMap;
-use ar_forge::ReviewHost;
+use ar_forge::{PathEvidence, ReviewHost};
 use ar_index::findings::{
     Evaluation, EvaluationSource, FindingKey, FindingPr, FindingStore, StoredFinding, Verdict,
 };
 use ar_review::addressed::{compare_files, region_touched, FileHunks, Region, DEFAULT_CONTEXT};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 /// A diff without an independent inventory may end at a file boundary.
@@ -15,8 +15,7 @@ struct Comparison {
     /// Changes positively identified in the diff.
     files: HashMap<String, FileHunks>,
     /// Positive identity evidence even when the diff might be partial.
-    unchanged_paths: HashSet<String>,
-
+    path_evidence: HashMap<String, PathEvidence>,
     /// A comparison can identify edits without proving their absence.
     unverified: bool,
 }
@@ -46,10 +45,11 @@ fn classify(files: Option<&Comparison>, row: &StoredFinding) -> Verdict {
     };
     let finding = &row.finding;
     let Some(file) = changes.files.get(&finding.path) else {
-        return if changes.unchanged_paths.contains(&finding.path) {
-            Verdict::NotAddressed
-        } else {
-            untouched
+        return match changes.path_evidence.get(&finding.path).copied() {
+            Some(PathEvidence::Unchanged) => Verdict::NotAddressed,
+            Some(PathEvidence::Changed) if finding.line_start == 0 => Verdict::Pending,
+            Some(PathEvidence::Changed) => Verdict::Unknown,
+            None => untouched,
         };
     };
     if row.coordinate_version != 1 {
@@ -103,13 +103,15 @@ pub async fn evaluate_pr_outcomes(
             host.get_outcome_diff(&key.owner, &key.repo, &posted, final_head_sha)
                 .await
                 .ok()
-                .and_then(|diff| {
-                    Some(Comparison {
-                        files: compare_files(&diff.diff, diff.inventory.as_deref())?,
-                        unchanged_paths: diff.unchanged_paths,
-                        unverified: diff.inventory.is_none()
+                .map(|diff| {
+                    let files = compare_files(&diff.diff, diff.inventory.as_deref());
+                    Comparison {
+                        path_evidence: diff.path_evidence,
+                        unverified: files.is_none()
+                            || diff.inventory.is_none()
                             || diff.diff.lines().any(|line| line == "GIT binary patch"),
-                    })
+                        files: files.unwrap_or_default(),
+                    }
                 })
         };
         for row in rows {

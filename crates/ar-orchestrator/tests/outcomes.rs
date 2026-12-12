@@ -176,15 +176,15 @@ OcmYdFP0KGzWdHyQ?E-WF
     }
 }
 
-/// A finding on lines 10–12 at each posted head.
+/// A file-level finding on created, otherwise lines 10–12.
 fn finding(file: &str) -> Finding {
     Finding {
         finding_id: file.into(),
         fp_anchor: "anchor".into(),
         fp_text: "text".into(),
         path: file.into(),
-        line_start: 10,
-        line_end: Some(12),
+        line_start: if file == "created" { 0 } else { 10 },
+        line_end: (file != "created").then_some(12),
         severity: "error".into(),
         category: "correctness".into(),
         title: "issue".into(),
@@ -417,7 +417,20 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .expect(1)
         .mount(&server)
         .await;
-    for (sha, changed, mode) in [("first", "1", "100644"), ("last", "2", "100755")] {
+    Mock::given(method("GET"))
+        .and(path("/o/r/compare/partial..last.diff"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("diff --git a/near b/near\n@@ -1 +1 @@\n-x\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (sha, changed, mode) in [
+        ("partial", "2", "100755"),
+        ("first", "1", "100644"),
+        ("last", "2", "100755"),
+    ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/v1/repos/o/r/git/trees/{sha}")))
             .and(query_param("recursive", "true"))
@@ -426,6 +439,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
                 "tree":[
                     {"type":"blob","path":"binary","sha":"a".repeat(40),"mode":"100644"},
                     {"type":"blob","path":"far","sha":changed.repeat(40),"mode":"100644"},
+                    {"type":"blob","path":"created","sha":changed.repeat(40),"mode":"100644"},
                     {"type":"blob","path":"gone","sha":"c".repeat(40),"mode":mode}
                 ]
             })))
@@ -440,6 +454,11 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .find(|row| row.head_sha == "rewritten")
         .ok_or("rewritten")?;
     assert_eq!(removed.outcome, "pending");
+    let partial = rows
+        .iter()
+        .find(|row| row.head_sha == "partial")
+        .ok_or("partial")?;
+    assert_eq!(partial.outcome, "not_addressed");
     let omitted = rows
         .iter()
         .find(|row| row.review_id == 2)
@@ -453,6 +472,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
     for (name, expected) in [
         ("binary", "not_addressed"),
         ("gone", "unknown"),
+        ("created", "pending"),
         ("old", "unknown"),
     ] {
         let row = rows

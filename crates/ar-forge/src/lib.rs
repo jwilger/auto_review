@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use core::iter::once;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("repository host error: {message}")]
@@ -344,7 +344,7 @@ pub trait ReviewHost: Send + Sync {
         Ok(OutcomeDiff {
             diff: self.get_compare_diff(owner, repo, base, head).await?,
             inventory: None,
-            unchanged_paths: HashSet::new(),
+            path_evidence: HashMap::new(),
         })
     }
 
@@ -557,6 +557,13 @@ pub struct ChangedFile {
     pub status: String,
 }
 
+/// Evidence from comparing the same path in two Git trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathEvidence {
+    Changed,
+    Unchanged,
+}
+
 /// Direct tree comparison and optional independent evidence of coverage.
 #[expect(
     clippy::exhaustive_structs,
@@ -567,8 +574,8 @@ pub struct OutcomeDiff {
     pub diff: String,
     /// First-page comparison inventory when the provider offers one.
     pub inventory: Option<Vec<ChangedFile>>,
-    /// Paths independently confirmed to have identical blobs and modes.
-    pub unchanged_paths: HashSet<String>,
+    /// Paths independently compared by blob ID and file mode.
+    pub path_evidence: HashMap<String, PathEvidence>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
