@@ -1383,6 +1383,13 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         return Ok(());
     }
 
+    let findings_override = match env::var("AR_FINDINGS_DB") {
+        Ok(path) => Some(path),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AR_FINDINGS_DB must contain valid Unicode")
+        }
+    };
     let bind_env = env::var("AR_GATEWAY_BIND").ok();
     let webhook_secret_env = env::var("WEBHOOK_SECRET").ok();
     let forgejo_base_env = env::var("FORGEJO_BASE_URL").ok();
@@ -1621,20 +1628,18 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
             }
         };
 
-    let findings: Arc<dyn ar_index::FindingStore> = match ar_index::resolve_findings_path(
-        &history_path,
-        env::var("AR_FINDINGS_DB").ok().as_deref(),
-    ) {
-        Some(path) => {
-            ensure_parent_dir(&path)?;
-            Arc::new(
-                ar_index::SqliteFindingStore::open(&path)
-                    .await
-                    .with_context(|| format!("open findings db at {}", path.display()))?,
-            )
-        }
-        None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
-    };
+    let findings: Arc<dyn ar_index::FindingStore> =
+        match ar_index::resolve_findings_path(&history_path, findings_override.as_deref()) {
+            Some(path) => {
+                ensure_parent_dir(&path)?;
+                Arc::new(
+                    ar_index::SqliteFindingStore::open(&path)
+                        .await
+                        .with_context(|| format!("open findings db at {}", path.display()))?,
+                )
+            }
+            None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
+        };
 
     // Shared symbol-embedding store. Persistent SQLite by default
     // so symbol embeddings survive across reviews (and across gateway

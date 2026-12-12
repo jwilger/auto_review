@@ -186,3 +186,39 @@ async fn t6_history_purge_rejects_invalid_override() -> Result<(), Box<dyn Error
     assert!(String::from_utf8(output.stderr)?.contains("AR_FINDINGS_DB"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test setup errors propagate separately"
+)]
+fn t6_gateway_rejects_invalid_findings_override() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+    use std::net::TcpListener;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir()?;
+    // If validation regresses, stop startup at bind instead of serving forever.
+    let reserved = TcpListener::bind("127.0.0.1:0")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_auto-review"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("AR_GATEWAY_BIND", reserved.local_addr()?.to_string())
+        .env("WEBHOOK_SECRET", "fixture")
+        .env("FORGEJO_BASE_URL", "http://127.0.0.1:1234")
+        .env("AR_FORGEJO_TOKEN", "fixture")
+        .env("LLM_BASE_URL", "http://127.0.0.1:1234")
+        .env("LLM_REASONING_MODEL", "fixture")
+        .env("AR_HISTORY_DB", dir.path().join("history.db"))
+        .env("AR_FINDINGS_DB", OsStr::from_bytes(b"private-\xff.db"))
+        .args(["gateway", "--bare"])
+        .output()?;
+    assert!(!dir.path().join("findings.db").exists(), "{output:?}");
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("AR_FINDINGS_DB"), "{error}");
+    assert!(!error.contains("private-"));
+    Ok(())
+}

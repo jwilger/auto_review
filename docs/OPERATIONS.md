@@ -684,7 +684,9 @@ auto-review history purge --older-than-days 90
 inline comments in `findings.db` beside history by default. `AR_FINDINGS_DB`
 overrides that path for both the gateway and purge. Set it to `:memory:` for
 process-local storage. In-memory history implies in-memory findings unless
-you explicitly choose a findings file.
+you explicitly choose a findings file. If startup or purge reports invalid
+Unicode in `AR_FINDINGS_DB`, set a valid UTF-8 path and retry. Neither
+command falls back to the sibling file for that error.
 
 Use the gateway's environment or pass both `--history-db` and `--findings-db`.
 Purge removes runs whose `posted_at` precedes the cutoff, including their
