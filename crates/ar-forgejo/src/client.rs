@@ -1201,6 +1201,8 @@ impl ar_forge::ReviewHost for Client {
             body: String,
             extra_lines_count: Option<u64>,
             id: u64,
+            #[serde(alias = "old_position")]
+            original_position: Option<u64>,
             path: String,
             position: Option<u64>,
             resolver: Option<IgnoredAny>,
@@ -1226,7 +1228,11 @@ impl ar_forge::ReviewHost for Client {
                 .await
                 .map_err(|error| host_error(&error))?;
             for row in rows {
-                let line = row.position.filter(|line| *line > 0);
+                let (line, side) = match (row.position, row.original_position) {
+                    (Some(line), _) if line > 0 => (Some(line), Some(ar_forge::DiffSide::New)),
+                    (_, Some(line)) if line > 0 => (Some(line), Some(ar_forge::DiffSide::Old)),
+                    _ => (None, None),
+                };
                 let line_end = match (line, row.extra_lines_count) {
                     (Some(start), Some(extra)) if extra > 0 => {
                         Some(start.checked_add(extra).ok_or_else(|| {
@@ -1245,6 +1251,7 @@ impl ar_forge::ReviewHost for Client {
                     path: row.path,
                     resolved: Some(row.resolver.is_some()),
                     review_id: Some(review.id),
+                    side,
                 });
             }
         }

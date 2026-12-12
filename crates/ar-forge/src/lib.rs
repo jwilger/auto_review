@@ -625,6 +625,16 @@ pub struct PullReviewSummary {
     pub user: PrReviewCommentUser,
 }
 
+/// Side of an inline comment in the reviewed diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiffSide {
+    /// Added or context line on the head side.
+    New,
+    /// Deleted line on the base side.
+    Old,
+}
+
 /// A posted review comment with its file anchor and thread metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -645,6 +655,8 @@ pub struct InlineReviewComment {
     /// GitHub REST does not expose thread resolution.
     pub resolved: Option<bool>,
     pub review_id: Option<u64>,
+    /// Absent for unanchored comments or when the host omits the side.
+    pub side: Option<DiffSide>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

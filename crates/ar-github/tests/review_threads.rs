@@ -1,6 +1,6 @@
 //! Bot-owned blocking review threads through both GitHub review hosts.
 
-use ar_forge::{OwnedReviewThread, ReviewHost, ReviewThreadAnchor, ReviewThreadRevision};
+use ar_forge::{DiffSide, OwnedReviewThread, ReviewHost, ReviewThreadAnchor, ReviewThreadRevision};
 use ar_github::{AppReviewHost, Client, GitHubAppJwt, InstallationReviewHost};
 use core::error::Error;
 use core::slice::from_ref;
@@ -545,11 +545,11 @@ async fn both_hosts_list_inline_review_comments_across_pages() -> TestResult {
         let first: Vec<_> = (1..=100)
             .map(|id| {
                 json!({"id": id, "body": "finding", "path": "lib.rs", "line": 12,
-                    "start_line": 9, "user": {"login": "bot"}, "pull_request_review_id": 7})
+                    "side":"RIGHT", "start_line": 9, "user": {"login": "bot"}, "pull_request_review_id": 7})
             })
             .collect();
         let second = vec![
-            json!({"id": 101, "body": "reply", "path": "lib.rs", "line": 11,
+            json!({"id": 101, "body": "reply", "path": "lib.rs", "line": 9, "side":"LEFT",
                 "start_line": null, "user": {"login": "human"}, "in_reply_to_id": 1,
                 "pull_request_review_id": 8}),
             json!({"id": 102, "body": "outdated", "path": "old.rs", "line": null,
@@ -579,12 +579,15 @@ async fn both_hosts_list_inline_review_comments_across_pages() -> TestResult {
         assert_eq!(root.in_reply_to, None);
         assert_eq!(root.resolved, None);
         let reply = rows.get(100).ok_or("missing reply")?;
-        assert_eq!((reply.line, reply.line_end), (Some(11), None));
+        assert_eq!((reply.line, reply.line_end), (root.line, None));
+        assert_eq!(root.side, Some(DiffSide::New));
+        assert_eq!(reply.side, Some(DiffSide::Old));
         assert_eq!(reply.in_reply_to, Some(1));
         assert_eq!(reply.author, "human");
         let outdated = rows.last().ok_or("missing outdated")?;
         assert_eq!((outdated.line, outdated.line_end), (None, None));
         assert_eq!(outdated.author, "");
+        assert_eq!(outdated.side, None);
     }
     Ok(())
 }

@@ -1582,6 +1582,7 @@ impl Client {
             line: Option<u64>,
             path: String,
             pull_request_review_id: Option<u64>,
+            side: Option<String>,
             start_line: Option<u64>,
             user: Option<ar_forge::PrReviewCommentUser>,
         }
@@ -1608,6 +1609,11 @@ impl Client {
                 path: row.path,
                 resolved: None,
                 review_id: row.pull_request_review_id,
+                side: match (row.line, row.side.as_deref()) {
+                    (Some(_), Some("LEFT")) => Some(ar_forge::DiffSide::Old),
+                    (Some(_), Some("RIGHT")) => Some(ar_forge::DiffSide::New),
+                    _ => None,
+                },
             }));
             if complete {
                 return Ok(all);

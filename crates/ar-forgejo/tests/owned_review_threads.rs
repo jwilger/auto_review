@@ -7,7 +7,7 @@
     reason = "Wiremock JSON fixtures use small JSON numbers and known object keys"
 )]
 mod tests {
-    use ar_forge::{OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
+    use ar_forge::{DiffSide, OwnedReviewThread, ReviewHost as _, ReviewThreadAnchor};
     use ar_forgejo::Client;
     use core::slice;
     use serde_json::{json, Value};
@@ -66,7 +66,7 @@ mod tests {
             &server,
             2,
             json!([{
-                "id":11, "user":{"login":"human"}, "path":"a", "position":4, "body":"reply"
+                "id":11, "user":{"login":"human"}, "path":"src/lib.rs", "position":0, "original_position":8, "body":"reply"
             }]),
         )
         .await;
@@ -87,7 +87,10 @@ mod tests {
         assert_eq!(first.in_reply_to, None);
         assert_eq!(first.resolved, Some(true));
         assert_eq!(second.author, "human");
-        assert_eq!(second.line, Some(4));
+        assert_eq!(second.path, first.path);
+        assert_eq!(second.line, first.line);
+        assert_eq!(first.side, Some(DiffSide::New));
+        assert_eq!(second.side, Some(DiffSide::Old));
         assert_eq!(second.line_end, None);
         assert_eq!(second.review_id, Some(2));
         assert_eq!(second.resolved, Some(false));
