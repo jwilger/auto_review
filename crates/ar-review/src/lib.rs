@@ -78,8 +78,11 @@ pub use crate::{
 )]
 #[expect(
     clippy::pub_use,
-    reason = "ar-orchestrator (dispatcher) and the red-team tests name the severity and glob \
+    reason = "ar-orchestrator (dispatcher) and the red-team tests name the category, severity and glob \
               types through ar_review, so callers need not depend on ar-prompts or globset \
               directly"
 )]
-pub use {ar_prompts::ReviewSeverity, globset::GlobSet};
+pub use {
+    ar_prompts::{FindingCategory, ReviewSeverity},
+    globset::GlobSet,
+};

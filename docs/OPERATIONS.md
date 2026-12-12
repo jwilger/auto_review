@@ -217,13 +217,23 @@ ssh-keygen -Y verify -f allowed-signers -I <release-bot-email> -n file -s SHA256
 If you run Prometheus, drop in [`deploy/prometheus/auto_review.rules.yaml`](../deploy/prometheus/auto_review.rules.yaml)
 for pre-baked recording + alerting rules covering signature
 failures, payload-decode failures, success rate, poller stall,
-review latency p95, and per-class failure spikes. Installation and tuning notes
+review latency p95, daily review cost and volume, and per-class failure spikes. Installation and tuning notes
 are in [Deployment](./DEPLOYMENT.md#prometheus-and-grafana).
 
 If you run Grafana, import
 [`deploy/grafana/auto_review.dashboard.json`](../deploy/grafana/auto_review.dashboard.json)
-for a five-row dashboard covering the funnel, review outcomes,
-skip paths, webhook intake, and chat surface.
+for a dashboard covering the funnel, review outcomes, skip paths,
+webhook intake, chat, quality and capacity, and cost and volume.
+
+The **Cost & volume** row aggregates successful reviews across gateways over
+the last 24 hours. Compare the mean number of posted findings
+(`auto_review:findings_per_review:1d`) with the estimated mean and p95 cost
+(`auto_review:review_cost_usd_mean:1d` and `auto_review:review_cost_usd_p95:1d`).
+Empty windows have no value. Windows with reviews and no recorded spend
+show a p95 of zero. Otherwise, Prometheus estimates p95 within the buckets,
+up to the highest finite boundary of $5.
+For estimated total spend on successful reviews over the same window, query
+`sum(increase(auto_review_review_cost_usd_sum[1d]))`.
 
 
 
@@ -260,6 +270,15 @@ skip paths, webhook intake, and chat surface.
   (`rate(...sum[5m]) / rate(...count[5m])`).
 - `auto_review_review_findings_sum` — total findings posted across
   successful reviews. Useful for charting bot output volume.
+- `auto_review_findings_posted_total{severity}` and
+  `auto_review_findings_posted_by_category_total{category}` count posted
+  findings by severity (`error`, `warning`, `note`) and by the 11 fixed
+  categories. All series start at zero.
+- `auto_review_review_findings_per_review` and `auto_review_review_cost_usd`
+  are histograms of posted finding counts and estimated USD per successful
+  review. Both include reviews with zero findings, even when the cost footer
+  is hidden. The cost sum rounds each estimate to the nearest micro-dollar
+  and exports the total in dollars.
 - `auto_review_verifier_findings_dropped_total` — findings the
   cheap-tier verifier corrected away. Sustained drop ratio
   (`rate(...dropped[5m]) / (rate(...sum[5m]) + rate(...dropped[5m]))`)

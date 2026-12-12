@@ -43,3 +43,63 @@ tests:
       - expr: ALERTS{alertname="AutoReviewLocalDiffFallbacks"}
         eval_time: 100m
         exp_samples: []
+
+  # Weight each review equally even when gateways have different traffic.
+  - interval: 1h
+    input_series:
+      - series: 'auto_review_review_findings_per_review_count{job="auto_review",instance="a:8090"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_findings_per_review_sum{job="auto_review",instance="a:8090"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_cost_usd_count{job="auto_review",instance="a:8090"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_cost_usd_sum{job="auto_review",instance="a:8090"}'
+        values: '0+2x24'
+      - series: 'auto_review_review_cost_usd_bucket{job="auto_review",instance="a:8090",le="0.5"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_cost_usd_bucket{job="auto_review",instance="a:8090",le="+Inf"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_findings_per_review_count{job="auto_review",instance="b:8090"}'
+        values: '0+30x24'
+      - series: 'auto_review_review_findings_per_review_sum{job="auto_review",instance="b:8090"}'
+        values: '0+70x24'
+      - series: 'auto_review_review_cost_usd_count{job="auto_review",instance="b:8090"}'
+        values: '0+30x24'
+      - series: 'auto_review_review_cost_usd_sum{job="auto_review",instance="b:8090"}'
+        values: '0+10x24'
+      - series: 'auto_review_review_cost_usd_bucket{job="auto_review",instance="b:8090",le="0.5"}'
+        values: '0+28x24'
+      - series: 'auto_review_review_cost_usd_bucket{job="auto_review",instance="b:8090",le="+Inf"}'
+        values: '0+30x24'
+    promql_expr_test:
+      - expr: auto_review:findings_per_review:1d
+        eval_time: 24h
+        exp_samples:
+          - labels: 'auto_review:findings_per_review:1d{}'
+            value: 2
+      - expr: auto_review:review_cost_usd_mean:1d
+        eval_time: 24h
+        exp_samples:
+          - labels: 'auto_review:review_cost_usd_mean:1d{}'
+            value: 0.3
+      - expr: auto_review:review_cost_usd_p95:1d
+        eval_time: 24h
+        exp_samples:
+          - labels: 'auto_review:review_cost_usd_p95:1d{}'
+            value: 0.5
+
+  # Interpolation within the first bucket would invent spend on free reviews.
+  - interval: 1h
+    input_series:
+      - series: 'auto_review_review_cost_usd_sum'
+        values: '0+0x24'
+      - series: 'auto_review_review_cost_usd_bucket{le="0.01"}'
+        values: '0+1x24'
+      - series: 'auto_review_review_cost_usd_bucket{le="+Inf"}'
+        values: '0+1x24'
+    promql_expr_test:
+      - expr: auto_review:review_cost_usd_p95:1d
+        eval_time: 24h
+        exp_samples:
+          - labels: 'auto_review:review_cost_usd_p95:1d{}'
+            value: 0

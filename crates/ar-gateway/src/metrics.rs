@@ -11,9 +11,17 @@
 
 use alloc::sync::Arc;
 use ar_orchestrator::{ReviewObservation, ReviewObserver};
-use core::fmt::Write as _;
+use ar_review::FindingCategory;
+use core::fmt::{Display, Write as _};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+
+/// Inclusive cost limits in dollars.
+const COST_BUCKETS_USD: [f64; 8] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+/// Inclusive posted finding limits.
+const FINDINGS_BUCKETS: [u64; 8] = [0, 1, 2, 3, 5, 8, 13, 21];
+/// Severity values in observation order.
+const SEVERITIES: [&str; 3] = ["error", "warning", "note"];
 
 /// Bucket bounds (in seconds) for the review-duration histogram.
 /// Tuned for review work: most fast on cached PRs, long-tail
@@ -95,6 +103,16 @@ pub struct Metrics {
     /// Sum of `findings_count` across successful reviews. Lets
     /// operators chart total bot-flagged issues over time.
     pub review_findings_sum: AtomicU64,
+    /// Posted counts in SEVERITIES order.
+    posted_by_severity: [AtomicU64; SEVERITIES.len()],
+    /// Posted counts in `FindingCategory::ALL` order.
+    posted_by_category: [AtomicU64; FindingCategory::ALL.len()],
+    /// Distribution of posted findings on successful reviews.
+    findings_buckets: Buckets,
+    /// Distribution of estimated cost on successful reviews.
+    cost_buckets: Buckets,
+    /// Total estimated cost rounded per review to micro-dollars.
+    cost_micro_usd: AtomicU64,
     pub verifier_findings_dropped: AtomicU64,
     pub review_queue_waits: AtomicU64,
     /// Full reviews that used the host's diff because the local merge-base
@@ -186,8 +204,9 @@ impl Metrics {
         self.reviews_started.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record totals shared with the per-category and cost updates in the observer.
     #[inline]
-    pub fn record_review_succeeded(
+    fn record_review_succeeded(
         &self,
         duration_ms: u64,
         findings_count: u64,
@@ -199,6 +218,8 @@ impl Metrics {
             .fetch_add(duration_ms, Ordering::Relaxed);
         self.review_findings_sum
             .fetch_add(findings_count, Ordering::Relaxed);
+        self.findings_buckets
+            .record(FINDINGS_BUCKETS, findings_count);
         self.verifier_findings_dropped
             .fetch_add(verifier_dropped, Ordering::Relaxed);
         self.bucket_duration(duration_ms);
@@ -502,6 +523,36 @@ impl Metrics {
         }
         self.render_local_diff_fallbacks(&mut out);
         self.render_duration_histogram(&mut out);
+        render_family(
+            &mut out,
+            "auto_review_findings_posted_total",
+            "Posted findings by severity.",
+            "severity",
+            SEVERITIES,
+            &self.posted_by_severity,
+        );
+        render_family(
+            &mut out,
+            "auto_review_findings_posted_by_category_total",
+            "Posted findings by category.",
+            "category",
+            FindingCategory::ALL.map(FindingCategory::as_str),
+            &self.posted_by_category,
+        );
+        self.findings_buckets.render(
+            &mut out,
+            "auto_review_review_findings_per_review",
+            "Findings posted per successful review.",
+            &FINDINGS_BUCKETS,
+            self.review_findings_sum.load(Ordering::Relaxed),
+        );
+        self.cost_buckets.render(
+            &mut out,
+            "auto_review_review_cost_usd",
+            "Estimated model cost per successful review in USD.",
+            &COST_BUCKETS_USD,
+            micro_to_usd(self.cost_micro_usd.load(Ordering::Relaxed)),
+        );
         out
     }
 
@@ -558,6 +609,53 @@ impl Metrics {
     }
 }
 
+/// Store disjoint counts so a concurrent scrape always sees cumulative,
+/// nondecreasing buckets and the same value for +Inf and _count.
+#[derive(Default)]
+struct Buckets {
+    /// Counts indexed by the first matching bound.
+    finite: [AtomicU64; 8],
+    /// Values above the last bound.
+    overflow: AtomicU64,
+}
+
+impl Buckets {
+    /// Increment the first matching bin, including the upper limit.
+    fn record<T>(&self, bounds: [T; 8], value: T)
+    where
+        T: PartialOrd + Copy,
+    {
+        let counter = bounds
+            .iter()
+            .zip(&self.finite)
+            .find(|&(bound, _)| &value <= bound)
+            .map_or(&self.overflow, |(_, count)| count);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulate disjoint bins in ascending order for Prometheus.
+    fn render(
+        &self,
+        out: &mut String,
+        name: &str,
+        help: &str,
+        bounds: &[impl Display; 8],
+        sum: impl Display,
+    ) {
+        let _header = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut total = u64::default();
+        for (bound, counter) in bounds.iter().zip(&self.finite) {
+            total = total.wrapping_add(counter.load(Ordering::Relaxed));
+            let _sample = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {total}");
+        }
+        total = total.wrapping_add(self.overflow.load(Ordering::Relaxed));
+        let _tail = writeln!(
+            out,
+            "{name}_bucket{{le=\"+Inf\"}} {total}\n{name}_sum {sum}\n{name}_count {total}"
+        );
+    }
+}
+
 /// Bridges the orchestrator's [`ReviewObserver`] trait to a
 /// gateway-owned [`Metrics`]. Wire one of these into
 /// `SpawningDispatcher::with_observer` and review outcomes flow
@@ -589,13 +687,38 @@ impl ReviewObserver for MetricsObserver {
             ReviewObservation::Started => self.metrics.record_review_started(),
             ReviewObservation::Succeeded {
                 duration,
+                category_counts,
+                errors,
+                estimated_cost_usd,
                 findings_count,
+                notes,
                 verifier_dropped,
-            } => self.metrics.record_review_succeeded(
-                duration_millis(duration),
-                findings_count as u64,
-                verifier_dropped as u64,
-            ),
+                warnings,
+            } => {
+                self.metrics.record_review_succeeded(
+                    duration_millis(duration),
+                    findings_count as u64,
+                    verifier_dropped as u64,
+                );
+                for (counter, count) in self
+                    .metrics
+                    .posted_by_severity
+                    .iter()
+                    .zip([errors, warnings, notes])
+                {
+                    counter.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                for (counter, count) in self.metrics.posted_by_category.iter().zip(category_counts)
+                {
+                    counter.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                self.metrics
+                    .cost_buckets
+                    .record(COST_BUCKETS_USD, estimated_cost_usd);
+                self.metrics
+                    .cost_micro_usd
+                    .fetch_add(usd_to_micro(estimated_cost_usd), Ordering::Relaxed);
+            }
             ReviewObservation::Failed {
                 duration,
                 error_class,
@@ -609,6 +732,48 @@ impl ReviewObserver for MetricsObserver {
             }
         }
     }
+}
+
+/// Emit all allowed values, including those without observations.
+fn render_family<const N: usize>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    label: &str,
+    values: [&'static str; N],
+    counters: &[AtomicU64; N],
+) {
+    let _header = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter");
+    for (value, counter) in values.iter().zip(counters) {
+        let _sample = writeln!(
+            out,
+            "{name}{{{label}=\"{value}\"}} {}",
+            counter.load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::float_arithmetic,
+    reason = "Round each nonnegative review cost to the nearest micro-dollar before atomic addition"
+)]
+/// Convert dollars to the atomic counter unit.
+fn usd_to_micro(usd: f64) -> u64 {
+    (usd * 1_000_000.0).round() as u64
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    clippy::float_arithmetic,
+    reason = "Export the atomic micro-dollar sum in Prometheus base units"
+)]
+/// Convert the atomic total back to dollars.
+fn micro_to_usd(micro: u64) -> f64 {
+    micro as f64 / 1_000_000.0
 }
 
 /// Convert observer durations to the millisecond counter representation.
@@ -652,6 +817,25 @@ fn millis_to_seconds(millis: u64) -> f64 {
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
+
+    fn success(millis: u64, findings_count: usize, verifier_dropped: usize) -> ReviewObservation {
+        ReviewObservation::Succeeded {
+            duration: Duration::from_millis(millis),
+            category_counts: FindingCategory::ALL.map(|category| {
+                if category == FindingCategory::Correctness {
+                    findings_count
+                } else {
+                    0
+                }
+            }),
+            estimated_cost_usd: 0.0,
+            errors: findings_count,
+            notes: 0,
+            warnings: 0,
+            findings_count,
+            verifier_dropped,
+        }
+    }
 
     #[test]
     #[expect(
@@ -701,10 +885,24 @@ mod tests {
         ];
         // Counter families with labels: a # TYPE line, then one sample per
         // label value (pinned by their own tests), so no bare `name 0` line.
-        const EXPECTED_LABELLED: &[&str] = &["auto_review_local_diff_fallbacks_total"];
+        const EXPECTED_LABELLED: &[&str] = &[
+            "auto_review_findings_posted_by_category_total",
+            "auto_review_findings_posted_total",
+            "auto_review_local_diff_fallbacks_total",
+        ];
+        const HISTOGRAMS: &[&str] = &[
+            "auto_review_review_cost_usd",
+            "auto_review_review_duration_seconds",
+            "auto_review_review_findings_per_review",
+        ];
 
         let m = Metrics::new();
         let out = m.render();
+        let histograms: BTreeSet<&str> = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE ")?.strip_suffix(" histogram"))
+            .collect();
+        assert_eq!(histograms, HISTOGRAMS.iter().copied().collect());
         for name in EXPECTED_LABELLED {
             let type_line = format!("# TYPE {name} counter");
             assert!(
@@ -741,6 +939,67 @@ mod tests {
             extra.is_empty(),
             "render() exposes counters not in EXPECTED: {extra:?}"
         );
+    }
+
+    #[test]
+    fn posted_findings_and_cost_include_only_successful_reviews() {
+        let metrics = Arc::new(Metrics::new());
+        let observer = MetricsObserver::new(Arc::clone(&metrics));
+        let reviews: [(usize, usize, usize, usize, FindingCategory, f64); 3] = [
+            (0, 0, 0, 0, FindingCategory::Tests, 0.0),
+            (3, 1, 2, 0, FindingCategory::Security, 0.1),
+            (22, 0, 0, 22, FindingCategory::Style, 5.000_000_9),
+        ];
+        for (findings_count, errors, warnings, notes, category, estimated_cost_usd) in reviews {
+            observer.record(ReviewObservation::Succeeded {
+                duration: Duration::ZERO,
+                category_counts: FindingCategory::ALL.map(|value| {
+                    if value == category {
+                        findings_count
+                    } else {
+                        0
+                    }
+                }),
+                errors,
+                warnings,
+                notes,
+                estimated_cost_usd,
+                findings_count,
+                verifier_dropped: 2,
+            });
+        }
+        observer.record(ReviewObservation::Skipped { reason: "disabled" });
+        observer.record(ReviewObservation::Failed {
+            duration: Duration::ZERO,
+            error_class: "llm",
+        });
+        let out = metrics.render();
+        for sample in [
+            "findings_posted_total{severity=\"error\"} 1",
+            "findings_posted_total{severity=\"warning\"} 2",
+            "findings_posted_total{severity=\"note\"} 22",
+            "findings_posted_by_category_total{category=\"security\"} 3",
+            "findings_posted_by_category_total{category=\"style\"} 22",
+            "review_findings_per_review_bucket{le=\"0\"} 1",
+            "review_findings_per_review_bucket{le=\"2\"} 1",
+            "review_findings_per_review_bucket{le=\"3\"} 2",
+            "review_findings_per_review_bucket{le=\"21\"} 2",
+            "review_findings_per_review_bucket{le=\"+Inf\"} 3",
+            "review_findings_per_review_sum 25",
+            "review_findings_per_review_count 3",
+            "review_cost_usd_bucket{le=\"0.05\"} 1",
+            "review_cost_usd_bucket{le=\"0.1\"} 2",
+            "review_cost_usd_bucket{le=\"5\"} 2",
+            "review_cost_usd_bucket{le=\"+Inf\"} 3",
+            "review_cost_usd_sum 5.100001",
+            "review_cost_usd_count 3",
+        ] {
+            assert!(
+                out.lines()
+                    .any(|line| line.strip_prefix("auto_review_") == Some(sample)),
+                "missing {sample} in {out}"
+            );
+        }
     }
 
     #[test]
@@ -789,11 +1048,7 @@ mod tests {
         // 200s (in 300s+), 700s (only +Inf).
         let durations_ms: [u64; 5] = [500, 3000, 45_000, 200_000, 700_000];
         for duration_ms in durations_ms {
-            obs.record(ReviewObservation::Succeeded {
-                duration: Duration::from_millis(duration_ms),
-                findings_count: 0,
-                verifier_dropped: 0,
-            });
+            obs.record(success(duration_ms, 0, 0));
         }
         let out = m.render();
         // 1s bucket: only the 500ms review.
@@ -901,16 +1156,8 @@ mod tests {
     fn verifier_dropped_counter_sums_across_reviews() {
         let m = Arc::new(Metrics::new());
         let obs = MetricsObserver::new(Arc::clone(&m));
-        obs.record(ReviewObservation::Succeeded {
-            duration: Duration::from_millis(100),
-            findings_count: 5,
-            verifier_dropped: 2,
-        });
-        obs.record(ReviewObservation::Succeeded {
-            duration: Duration::from_millis(100),
-            findings_count: 3,
-            verifier_dropped: 1,
-        });
+        obs.record(success(100, 5, 2));
+        obs.record(success(100, 3, 1));
         // Failed observations don't carry verifier_dropped (no
         // post-verifier output to compare against).
         obs.record(ReviewObservation::Failed {
@@ -939,16 +1186,8 @@ mod tests {
         obs.record(ReviewObservation::Started);
         obs.record(ReviewObservation::Started);
 
-        obs.record(ReviewObservation::Succeeded {
-            duration: Duration::from_millis(1500),
-            findings_count: 3,
-            verifier_dropped: 0,
-        });
-        obs.record(ReviewObservation::Succeeded {
-            duration: Duration::from_millis(500),
-            findings_count: 1,
-            verifier_dropped: 0,
-        });
+        obs.record(success(1500, 3, 0));
+        obs.record(success(500, 1, 0));
 
         obs.record(ReviewObservation::Failed {
             duration: Duration::from_millis(800),

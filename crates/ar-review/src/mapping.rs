@@ -6,7 +6,7 @@ use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::outstanding::FAILED_METADATA;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
-use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
+use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
 use core::fmt::Write as _;
 use std::path::Path;
 
@@ -112,6 +112,49 @@ pub struct PostedFinding {
     pub severity: ReviewSeverity,
     /// Original title, possibly blank.
     pub title: String,
+}
+
+/// Keep the body findings separate until approval text fixes the available space.
+#[derive(Default)]
+pub struct MappedFindings {
+    /// Inline comments do not share the review body budget.
+    posted: Vec<PostedFinding>,
+    /// Escaped body sections, with offsets relative to their start.
+    sections: String,
+    /// Byte position of the first character of each finding's content.
+    starts: Vec<(usize, ReviewSeverity, FindingCategory)>,
+}
+
+/// Totals cover inline and body findings. Only inline comments carry reply metadata.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct PublishedFindings {
+    pub category_counts: [usize; FindingCategory::ALL.len()],
+    pub errors: usize,
+    pub notes: usize,
+    pub posted: Vec<PostedFinding>,
+    pub warnings: usize,
+}
+
+impl PublishedFindings {
+    /// Tally each submitted finding in both dimensions.
+    fn count(&mut self, severity: ReviewSeverity, category: FindingCategory) {
+        let total = match severity {
+            ReviewSeverity::Error => &mut self.errors,
+            ReviewSeverity::Warning => &mut self.warnings,
+            ReviewSeverity::Note => &mut self.notes,
+        };
+        *total = total.saturating_add(1);
+        for (label, count) in FindingCategory::ALL
+            .into_iter()
+            .zip(&mut self.category_counts)
+        {
+            if label == category {
+                *count = count.saturating_add(1);
+                break;
+            }
+        }
+    }
 }
 
 /// Append trusted metadata only after capping and escaping model output.
@@ -227,7 +270,7 @@ pub fn map_review(
     posting: &Posting<'_>,
     metadata_blocks: bool,
 ) -> CreateReviewRequest {
-    let (mut request, _, _) = map_review_with_evidence(
+    let (mut request, _, findings) = map_review_with_evidence(
         out,
         posting,
         metadata_blocks,
@@ -236,7 +279,7 @@ pub fn map_review(
         Vec::new(),
         ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
     );
-    request.body = render_body(out, request.body);
+    request.body = render_body(out, &request.body, findings).0;
     request
 }
 
@@ -253,7 +296,7 @@ pub(super) fn map_review_with_evidence(
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
     context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
-) -> (CreateReviewRequest, MergeRecommendation, Vec<PostedFinding>) {
+) -> (CreateReviewRequest, MergeRecommendation, MappedFindings) {
     let mut posted = Vec::new();
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
@@ -315,13 +358,17 @@ pub(super) fn map_review_with_evidence(
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
+    let mut findings = MappedFindings {
+        posted,
+        ..MappedFindings::default()
+    };
     append_summary_findings(
-        &mut summary,
+        &mut findings,
         "File-level blockers",
         file_blockers,
         uncertain,
     );
-    append_summary_findings(&mut summary, "Non-blocking suggestions", suggestions, &[]);
+    append_summary_findings(&mut findings, "Non-blocking suggestions", suggestions, &[]);
 
     (
         CreateReviewRequest {
@@ -331,17 +378,18 @@ pub(super) fn map_review_with_evidence(
             comments,
         },
         recommendation,
-        posted,
+        findings,
     )
 }
 
 /// Render findings that must not open an inline conversation.
 fn append_summary_findings(
-    summary: &mut String,
+    mapped: &mut MappedFindings,
     heading: &str,
     findings: Vec<&ReviewFinding>,
     uncertain: &[ReviewFinding],
 ) {
+    let summary = &mut mapped.sections;
     if findings.is_empty() || write!(summary, "\n\n## {heading}\n").is_err() {
         return;
     }
@@ -349,20 +397,26 @@ fn append_summary_findings(
         if summary.len() >= REVIEW_BODY_MAX_BYTES {
             break;
         }
-        let path = sanitize_title(&finding.path);
+        let path = sanitize_title(&finding.path).replace("<!--", r"<\!--");
         let line = finding.line_start;
         let location = if line == 0 {
             path
         } else {
             format!("{path}:{line}")
         };
-        let body = finding_body(finding);
+        let body = finding_body(finding).replace("<!--", r"<\!--");
         let evidence = if uncertain.contains(finding) {
             " (Not independently verified.)"
         } else {
             ""
         };
-        if writeln!(summary, "\n- {location} \u{2014} {body}{evidence}").is_err() {
+        if write!(summary, "\n- {location} \u{2014} ").is_err() {
+            break;
+        }
+        mapped
+            .starts
+            .push((summary.len(), finding.severity, finding.category));
+        if writeln!(summary, "{body}{evidence}").is_err() {
             break;
         }
     }
@@ -374,25 +428,44 @@ fn append_summary_findings(
     clippy::pub_with_shorthand,
     reason = "rustfmt normalizes restricted visibility"
 )]
-pub(super) fn render_body(out: &ReviewOutput, mut body: String) -> String {
+pub(super) fn render_body(
+    out: &ReviewOutput,
+    preamble: &str,
+    mapped: MappedFindings,
+) -> (String, PublishedFindings) {
     const TRUNCATION_NOTE: &str = "\n\n[review body truncated]\n";
+    let mut body = preamble.replace("<!--", r"<\!--");
+    let start = body.len();
+    body.push_str(&mapped.sections);
     if !out.walkthrough.is_empty() {
         body.push_str("\n\n## Walkthrough\n\n");
-        body.push_str(&out.walkthrough);
+        body.push_str(&out.walkthrough.replace("<!--", r"<\!--"));
     }
     if !out.mermaid.is_empty() {
         body.push_str("\n\n```mermaid\n");
-        body.push_str(out.mermaid.trim());
+        body.push_str(&out.mermaid.trim().replace("<!--", r"<\!--"));
         body.push_str("\n```");
     }
-    body = body.replace("<!--", r"<\!--");
-    if body.len() > REVIEW_BODY_MAX_BYTES {
+    let visible = if body.len() > REVIEW_BODY_MAX_BYTES {
         let prefix_budget = REVIEW_BODY_MAX_BYTES.saturating_sub(TRUNCATION_NOTE.len());
         let prefix_bytes = char_boundary_prefix(&body, prefix_budget).len();
         body.truncate(prefix_bytes);
         body.push_str(TRUNCATION_NOTE);
+        prefix_bytes
+    } else {
+        body.len()
+    };
+    let mut counts = PublishedFindings::default();
+    for finding in &mapped.posted {
+        counts.count(finding.severity, finding.category);
     }
-    body
+    for (offset, severity, category) in mapped.starts {
+        if start.saturating_add(offset) < visible {
+            counts.count(severity, category);
+        }
+    }
+    counts.posted = mapped.posted;
+    (body, counts)
 }
 
 /// Add a bounded notice before model Markdown so a fenced block cannot hide it.
@@ -597,7 +670,7 @@ mod tests {
             provider: "github",
             workspace: None,
         };
-        let (req, _, posted) = map_review_with_evidence(
+        let (req, _, findings) = map_review_with_evidence(
             &out,
             &posting,
             false,
@@ -606,6 +679,7 @@ mod tests {
             Vec::new(),
             ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
         );
+        let posted = findings.posted;
         assert_eq!(posted.len(), 1);
         let entry = posted.first().expect("posted finding");
         assert_eq!(req.comments.len(), 1);
