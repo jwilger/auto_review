@@ -52,6 +52,9 @@ pub use crate::{
 /// accepts the connection but never answers must not block them forever.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Largest response prefix retained in an API error, in bytes.
+const ERROR_BODY_LIMIT: usize = 1024;
+
 /// Cap the response body included in error messages. Forgejo
 /// errors are usually small JSON ({"message": "..."}), but a
 /// misbehaving reverse proxy can return a multi-KB HTML stub.
@@ -59,17 +62,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// and pollutes operator logs. 1 KiB easily covers any real
 /// Forgejo error response while bounding the worst case.
 fn cap_for_error(body: &str) -> String {
-    /// Largest body prefix, in bytes, kept in an error message.
-    const CAP: usize = 1024;
-    if body.len() <= CAP {
+    cap_error_prefix(body, Some(body.len()))
+}
+
+/// A streaming response without Content-Length has no exact omitted count.
+fn cap_error_prefix(body: &str, total: Option<usize>) -> String {
+    if body.len() <= ERROR_BODY_LIMIT {
         return body.to_owned();
     }
-    let mut cut = CAP;
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
+    let cut = body.floor_char_boundary(ERROR_BODY_LIMIT);
     let kept = body.get(..cut).unwrap_or_default();
-    format!("{kept}… [+{} bytes]", body.len().saturating_sub(cut))
+    match total {
+        Some(bytes) => format!("{kept}… [+{} bytes]", bytes.saturating_sub(cut)),
+        None => format!("{kept}… [truncated]"),
+    }
 }
 
 /// Run a host-identity request under [`PROBE_TIMEOUT`], turning an

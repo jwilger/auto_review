@@ -215,6 +215,22 @@ pub trait ReviewHost: Send + Sync {
         request: &CreateReviewRequest,
     ) -> Result<CreatedReview, HostError>;
 
+    /// Dismiss a review the caller verified belongs to the bot.
+    #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), HostError> {
+        let _: &str = message;
+        Err(HostError::new(format!(
+            "review dismissal not available for {owner}/{repo}#{pr_number} review {review_id}"
+        )))
+    }
+
     /// Replace the body of an existing top-level issue/PR comment.
     ///
     /// Callers must pass only ids of comments the bot itself authored
@@ -337,6 +353,18 @@ pub trait ReviewHost: Send + Sync {
         repo: &str,
         pr_number: u64,
     ) -> Result<Vec<PullReviewSummary>, HostError>;
+
+    /// List all reviews before choosing a dismissal target. Hosts with
+    /// best-effort pagination must override this to reject incomplete reads.
+    #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, HostError> {
+        self.list_pull_reviews(owner, repo, pr_number).await
+    }
 
     async fn post_commit_status(
         &self,
@@ -541,10 +569,16 @@ pub struct PullRequestRefSummary {
               every consumer is in this publish = false workspace, so new fields are coordinated edits"
 )]
 pub struct PullReviewSummary {
+    /// Review summary, including the bot's pre-merge checks.
+    #[serde(default, deserialize_with = "empty_string_when_null")]
+    pub body: String,
     /// Number of inline (code) comments the review holds, when the host
     /// reports it. `None` means unknown, not zero.
     #[serde(default)]
     pub comments_count: Option<u64>,
+    /// Forgejo may preserve the original state on dismissed reviews.
+    #[serde(default)]
+    pub dismissed: bool,
     pub id: u64,
     #[serde(default)]
     pub state: String,

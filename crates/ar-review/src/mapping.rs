@@ -2,6 +2,7 @@
 
 use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy};
 use crate::diff::char_boundary_prefix;
+use crate::outstanding::FAILED_METADATA;
 use crate::threads::ThreadStatus;
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::{FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
@@ -127,11 +128,7 @@ pub(super) fn map_review_with_evidence(
         "Approved"
     };
     let advisory = suggestions.len();
-    let metadata = if metadata_blocks {
-        " The pre-merge PR metadata check also requires changes."
-    } else {
-        ""
-    };
+    let metadata = if metadata_blocks { FAILED_METADATA } else { "" };
     let mut summary = format!(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );

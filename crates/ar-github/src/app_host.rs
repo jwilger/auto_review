@@ -8,8 +8,8 @@
 //! reuse it until shortly before expiry.
 
 use crate::{
-    host_error, resolve_bot_login, with_clone_credentials, Client, Error, InstallationTokenRequest,
-    Permission, IDENTITY_TIMEOUT,
+    complete_review_inventory, host_error, resolve_bot_login, with_clone_credentials, Client,
+    Error, InstallationTokenRequest, Permission, IDENTITY_TIMEOUT,
 };
 use ar_forge::{CommitStatus, CommitStatusState};
 use async_trait::async_trait;
@@ -351,6 +351,22 @@ impl ar_forge::ReviewHost for AppReviewHost {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        let token = self.token(owner, repo).await?;
+        self.client
+            .dismiss_review(owner, repo, pr_number, review_id, message, &token)
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -512,6 +528,16 @@ impl ar_forge::ReviewHost for AppReviewHost {
             .list_pull_reviews(owner, repo, pr_number, &token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        complete_review_inventory(self.list_pull_reviews(owner, repo, pr_number).await?)
     }
 
     #[inline]
