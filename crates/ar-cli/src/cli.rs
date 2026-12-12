@@ -5,6 +5,32 @@ use ar_index::{LearningsFilter, RepoScope};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// Host for manual outcome evaluation.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum OutcomeProvider {
+    /// Forgejo API.
+    Forgejo,
+    /// GitHub App.
+    Github,
+}
+
+/// Manual outcome evaluation.
+#[derive(Debug, Subcommand)]
+pub enum OutcomesCommand {
+    /// Evaluate one closed or merged pull request at its final head.
+    Evaluate {
+        /// Repository host.
+        #[arg(long)]
+        provider: OutcomeProvider,
+        /// Base repository (owner/name).
+        #[arg(long)]
+        repo: String,
+        /// Pull request number.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        pr: u64,
+    },
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -62,6 +88,10 @@ pub enum Command {
     /// Review execution commands.
     #[command(subcommand)]
     Review(ReviewCommand),
+
+    /// Evaluate retained findings.
+    #[command(subcommand)]
+    Outcomes(OutcomesCommand),
 
     /// Benchmark commands.
     #[command(subcommand)]

@@ -621,6 +621,8 @@ pub struct PullRequestSummary {
     #[serde(default)]
     pub draft: bool,
     pub head: PullRequestRefSummary,
+    #[serde(default)]
+    pub merged: bool,
     pub number: u64,
     #[serde(default = "default_pr_state")]
     pub state: String,

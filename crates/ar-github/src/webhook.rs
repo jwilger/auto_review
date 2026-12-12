@@ -27,6 +27,47 @@ pub enum WebhookSignatureError {
     Mismatch,
 }
 
+/// PR head in a webhook delivery.
+#[derive(serde::Deserialize)]
+#[non_exhaustive]
+pub struct Head {
+    /// Current commit reported by GitHub.
+    pub sha: String,
+}
+
+/// Eligibility fields in a webhook delivery.
+#[derive(serde::Deserialize)]
+#[non_exhaustive]
+pub struct PullRequest {
+    /// Current source revision.
+    #[serde(default)]
+    pub draft: bool,
+    pub head: Head,
+    #[serde(default)]
+    pub merged: bool,
+    pub state: Option<String>,
+}
+
+/// Signed GitHub App pull-request delivery.
+#[derive(serde::Deserialize)]
+#[non_exhaustive]
+pub struct PullRequestEvent<Changes> {
+    /// Pull-request lifecycle action.
+    pub action: String,
+    /// Changed fields on a PR edit.
+    pub changes: Option<Changes>,
+    /// Installation on the base repository.
+    pub installation: InstallationRef,
+    /// Pull-request number in the base repository.
+    pub number: u64,
+    /// Pull-request details.
+    pub pull_request: PullRequest,
+    /// Base repository, even for a fork PR.
+    pub repository: WebhookRepository,
+    /// Actor responsible for the edit (not needed for existing lifecycle events).
+    pub sender: Option<WebhookUser>,
+}
+
 /// Installation reference carried by GitHub App webhook deliveries.
 #[expect(
     clippy::exhaustive_structs,

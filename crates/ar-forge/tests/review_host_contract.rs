@@ -44,6 +44,7 @@ impl ar_forge::ReviewHost for FakeHost {
         pr_number: u64,
     ) -> Result<ar_forge::PullRequestSummary, ar_forge::HostError> {
         Ok(ar_forge::PullRequestSummary {
+            merged: false,
             author_login: "alice".to_owned(),
             number: pr_number,
             title: "title".to_owned(),

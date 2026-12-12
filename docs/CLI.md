@@ -15,6 +15,7 @@ maintenance.
 | `webhook` | Forgejo webhook registration, auditing, deletion, and smoke tests. |
 | `config` | Repository `.auto_review.yaml` validation. |
 | `review` | One-off review execution. |
+| `outcomes` | Evaluate findings on a closed or merged pull request. |
 | `bench` | Fixture benchmark commands. |
 | `ops` | Operational diagnostics and status. |
 | `history` | Review-history maintenance. |
@@ -85,6 +86,29 @@ a scoped learning. Bulk assignment skips scoped learnings and rejects
 `learnings forget --id N` is the SQLite operator path and removes any learning,
 including unscoped ones. The chat `forget` command only removes learnings of
 the repository it is posted in.
+
+## Backfill finding outcomes
+
+Run the command where the gateway's persistent findings database is accessible.
+Use the base repository's owner and name with the same capitalization as
+the recorded reviews.
+
+```sh
+auto-review outcomes evaluate --provider forgejo --repo o/r --pr 42
+auto-review outcomes evaluate --provider github --repo o/r --pr 42
+```
+
+Set `FORGEJO_BASE_URL` and `AR_FORGEJO_TOKEN` for Forgejo. For GitHub, set
+`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`, plus `GITHUB_API_URL` for a
+custom endpoint. Set `AR_FINDINGS_DB` or use the gateway default of
+`findings.db` beside the history database (`AR_HISTORY_DB` or the default
+state directory). An in-memory store cannot be backfilled.
+
+The command reads the closed PR's final head, updates findings and prints
+one count per outcome, including human dismissals. It uses the gateway's
+optional `LLM_CHEAP_MODEL` settings and `AR_OUTCOME_MAX_JUDGED` budget
+(default 50 per PR, 0 skips model calls). Set `AR_OUTCOME_EVALUATION=0`
+to disable automatic evaluation on close. Manual backfills remain available.
 
 ## Debugging and benchmarks
 

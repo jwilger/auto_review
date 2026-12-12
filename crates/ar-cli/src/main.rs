@@ -15,7 +15,7 @@ use std::io::stderr;
 
 use cli::{
     AgentcoreCommand, AuthCommand, BenchCommand, Cli, Command, ConfigCommand, HistoryCommand,
-    LearningsCommand, OpsCommand, ReviewCommand, WebhookCommand,
+    LearningsCommand, OpsCommand, OutcomesCommand, ReviewCommand, WebhookCommand,
 };
 
 #[tokio::main]
@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
     );
-    if matches!(cli.command, Command::Learnings(_)) {
+    if matches!(cli.command, Command::Learnings(_) | Command::Outcomes(_)) {
         logging.with_writer(stderr).init();
     } else {
         logging.init();
@@ -53,6 +53,9 @@ async fn main() -> Result<()> {
         Command::Webhook(WebhookCommand::Test(args)) => commands::test_webhook(args).await,
         Command::Config(ConfigCommand::Validate(args)) => commands::validate_config(&args),
         Command::Review(ReviewCommand::Once(args)) => commands::review_once(args).await,
+        Command::Outcomes(OutcomesCommand::Evaluate { provider, repo, pr }) => {
+            commands::evaluate_outcomes(provider, &repo, pr).await
+        }
         Command::Bench(BenchCommand::Run(args)) => bench::run(args).await,
         Command::Ops(OpsCommand::Doctor(args)) => commands::doctor(args).await,
         Command::Ops(OpsCommand::Status(args)) => commands::status(args).await,

@@ -9,6 +9,7 @@ use ar_chat::{parse_chat_command, ChatCommand, ChatContext, ChatHandler};
 use ar_forge::PullRequestSummary;
 use ar_forgejo::webhook::{Comment, Issue, Repository};
 use ar_forgejo::{Client, IssueCommentAction, PullRequestAction, PullRequestEvent};
+use ar_index::findings::FindingPr;
 use ar_orchestrator::dispatcher::PreparedReview;
 use ar_orchestrator::review_history::PrKey;
 use ar_orchestrator::ReviewJob;
@@ -675,11 +676,9 @@ async fn prepare_ci_job(
 }
 
 /// Checks that a repository owner or name is safe as a single path segment.
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt uses shorthand for crate scope"
-)]
-pub(crate) fn is_safe_repo_path_segment(segment: &str) -> bool {
+#[inline]
+#[must_use = "validate each segment before using it in a host request"]
+pub fn is_safe_repo_path_segment(segment: &str) -> bool {
     !matches!(segment, "" | "." | "..")
         && segment
             .bytes()
@@ -732,6 +731,17 @@ async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<
             return reject(StatusCode::BAD_REQUEST, &format!("payload decode: {error}"));
         }
     };
+    if evt.action == PullRequestAction::Closed {
+        return accept_close(
+            state,
+            "forgejo",
+            evt.repository.owner.login,
+            evt.repository.name,
+            evt.number,
+            evt.pull_request.head.sha,
+            evt.pull_request.merged,
+        );
+    }
     if let Some((forgejo, trigger)) = admission {
         let result = forgejo_review::schedule(state, forgejo.clone(), evt, trigger, async {
             retry_on_full && duplicate().await
@@ -740,6 +750,39 @@ async fn handle_pull_request(state: &AppState, body: &[u8], delivery_id: Option<
         return candidate_response(result, retry_on_full);
     }
     accept_without_review(&evt, &state.bot_login)
+}
+
+/// Only enqueue work here. Host and model calls run outside the request.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt uses shorthand for crate scope"
+)]
+pub(crate) fn accept_close(
+    state: &AppState,
+    provider: &str,
+    owner: String,
+    repo: String,
+    pr_number: u64,
+    head: String,
+    merged: bool,
+) -> Response {
+    let Some(schedule) = state.outcomes.as_ref() else {
+        return (StatusCode::ACCEPTED, "").into_response();
+    };
+    if is_safe_repo_path_segment(&owner)
+        && is_safe_repo_path_segment(&repo)
+        && !head.is_empty()
+        && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let key = FindingPr {
+            provider: provider.to_owned(),
+            owner,
+            repo,
+            pr_number,
+        };
+        schedule(key, head, if merged { "merged" } else { "closed" });
+    }
+    (StatusCode::ACCEPTED, "").into_response()
 }
 
 /// Preserve acknowledgement and diagnostics when no automatic watch applies.
