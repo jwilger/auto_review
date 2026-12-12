@@ -204,6 +204,7 @@ impl Metrics {
         self.reviews_started.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record totals shared with the per-category and cost updates in the observer.
     #[inline]
     fn record_review_succeeded(
         &self,
