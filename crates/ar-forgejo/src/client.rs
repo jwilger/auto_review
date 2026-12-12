@@ -261,7 +261,7 @@ impl Client {
         let url = self.url(&format!(
             "repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))?;
-        let status = json_patch(&self.http, url, &Req { body }).await?;
+        let status = json_status(self.http.patch(url), &Req { body }).await?;
         if status == reqwest::StatusCode::NO_CONTENT {
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -1032,6 +1032,30 @@ impl ar_forge::ReviewHost for Client {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        #[derive(serde::Serialize)]
+        struct Dismiss<'text> {
+            message: &'text str,
+        }
+        let url = self
+            .url(&format!(
+                "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
+            ))
+            .map_err(|error| host_error(&error))?;
+        json_status(self.http.post(url), &Dismiss { message })
+            .await
+            .map(|_| ())
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -1181,6 +1205,17 @@ impl ar_forge::ReviewHost for Client {
         self.list_pull_reviews(owner, repo, pr_number)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<PullReviewSummary>, ar_forge::HostError> {
+        self.review_submission_inventory(owner, repo, pr_number)
+            .await
     }
 
     #[inline]
@@ -1340,17 +1375,16 @@ where
     })
 }
 
-/// PATCH a JSON body and return the 2xx status without decoding the
+/// Send a JSON body and return the 2xx status without decoding the
 /// response, which callers may not need.
-async fn json_patch<I>(
-    http: &reqwest::Client,
-    url: Url,
+async fn json_status<I>(
+    request: reqwest::RequestBuilder,
     input: &I,
 ) -> Result<reqwest::StatusCode, Error>
 where
     I: Serialize,
 {
-    let resp = http.patch(url).json(input).send().await?;
+    let resp = request.json(input).send().await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await?;
@@ -1708,6 +1742,38 @@ mod tests {
 
         let created = client.create_review("o", "r", 7, &req).await.expect("ok");
         assert_eq!(created.id, 99);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "assert the success and refusal at their respective requests"
+    )]
+    async fn dismiss_review_posts_message_and_caps_errors() {
+        let (server, client) = mock_client().await;
+        let responses: [(u64, u16); 2] = [(42, 204), (43, 403)];
+        for (id, status) in responses {
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/api/v1/repos/o/r/pulls/7/reviews/{id}/dismissals"
+                )))
+                .and(body_json(serde_json::json!({"message": "fixed"})))
+                .respond_with(ResponseTemplate::new(status).set_body_string("e".repeat(5000)))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let host: &dyn ar_forge::ReviewHost = &client;
+        host.dismiss_review("o", "r", 7, 42, "fixed")
+            .await
+            .expect("dismissal");
+        let err = host
+            .dismiss_review("o", "r", 7, 43, "fixed")
+            .await
+            .expect_err("expected 403");
+        assert!(err.message().contains("403"));
+        assert!(err.message().contains("[+3976 bytes]"));
+        assert!(err.message().len() < 1200);
     }
 
     #[tokio::test]

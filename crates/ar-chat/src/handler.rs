@@ -37,6 +37,7 @@ use ar_review::config::RepoConfig;
 use ar_review::ignored::{
     extract_diff_path, split_diff_sections, withhold_credential_hunks, CREDENTIAL_HUNKS_WITHHELD,
 };
+use ar_review::outstanding::{latest_bot_review_state, BotReviewState};
 use ar_review::override_marker::{apply_body_section, apply_title_marker};
 use ar_review::trusted_files::load_repo_config_from_base;
 use core::future::ready;
@@ -190,26 +191,6 @@ impl CommandRoute {
     #[must_use = "only trusted admission can dispatch this re-review"]
     pub const fn needs_automatic_admission(&self) -> bool {
         matches!(self.0, Route::Automatic(_))
-    }
-}
-
-/// The bot's currently-outstanding findings on a PR, reconstructed from its
-/// most recent review.
-struct OutstandingFindings {
-    /// Whether the bot's latest review is a `REQUEST_CHANGES` (i.e. it blocks).
-    blocked: bool,
-    /// Short summaries of the substantive (inline) Error findings. Empty when
-    /// the block is a metadata-only objection.
-    error_findings: Vec<String>,
-}
-
-impl OutstandingFindings {
-    /// No outstanding findings: the bot does not block the PR.
-    fn clear() -> Self {
-        Self {
-            blocked: false,
-            error_findings: Vec::new(),
-        }
     }
 }
 
@@ -519,10 +500,8 @@ impl ChatHandler<'_> {
             return Ok(());
         }
 
-        let outstanding = self.outstanding_findings(&ctx).await;
-
         // Nothing to override — just approve (and remember the note).
-        if !outstanding.blocked {
+        let Some(block) = self.outstanding_block(&ctx).await else {
             self.remember_correction(&ctx, correction).await?;
             self.approve(
                 &ctx,
@@ -531,7 +510,7 @@ impl ChatHandler<'_> {
             )
             .await?;
             return Ok(());
-        }
+        };
 
         // Require a substantive "why" for the override.
         let Some(reason) = self.judge_override_reason(correction).await else {
@@ -546,15 +525,18 @@ impl ChatHandler<'_> {
         };
 
         self.remember_correction(&ctx, correction).await?;
-        let caveat =
-            render_override_review_body(ctx.commenter_login, &reason, &outstanding.error_findings);
+        let error_findings: Vec<_> = block
+            .error_findings
+            .iter()
+            .map(|body| summarize_finding(body))
+            .collect();
+        let caveat = render_override_review_body(ctx.commenter_login, &reason, &error_findings);
         self.approve(&ctx, &pr.head.sha, &caveat).await?;
 
         // Stamp the reversible override marker onto the PR so a maintainer's
         // squash commit (built from the PR title/body) records the override.
         let new_title = apply_title_marker(&pr.title);
-        let section =
-            render_override_pr_section(ctx.commenter_login, &reason, &outstanding.error_findings);
+        let section = render_override_pr_section(ctx.commenter_login, &reason, &error_findings);
         let new_body = apply_body_section(&pr.body, &section);
         if let Err(error) = self
             .host
@@ -983,42 +965,19 @@ impl ChatHandler<'_> {
             .config
     }
 
-    /// Reconstruct the bot's currently-outstanding findings from its most
-    /// recent review on the PR. `blocked` is true when that review is a
-    /// `REQUEST_CHANGES`; `error_findings` lists the substantive (inline) Error
-    /// findings — empty when the block is a metadata-only objection (which
-    /// lives in the review body, not an inline comment). Best-effort: any API
-    /// failure degrades to "not blocked".
-    async fn outstanding_findings(&self, ctx: &ChatContext<'_>) -> OutstandingFindings {
-        let reviews = self
-            .host
-            .list_pull_reviews(ctx.owner, ctx.repo, ctx.issue_number)
-            .await
-            .unwrap_or_default();
-        let Some(review) = reviews
-            .into_iter()
-            .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(ctx.bot_login))
-            .max_by_key(|candidate| candidate.id)
-        else {
-            return OutstandingFindings::clear();
-        };
-        if !review.state.eq_ignore_ascii_case("REQUEST_CHANGES") {
-            return OutstandingFindings::clear();
-        }
-        let comments = self
-            .host
-            .list_pull_review_comments(ctx.owner, ctx.repo, ctx.issue_number, review.id)
-            .await
-            .unwrap_or_default();
-        let error_findings = comments
-            .into_iter()
-            .filter(|comment| comment.body.contains("Error:"))
-            .map(|comment| summarize_finding(&comment.body))
-            .collect();
-        OutstandingFindings {
-            blocked: true,
-            error_findings,
-        }
+    /// Keep chat's best-effort behavior when the host cannot list reviews.
+    async fn outstanding_block(&self, ctx: &ChatContext<'_>) -> Option<BotReviewState> {
+        latest_bot_review_state(
+            self.host,
+            ctx.owner,
+            ctx.repo,
+            ctx.issue_number,
+            ctx.bot_login,
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|review| review.event.eq_ignore_ascii_case("REQUEST_CHANGES"))
     }
 
     /// Post `body` as a comment on the PR conversation.

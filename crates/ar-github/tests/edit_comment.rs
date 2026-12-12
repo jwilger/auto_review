@@ -1,4 +1,4 @@
-//! Comment editing through both GitHub `ReviewHost` implementations.
+//! Comment editing and review dismissal through both GitHub `ReviewHost` implementations.
 //!
 //! GitHub edits top-level issue/PR comments through
 //! `issues/comments/{id}` and inline review comments through
@@ -218,6 +218,37 @@ async fn app_host_edit_review_comment_caps_error_body() -> TestResult {
 
     let err = host
         .edit_review_comment("o", "r", 52, "x")
+        .await
+        .err()
+        .ok_or("403")?;
+    assert_capped(&err, 403);
+    Ok(())
+}
+
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "files under tests/ are separate integration-test crates built only by cargo test; a #[cfg(test)] module wrapper would add nothing"
+)]
+#[tokio::test]
+async fn dismiss_review_uses_installation_tokens_and_caps_errors() -> TestResult {
+    let github = MockServer::start().await;
+    let responses: [(&str, u16); 2] = [("installation-token", 200), ("ghs_installation", 403)];
+    for (token, status) in responses {
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/pulls/7/reviews/42/dismissals"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .and(body_json(json!({"message": "fixed"})))
+            .respond_with(ResponseTemplate::new(status).set_body_string("e".repeat(5000)))
+            .expect(1)
+            .mount(&github)
+            .await;
+    }
+    installation_host(&github)?
+        .dismiss_review("o", "r", 7, 42, "fixed")
+        .await?;
+    let err = app_host(&github)
+        .await?
+        .dismiss_review("o", "r", 7, 42, "fixed")
         .await
         .err()
         .ok_or("403")?;

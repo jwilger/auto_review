@@ -19,6 +19,7 @@ pub mod heal;
 pub mod host;
 pub mod ignored;
 pub mod mapping;
+pub mod outstanding;
 pub mod override_marker;
 pub mod pipeline;
 pub mod rag_context;

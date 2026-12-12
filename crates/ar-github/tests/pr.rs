@@ -1244,3 +1244,35 @@ async fn create_review_folds_unanchorable_inline_comments_into_body_on_422() -> 
     assert_eq!(created.id, 101);
     Ok(())
 }
+
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
+#[expect(
+    clippy::default_numeric_fallback,
+    reason = "mock JSON ids are untyped wire values"
+)]
+#[tokio::test]
+async fn capped_review_listing_cannot_authorize_dismissal() -> TestResult {
+    let github = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/pulls/7/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+            serde_json::json!({"id":1,"user":{"login":"bot"},"state":"CHANGES_REQUESTED"});
+            100
+        ]))
+        .mount(&github)
+        .await;
+    let client = Client::new(&github.uri(), "app-jwt")?;
+    let installation_host = ar_github::InstallationReviewHost::new(client, "installation-token");
+    let host: &dyn ar_forge::ReviewHost = &installation_host;
+    if host.list_pull_reviews("owner", "repo", 7).await?.len() != 3000 {
+        return Err("expected best-effort read".into());
+    }
+    if host
+        .list_pull_reviews_for_update("owner", "repo", 7)
+        .await
+        .is_ok()
+    {
+        return Err("incomplete review list accepted".into());
+    }
+    Ok(())
+}

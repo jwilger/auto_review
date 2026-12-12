@@ -259,6 +259,28 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
     }
 
     #[inline]
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+    ) -> Result<(), ar_forge::HostError> {
+        self.client
+            .dismiss_review(
+                owner,
+                repo,
+                pr_number,
+                review_id,
+                message,
+                &self.installation_token,
+            )
+            .await
+            .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
     async fn edit_issue_comment(
         &self,
         owner: &str,
@@ -409,6 +431,16 @@ impl ar_forge::ReviewHost for InstallationReviewHost {
             .list_pull_reviews(owner, repo, pr_number, &self.installation_token)
             .await
             .map_err(|error| host_error(&error))
+    }
+
+    #[inline]
+    async fn list_pull_reviews_for_update(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        complete_review_inventory(self.list_pull_reviews(owner, repo, pr_number).await?)
     }
 
     #[inline]
@@ -866,6 +898,31 @@ impl Client {
         }
     }
 
+    /// Dismiss one review using the installation's permission.
+    async fn dismiss_review(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+        review_id: u64,
+        message: &str,
+        installation_token: &str,
+    ) -> Result<(), Error> {
+        #[derive(serde::Serialize)]
+        struct Dismiss<'text> {
+            message: &'text str,
+        }
+        let url = self.url(&format!(
+            "repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals"
+        ))?;
+        self.write_with_installation_token(
+            self.http.put(url),
+            &Dismiss { message },
+            installation_token,
+        )
+        .await
+    }
+
     /// Replace the body of a top-level issue/PR comment. Callers must
     /// pass only ids of comments the bot authored (THREAT-MODEL.md T9).
     ///
@@ -885,8 +942,12 @@ impl Client {
         let url = self.url(&format!(
             "repos/{owner}/{repo}/issues/comments/{comment_id}"
         ))?;
-        self.patch_with_installation_token(url, &CreateIssueComment { body }, installation_token)
-            .await
+        self.write_with_installation_token(
+            self.http.patch(url),
+            &CreateIssueComment { body },
+            installation_token,
+        )
+        .await
     }
 
     /// Replace the body of an inline pull request review comment.
@@ -907,8 +968,12 @@ impl Client {
         installation_token: &str,
     ) -> Result<(), Error> {
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/comments/{comment_id}"))?;
-        self.patch_with_installation_token(url, &CreateIssueComment { body }, installation_token)
-            .await
+        self.write_with_installation_token(
+            self.http.patch(url),
+            &CreateIssueComment { body },
+            installation_token,
+        )
+        .await
     }
 
     /// The cached token for `key`, when it is not within
@@ -1590,37 +1655,6 @@ impl Client {
         Self::build(base_url, app_auth)
     }
 
-    /// `PATCH` `url` with a JSON body and the installation token, discarding
-    /// the response body.
-    async fn patch_with_installation_token<T>(
-        &self,
-        url: Url,
-        body: &T,
-        installation_token: &str,
-    ) -> Result<(), Error>
-    where
-        T: Serialize,
-    {
-        let auth_value = Self::installation_auth_header(installation_token)?;
-        let response = self
-            .http
-            .patch(url)
-            .header(AUTHORIZATION, auth_value)
-            .json(body)
-            .send()
-            .await?;
-        let status = response.status();
-        let response_body = response.text().await?;
-        if !status.is_success() {
-            return Err(Error::Api {
-                status: status.as_u16(),
-                body: cap_for_error(&response_body),
-            });
-        }
-
-        Ok(())
-    }
-
     /// Post a commit status on `sha`.
     ///
     /// # Errors
@@ -1716,8 +1750,8 @@ impl Client {
         installation_token: &str,
     ) -> Result<(), Error> {
         let url = self.url(&format!("repos/{owner}/{repo}/pulls/{pull_number}"))?;
-        self.patch_with_installation_token(
-            url,
+        self.write_with_installation_token(
+            self.http.patch(url),
             &UpdatePullRequest { title, body },
             installation_token,
         )
@@ -1739,6 +1773,35 @@ impl Client {
     #[inline]
     pub fn with_app_signer(base_url: &str, signer: GitHubAppJwt) -> Result<Self, Error> {
         Self::build(base_url, AppAuth::Signer(signer))
+    }
+
+    /// Send a request with a JSON body and the installation token, discarding
+    /// the response body.
+    async fn write_with_installation_token<T>(
+        &self,
+        request: reqwest::RequestBuilder,
+        body: &T,
+        installation_token: &str,
+    ) -> Result<(), Error>
+    where
+        T: Serialize,
+    {
+        let auth_value = Self::installation_auth_header(installation_token)?;
+        let response = request
+            .header(AUTHORIZATION, auth_value)
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status();
+        let response_body = response.text().await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                body: cap_for_error(&response_body),
+            });
+        }
+
+        Ok(())
     }
 }
 
@@ -2066,6 +2129,18 @@ fn cap_for_error(body: &str) -> String {
     }
     let kept = body.get(..cut).unwrap_or_default();
     format!("{kept}...[truncated]")
+}
+
+/// A full last page can hide a newer review. Refuse updates on that basis.
+fn complete_review_inventory(
+    reviews: Vec<ar_forge::PullReviewSummary>,
+) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+    if usize::try_from(MAX_LIST_PAGES).is_ok_and(|pages| reviews.len() < pages.saturating_mul(100))
+    {
+        Ok(reviews)
+    } else {
+        Err(ar_forge::HostError::new("incomplete GitHub review listing"))
+    }
 }
 
 /// Assemble a unified diff from `pulls/{n}/files` entries: a
