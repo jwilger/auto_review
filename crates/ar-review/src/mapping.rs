@@ -94,6 +94,8 @@ impl<'review> Posting<'review> {
 pub struct PostedFinding {
     /// Model classification.
     pub category: ar_prompts::FindingCategory,
+    /// Host comment identifier when readback matched this finding.
+    pub comment_id: Option<u64>,
     /// Versioned code fingerprint.
     pub fp_anchor: String,
     /// Versioned description fingerprint.
@@ -197,6 +199,7 @@ fn stamp(
     comment.body.push_str(&marker);
     PostedFinding {
         category: finding.category,
+        comment_id: None,
         fp_anchor: anchor,
         fp_text: text,
         id,

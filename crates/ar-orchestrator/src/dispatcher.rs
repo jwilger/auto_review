@@ -1913,6 +1913,14 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         }
     }
 
+    #[derive(Clone, Copy, Default)]
+    enum Readback {
+        Folded,
+        Shuffled,
+        #[default]
+        Unavailable,
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum StaleRequest {
         ChangedHead,
@@ -1959,6 +1967,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         pr_fetches: Mutex<usize>,
         pr_head_sha: Mutex<Option<String>>,
         pr_snapshot_override: Mutex<Option<ar_forge::PullRequestSummary>>,
+        readback: Readback,
         reject_review: bool,
         resolved_threads: Mutex<Vec<String>>,
         review_published: Notify,
@@ -2233,6 +2242,44 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 patch: None,
                 previous_filename: None,
             }])
+        }
+
+        async fn list_inline_review_comments(
+            &self,
+            _owner: &str,
+            _repo: &str,
+            _pr_number: u64,
+        ) -> Result<Vec<ar_forge::InlineReviewComment>, ar_forge::HostError> {
+            match self.readback {
+                Readback::Unavailable => Err(ar_forge::HostError::new("listing failed")),
+                Readback::Folded => Ok(Vec::new()),
+                Readback::Shuffled => {
+                    let requests = self.review_requests.lock().unwrap();
+                    let comments = &requests[0].3.comments;
+                    assert_eq!(comments.len(), 3);
+                    let comment =
+                        |id, author: &str, review_id, index: usize| ar_forge::InlineReviewComment {
+                            id,
+                            author: author.to_owned(),
+                            body: format!("{}\n", comments[index].body),
+                            in_reply_to: None,
+                            line: None,
+                            line_end: None,
+                            path: "src/lib.rs".to_owned(),
+                            resolved: None,
+                            review_id: Some(review_id),
+                            side: None,
+                        };
+                    Ok(vec![
+                        comment(11, "alice", 1, 0),
+                        comment(12, "review-bot", 2, 0),
+                        comment(13, "review-bot", 1, 1),
+                        comment(14, "review-bot", 1, 0),
+                        comment(15, "review-bot", 2, 2),
+                        comment(16, "alice", 1, 2),
+                    ])
+                }
+            }
         }
 
         async fn list_pr_review_comments(
@@ -4525,6 +4572,52 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             ]
         );
     }
+    #[tokio::test]
+    async fn dispatcher_binds_inline_comments_only_for_the_published_bot_review() {
+        let (pr, _) = pr_repo_with_pushes(
+            &[],
+            &[&[("src/lib.rs", "fn a() {}\nfn b() {}\nfn c() {}\n")]],
+            &[],
+        );
+        for readback in [Readback::Unavailable, Readback::Folded, Readback::Shuffled] {
+            let mut host = RecordingReviewHost::default()
+                .with_head_clone_url(&pr.url)
+                .with_pr_base_sha(&pr.base_sha)
+                .with_pr_head_sha(&pr.head_sha);
+            host.readback = readback;
+            let llm = router_with(Arc::new(CannedProvider::new(vec![
+                r#"{
+                "summary":"Three blockers",
+                "findings":[
+                    {"path":"src/lib.rs","line_start":1,"severity":"error","message":"Missing a"},
+                    {"path":"src/lib.rs","line_start":2,"severity":"error","message":"Missing b"},
+                    {"path":"src/lib.rs","line_start":3,"severity":"error","message":"Missing c"}
+                ]
+            }"#,
+            ])));
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("findings.db");
+            let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+            InlineDispatcher::new_with_host(Arc::new(host), Arc::new(llm))
+                .with_findings(Arc::new(store))
+                .dispatch(job_at(&pr.head_sha))
+                .await;
+            let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                .await
+                .unwrap();
+            let ids: Vec<Option<i64>> = sqlx::query_scalar(
+                "SELECT comment_id FROM review_findings WHERE review_id=1 ORDER BY line_start",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            match readback {
+                Readback::Unavailable | Readback::Folded => assert_eq!(ids, [None; 3]),
+                Readback::Shuffled => assert_eq!(ids, [Some(14), Some(13), None]),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn failed_reviews_leave_no_runs_and_store_errors_preserve_success() {
         let tmp = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 //! Translate the published review into storage inputs.
 use crate::ReviewJob;
-use ar_index::findings::{Finding, FindingPr, FindingStore, ReviewRun};
+use ar_index::findings::{Finding, FindingKey, FindingPr, FindingStore, ReviewRun};
 use ar_review::{ReviewOutcome, ReviewSeverity};
 use std::time::SystemTime;
 
@@ -56,5 +56,18 @@ pub async fn record(
         .collect();
     if let Err(err) = store.record_findings(&run, &posted).await {
         tracing::warn!(error = %err, provider, review_id = run.review_id, "failed to record review findings");
+        return;
+    }
+    for item in &outcome.posted {
+        let Some(comment_id) = item.comment_id else {
+            continue;
+        };
+        let key = FindingKey {
+            finding_id: item.id.clone(),
+            review_id: run.review_id,
+        };
+        if let Err(err) = store.set_comment_id(&key, comment_id).await {
+            tracing::warn!(error = %err, provider, review_id = run.review_id, comment_id, "failed to bind finding comment");
+        }
     }
 }

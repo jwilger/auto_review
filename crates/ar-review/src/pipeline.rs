@@ -1162,7 +1162,7 @@ pub async fn review_pull_request_with_workspace(
         &mut req,
     )
     .await;
-    let (body, findings) = render_body(&output, &req.body, mapped);
+    let (body, mut findings) = render_body(&output, &req.body, mapped);
     req.body = body;
     let estimated_total_cost_usd = append_cost_footer_if_enabled(&mut req.body, &usage);
     if let Some(validation) = metadata_blocker {
@@ -1173,6 +1173,7 @@ pub async fn review_pull_request_with_workspace(
         .host
         .create_review(args.owner, args.repo, args.pr_number, &req)
         .await?;
+    bind_comment_ids(&args, &bot_login, created.id, &mut findings.posted).await;
     strip_override_marker_after_clean_review(&args, &req.event).await;
 
     Ok(review_outcome(
@@ -1181,6 +1182,44 @@ pub async fn review_pull_request_with_workspace(
         verifier_dropped,
         estimated_total_cost_usd,
     ))
+}
+
+/// Readback is best effort. A host may fold all inline comments into the review body.
+async fn bind_comment_ids(
+    args: &ReviewArgs<'_>,
+    bot_login: &str,
+    review_id: u64,
+    posted: &mut [PostedFinding],
+) {
+    let bot = bot_login.trim();
+    if posted.is_empty() || bot.is_empty() {
+        return;
+    }
+    let comments = match args
+        .host
+        .list_inline_review_comments(args.owner, args.repo, args.pr_number)
+        .await
+    {
+        Ok(comments) => comments,
+        Err(err) => {
+            tracing::warn!(error = %err, review_id, "failed to list posted inline comments");
+            return;
+        }
+    };
+    for comment in comments {
+        if comment.review_id != Some(review_id) || !comment.author.eq_ignore_ascii_case(bot) {
+            continue;
+        }
+        // The generated marker follows any marker-like text quoted in the finding.
+        let Some((_, suffix)) = comment.body.rsplit_once("auto-review:finding v1 id=") else {
+            continue;
+        };
+        if let Some(id) = suffix.split_ascii_whitespace().next() {
+            if let Some(item) = posted.iter_mut().find(|item| item.id == id) {
+                item.comment_id = Some(comment.id);
+            }
+        }
+    }
 }
 
 /// Carry the submitted review counts and usage to the orchestrator.
