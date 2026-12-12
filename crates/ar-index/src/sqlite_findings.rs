@@ -153,7 +153,28 @@ impl<T: Database> FindingStore for T {
         head: &str,
         state: &str,
     ) -> Result<Vec<StoredFinding>, sqlx::Error> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        // A delayed unmerged close cannot undo a merge. Restore its observation
+        // for every sibling, even when a legacy evaluation only wrote one row.
+        let merged_head: Option<String> = if state == "closed" {
+            sqlx::query_scalar(
+                "SELECT CASE WHEN observed_state='merged' THEN observed_head ELSE final_head_sha END
+                 FROM review_findings WHERE provider=? AND owner=? AND repo=? AND pr_number=?
+                 AND (observed_state='merged' OR pr_state_at_eval='merged')
+                 ORDER BY (observed_state IS 'merged') DESC, outcome_at DESC LIMIT 1",
+            )
+            .bind(&pr.provider)
+            .bind(&pr.owner)
+            .bind(&pr.repo)
+            .bind(sql_id(pr.pr_number)?)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let (current_head, current_state) = merged_head
+            .as_deref()
+            .map_or((head, state), |sha| (sha, "merged"));
         // Keep one observation per retained finding. Do not change the
         // recorded state of an older head until its replacement commits.
         sqlx::query(
@@ -164,18 +185,18 @@ impl<T: Database> FindingStore for T {
              AND (observed_head IS NOT ? OR observed_state IS NOT ?
                   OR (final_head_sha=? AND pr_state_at_eval IS NOT ?))",
         )
-        .bind(head)
-        .bind(state)
-        .bind(head)
-        .bind(state)
+        .bind(current_head)
+        .bind(current_state)
+        .bind(current_head)
+        .bind(current_state)
         .bind(&pr.provider)
         .bind(&pr.owner)
         .bind(&pr.repo)
         .bind(sql_id(pr.pr_number)?)
-        .bind(head)
-        .bind(state)
-        .bind(head)
-        .bind(state)
+        .bind(current_head)
+        .bind(current_state)
+        .bind(current_head)
+        .bind(current_state)
         .execute(&mut *tx)
         .await?;
         let rows = sqlx::query_as(

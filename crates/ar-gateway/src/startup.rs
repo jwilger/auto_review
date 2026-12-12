@@ -12,6 +12,7 @@ use crate::{
 use alloc::{fmt, sync::Arc};
 use anyhow::{Context as _, Result};
 use ar_forgejo::Client as ForgejoClient;
+use ar_index::findings::FindingPr;
 use ar_index::{
     InMemoryLearningsStore, InMemoryVectorStore, LearningsStore, SqliteLearningsStore,
     SqliteVectorStore, VectorStore,
@@ -21,6 +22,7 @@ use ar_orchestrator::outcomes::OutcomeJudge;
 use ar_orchestrator::review_history::{InMemoryReviewHistory, ReviewHistory};
 use ar_orchestrator::sqlite_history::SqliteReviewHistory;
 use ar_orchestrator::{NoOpDispatcher, SpawningDispatcher};
+use core::future::Future;
 use core::{
     result::Result as StdResult,
     str::FromStr,
@@ -44,7 +46,7 @@ use tokio::{
     process::Command as AsyncCommand,
     signal,
     sync::{Mutex, OnceCell},
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 /// The default API root for GitHub App requests.
@@ -1953,24 +1955,26 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
                 Arc::<ar_github::AppReviewHost>::clone(&deps.host)
             });
         let outcome_router = Arc::clone(&llm_router);
-        let (tx, mut rx) = mpsc::channel(OUTCOME_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::channel(OUTCOME_QUEUE_CAPACITY);
         state.configure_outcomes(parse_env("AR_OUTCOME_EVALUATION"), tx);
         if state.outcomes.is_some() {
             tokio::spawn(async move {
-                while let Some((key, head, status)) = rx.recv().await {
+                let (gh, fj, store, router_ref) = (&github, &forgejo, &findings, &outcome_router);
+                run_outcomes(rx, |key, head, status| async move {
                     let selected = match key.provider.as_str() {
-                        "github" => github.as_deref(),
-                        "forgejo" => forgejo.as_deref(),
+                        "github" => gh.as_deref(),
+                        "forgejo" => fj.as_deref(),
                         _ => None,
                     };
-                    let Some(host) = selected else { continue };
-                    if let Err(error) = outcome_judge(&outcome_router)
-                        .evaluate_pr_outcomes(host, findings.as_ref(), &key, &head, status)
+                    let Some(host) = selected else { return };
+                    if let Err(error) = outcome_judge(router_ref)
+                        .evaluate_pr_outcomes(host, store.as_ref(), &key, &head, status)
                         .await
                     {
                         tracing::warn!(?key, %error, "PR outcome evaluation failed");
                     }
-                }
+                })
+                .await;
             });
         }
     }
@@ -2320,6 +2324,24 @@ pub async fn outcome_backfill() -> Result<(ar_index::SqliteFindingStore, LlmRout
     Ok((ar_index::SqliteFindingStore::open(&path).await?, llm))
 }
 
+/// Drain signed close deliveries one at a time across both hosts.
+async fn run_outcomes<F>(
+    mut rx: mpsc::Receiver<(FindingPr, String, &'static str)>,
+    mut evaluate: impl FnMut(FindingPr, String, &'static str) -> F,
+) where
+    F: Future<Output = ()>,
+{
+    while let Some((key, head, status)) = rx.recv().await {
+        let pr = format!("{key:?}");
+        if timeout(Duration::from_secs(300), evaluate(key, head, status))
+            .await
+            .is_err()
+        {
+            tracing::warn!(%pr, "PR outcome evaluation timed out after five minutes");
+        }
+    }
+}
+
 /// Build the bounded evaluator for close events and backfills.
 #[inline]
 #[must_use = "the judge must be invoked to evaluate a pull request"]
@@ -2338,6 +2360,7 @@ pub fn outcome_judge(llm: &LlmRouter) -> OutcomeJudge<'_> {
 mod tests {
 
     use super::*;
+
     use alloc::sync::Arc;
     use core::cell::{Cell, RefCell};
     use std::sync::Mutex;
@@ -2553,6 +2576,34 @@ mod tests {
             .iter()
             .filter_map(|event| event.field("message").map(str::to_owned))
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the test queue has room for both requests"
+    )]
+    async fn stalled_outcome_does_not_block_the_next_provider() {
+        let (tx, rx) = mpsc::channel(2);
+        for provider in ["github", "forgejo"] {
+            let key = FindingPr {
+                provider: provider.to_owned(),
+                owner: "o".into(),
+                repo: "r".into(),
+                pr_number: 1,
+            };
+            tx.try_send((key, "deadbeef".into(), "merged")).unwrap();
+        }
+        drop(tx);
+        let completed = &RefCell::new(Vec::new());
+        let worker = run_outcomes(rx, |key, _, _| async move {
+            if key.provider == "github" {
+                sleep(Duration::from_secs(600)).await;
+            }
+            completed.borrow_mut().push(key.provider);
+        });
+        timeout(Duration::from_secs(301), worker).await.unwrap();
+        assert_eq!(completed.borrow().as_slice(), ["forgejo"]);
     }
 
     #[tokio::test]

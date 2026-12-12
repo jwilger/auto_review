@@ -245,7 +245,8 @@ of that provider's retained findings. The judge compares posted heads with
 the payload's merged flag is true and `closed` otherwise. The task shares
 the gateway's host, findings store and model router. One worker handles
 both providers with up to 128 pending evaluations. A full or unavailable
-queue logs a warning for manual backfill and still returns 202. Pending
+queue logs a warning for manual backfill and still returns 202. The worker
+cancels an evaluation after five minutes and continues with the next. Pending
 work does not survive a gateway restart. The worker never dispatches
 a review. See [ADR-0032](./ADR-0032-webhook-follow-ups.md) and
 [CLI backfill](./CLI.md#backfill-finding-outcomes).

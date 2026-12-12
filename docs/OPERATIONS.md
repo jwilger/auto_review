@@ -537,8 +537,14 @@ number of CPU cores, raise if LLM I/O dominates).
 outcome evaluator (default 50 per PR, zero disables judgment). Remaining
 touched findings get an unknown outcome. A reservation counts against the
 PR until its finding expires, even when feedback supersedes the result
-or the process exits before the provider responds. Automatic close-event evaluation
-is pending integration.
+or the process exits before the provider responds. No slots are reserved
+when the Cheap model is disabled.
+
+Automatic evaluation runs by default on signed PR close events from both
+hosts. Set `AR_OUTCOME_EVALUATION=0` to disable it. The gateway logs a
+warning if its shared queue fills or an evaluation exceeds five minutes.
+Use [manual backfill](./CLI.md#backfill-finding-outcomes) for missed work.
+A timeout leaves earlier writes and reserved judgment slots intact.
 
 `AR_LLM_MAX_INFLIGHT` caps simultaneous LLM provider calls
 (`complete` and `embed`, across all tiers) for the whole process.
