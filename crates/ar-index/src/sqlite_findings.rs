@@ -150,10 +150,10 @@ impl<T: Database> FindingStore for T {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO finding_feedback(provider,finding_id,review_id,verb,actor_login,
-              actor_is_author,source_comment_id,reason,created_at)
-             SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
-             WHERE finding_id=? AND review_id=?
-             ON CONFLICT(finding_id,review_id,actor_login,verb) DO NOTHING",
+            actor_is_author,source_comment_id,reason,created_at)
+            SELECT provider,finding_id,review_id,?,?,?,?,?,? FROM review_findings
+            WHERE finding_id=? AND review_id=?
+            ON CONFLICT(finding_id,review_id,actor_login,verb) DO NOTHING",
         )
         .bind(feedback.verb)
         .bind(&feedback.actor_login)
@@ -178,47 +178,49 @@ impl<T: Database> FindingStore for T {
         sqlx::query(
             "INSERT INTO review_runs(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
             incremental,findings_posted,errors,warnings,notes,verifier_dropped,cost_usd)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
- )
-.bind(&run.pr.provider)
-.bind(&run.pr.owner)
-.bind(&run.pr.repo)
-.bind(sql_id(run.pr.pr_number)?)
-.bind(sql_id(run.review_id)?)
-.bind(&run.head_sha)
-.bind(run.posted_at)
-.bind(run.incremental)
-.bind(run.findings_posted)
-.bind(run.errors)
-.bind(run.warnings)
-.bind(run.notes)
-.bind(run.verifier_dropped)
-.bind(run.cost_usd)
-.execute(&mut *tx).await?;
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,owner,repo,pr_number,review_id) DO NOTHING",
+        )
+        .bind(&run.pr.provider)
+        .bind(&run.pr.owner)
+        .bind(&run.pr.repo)
+        .bind(sql_id(run.pr.pr_number)?)
+        .bind(sql_id(run.review_id)?)
+        .bind(&run.head_sha)
+        .bind(run.posted_at)
+        .bind(run.incremental)
+        .bind(run.findings_posted)
+        .bind(run.errors)
+        .bind(run.warnings)
+        .bind(run.notes)
+        .bind(run.verifier_dropped)
+        .bind(run.cost_usd)
+        .execute(&mut *tx)
+        .await?;
         for finding in findings {
             sqlx::query(
-            "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
-               finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(finding_id,review_id) DO NOTHING",
- )
-.bind(&run.pr.provider)
-.bind(&run.pr.owner)
-.bind(&run.pr.repo)
-.bind(sql_id(run.pr.pr_number)?)
-.bind(sql_id(run.review_id)?)
-.bind(&run.head_sha)
-.bind(run.posted_at)
-.bind(&finding.finding_id)
-.bind(&finding.fp_anchor)
-.bind(&finding.fp_text)
-.bind(&finding.path)
-.bind(finding.line_start)
-.bind(finding.line_end)
-.bind(&finding.severity)
-.bind(&finding.category)
-.bind(&finding.title)
-.bind(&finding.message_excerpt)
-.execute(&mut *tx).await?;
+                "INSERT INTO review_findings(provider,owner,repo,pr_number,review_id,head_sha,posted_at,
+                finding_id,fp_anchor,fp_text,path,line_start,line_end,severity,category,title,message_excerpt)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(finding_id,review_id) DO NOTHING",
+            )
+            .bind(&run.pr.provider)
+            .bind(&run.pr.owner)
+            .bind(&run.pr.repo)
+            .bind(sql_id(run.pr.pr_number)?)
+            .bind(sql_id(run.review_id)?)
+            .bind(&run.head_sha)
+            .bind(run.posted_at)
+            .bind(&finding.finding_id)
+            .bind(&finding.fp_anchor)
+            .bind(&finding.fp_text)
+            .bind(&finding.path)
+            .bind(finding.line_start)
+            .bind(finding.line_end)
+            .bind(&finding.severity)
+            .bind(&finding.category)
+            .bind(&finding.title)
+            .bind(&finding.message_excerpt)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await
     }
@@ -241,19 +243,20 @@ impl<T: Database> FindingStore for T {
         evaluation: &Evaluation,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
- "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
-          final_head_sha=?, pr_state_at_eval=?
-             WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'",
- )
-.bind(evaluation.outcome)
-.bind(evaluation.outcome_source)
-.bind(evaluation.outcome_at)
-.bind(&evaluation.outcome_reason)
-.bind(&evaluation.final_head_sha)
-.bind(&evaluation.pr_state_at_eval)
-.bind(&key.finding_id)
-.bind(sql_id(key.review_id)?)
-.execute(self.pool()).await?;
+            "UPDATE review_findings SET outcome=?, outcome_source=?, outcome_at=?, outcome_reason=?,
+            final_head_sha=?, pr_state_at_eval=?
+            WHERE finding_id=? AND review_id=? AND outcome_source IS NOT 'feedback'",
+        )
+        .bind(evaluation.outcome)
+        .bind(evaluation.outcome_source)
+        .bind(evaluation.outcome_at)
+        .bind(&evaluation.outcome_reason)
+        .bind(&evaluation.final_head_sha)
+        .bind(&evaluation.pr_state_at_eval)
+        .bind(&key.finding_id)
+        .bind(sql_id(key.review_id)?)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 }

@@ -105,6 +105,7 @@ const INNER_GATEWAY_ENV_ALLOWLIST: &[&str] = &[
     "AR_CI_REVIEW_TOKEN",
     "AR_LEARNINGS_DB",
     "AR_HISTORY_DB",
+    "AR_FINDINGS_DB",
     "AR_VECTOR_DB",
     "AR_DEDUP_DB",
     "AR_DEDUP_CAPACITY",
@@ -1598,24 +1599,41 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
         env::var("AR_HISTORY_DB").ok().as_deref(),
         &default_state_path("history.db"),
     );
-    let (history, history_info): (Arc<dyn ReviewHistory>, _) = match history_backing {
-        DbBacking::Sqlite(path) => {
-            ensure_parent_dir(&path).with_context(|| {
-                format!("create parent dir for history db at {}", path.display())
-            })?;
-            let store = SqliteReviewHistory::open(&path)
-                .await
-                .with_context(|| format!("open history db at {}", path.display()))?;
-            tracing::info!(path = %path.display(), "review history: SQLite (persistent)");
-            (Arc::new(store), format!("sqlite:{}", path.display()))
-        }
-        DbBacking::InMemory => {
-            tracing::info!("review history: in-memory (AR_HISTORY_DB=:memory: opt-out)");
-            (
-                Arc::new(InMemoryReviewHistory::new()),
-                "in-memory".to_owned(),
+    let (history, history_info, history_path): (Arc<dyn ReviewHistory>, _, _) =
+        match history_backing {
+            DbBacking::Sqlite(path) => {
+                ensure_parent_dir(&path).with_context(|| {
+                    format!("create parent dir for history db at {}", path.display())
+                })?;
+                let store = SqliteReviewHistory::open(&path)
+                    .await
+                    .with_context(|| format!("open history db at {}", path.display()))?;
+                tracing::info!(path = %path.display(), "review history: SQLite (persistent)");
+                (Arc::new(store), format!("sqlite:{}", path.display()), path)
+            }
+            DbBacking::InMemory => {
+                tracing::info!("review history: in-memory (AR_HISTORY_DB=:memory: opt-out)");
+                (
+                    Arc::new(InMemoryReviewHistory::new()),
+                    "in-memory".to_owned(),
+                    PathBuf::from(":memory:"),
+                )
+            }
+        };
+
+    let findings: Arc<dyn ar_index::FindingStore> = match ar_index::resolve_findings_path(
+        &history_path,
+        env::var("AR_FINDINGS_DB").ok().as_deref(),
+    ) {
+        Some(path) => {
+            ensure_parent_dir(&path)?;
+            Arc::new(
+                ar_index::SqliteFindingStore::open(&path)
+                    .await
+                    .with_context(|| format!("open findings db at {}", path.display()))?,
             )
         }
+        None => Arc::new(ar_index::InMemoryFindingStore::new().await?),
     };
 
     // Shared symbol-embedding store. Persistent SQLite by default
@@ -1730,6 +1748,7 @@ pub async fn run_from_env(options: StartupOptions) -> Result<()> {
     let with_shared_review_state = |builder: SpawningDispatcher| {
         let configured_builder = builder
             .with_finding_feedback_hint(feedback_hint)
+            .with_findings(Arc::clone(&findings))
             .with_history(Arc::clone(&history))
             .with_learnings(Arc::clone(&learnings))
             .with_vector_store(Arc::clone(&vector_store))
