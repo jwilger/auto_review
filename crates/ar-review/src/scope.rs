@@ -77,7 +77,7 @@ pub fn file_edits<'line>(
     section: &'line str,
     visit: impl FnMut(FindingSide, u32, &'line str),
 ) -> FileEdits {
-    walk_edits(section, visit, |_| {})
+    walk_edits(section, visit, |_, _| {})
 }
 
 /// Report removals and pure insertions in preimage coordinates. Added lines in
@@ -85,7 +85,7 @@ pub fn file_edits<'line>(
 pub fn walk_edits<'line>(
     section: &'line str,
     mut visit: impl FnMut(FindingSide, u32, &'line str),
-    mut old_edit: impl FnMut(u32),
+    mut old_edit: impl FnMut(u32, u32),
 ) -> FileEdits {
     let mut edits = FileEdits {
         file_delta: has_file_delta(section),
@@ -117,14 +117,14 @@ pub fn walk_edits<'line>(
         match line.as_bytes().first().copied() {
             Some(b'+') => {
                 if !replacing {
-                    old_edit(*old);
+                    old_edit(*old, *new);
                 }
                 edits.added.push(*new);
                 *new = new.saturating_add(1);
             }
             Some(b'-') => {
                 replacing = true;
-                old_edit(*old);
+                old_edit(*old, *new);
                 edits.deleted.push(*old);
                 *old = old.saturating_add(1);
             }
@@ -140,4 +140,33 @@ pub fn walk_edits<'line>(
     edits.added.sort_unstable();
     edits.deleted.sort_unstable();
     edits
+}
+
+/// A deletion is posted on the old side of the review patch. Anchor its
+/// stored range at the gap on the reviewed head for future comparisons.
+pub fn posted_range(diff: &str, finding: &ReviewFinding) -> (u32, Option<u32>) {
+    let start = finding.line_start;
+    let mut posted = start;
+    if finding.side == FindingSide::Old {
+        if let Some(section) = split_diff_sections(diff)
+            .into_iter()
+            .find(|section| extract_diff_path(section).as_deref() == Some(finding.path.as_str()))
+        {
+            walk_edits(
+                section,
+                |_, _, _| {},
+                |old, new| {
+                    if old == start {
+                        posted = new;
+                    }
+                },
+            );
+        }
+    }
+    (
+        posted,
+        finding
+            .line_end
+            .map(|end| posted.saturating_add(end.saturating_sub(start))),
+    )
 }

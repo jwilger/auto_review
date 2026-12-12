@@ -45,7 +45,7 @@ impl FileHunks {
         walk_edits(
             section,
             |_, _, _| {},
-            |line| {
+            |line, _| {
                 file.edits.insert(line);
             },
         );
@@ -55,20 +55,29 @@ impl FileHunks {
 
 /// Index a Git compare diff once by posted path. A copy leaves its source
 /// intact. A rename moves the anchor even if its text is unchanged.
+/// An empty comparison is valid, but an unusable body or an unreadable
+/// file header cannot establish that the posted files were untouched.
 #[inline]
 #[must_use = "the index carries the preimage coordinates"]
-pub fn compare_files(diff: &str) -> HashMap<String, FileHunks> {
-    split_diff_sections(diff)
-        .into_iter()
-        .filter_map(|section| {
-            let headers = section.lines().take_while(|line| !line.starts_with("@@ "));
-            let path = headers
-                .filter_map(|line| line.strip_prefix("rename from "))
-                .find_map(|path| decode_path(path, ""))
-                .or_else(|| extract_diff_path(section))?;
-            Some((path.into_owned(), FileHunks::parse(section)))
-        })
-        .collect()
+pub fn compare_files(diff: &str) -> Option<HashMap<String, FileHunks>> {
+    if !diff.is_empty() && !diff.starts_with("diff --git ") {
+        return None;
+    }
+    let mut files = HashMap::<String, FileHunks>::new();
+    for section in split_diff_sections(diff) {
+        let mut headers = section.lines().take_while(|line| !line.starts_with("@@ "));
+        let path = headers
+            .find_map(|line| line.strip_prefix("rename from "))
+            .and_then(|path| decode_path(path, ""))
+            .or_else(|| extract_diff_path(section))?;
+        // Git can delete or rename a file and add another at its old path.
+        let file = files.entry(path.into_owned()).or_default();
+        let change = FileHunks::parse(section);
+        if file.whole_file.is_none() || change.whole_file == Some(Region::FileDeleted) {
+            *file = change;
+        }
+    }
+    Some(files)
 }
 
 /// Test an inclusive posted range with saturating context. A zero line

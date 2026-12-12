@@ -61,8 +61,8 @@ pub async fn evaluate_pr_outcomes(
         } else {
             host.get_compare_diff(&key.owner, &key.repo, &posted, final_head_sha)
                 .await
-                .map(|diff| compare_files(&diff))
                 .ok()
+                .and_then(|diff| compare_files(&diff))
         };
         for row in rows {
             let outcome = classify(files.as_ref(), &row);

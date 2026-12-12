@@ -4577,6 +4577,48 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         );
     }
     #[tokio::test]
+    async fn dispatcher_records_deletion_at_its_posted_head_position() {
+        let pr = pr_repo_with(
+            &[(
+                "src/lib.rs",
+                "fn write() {\n    check_capacity();\n    store();\n}\n",
+            )],
+            &[(
+                "src/lib.rs",
+                "// a\n// b\n// c\n// d\nfn write() {\n    store();\n}\n",
+            )],
+            &[],
+        );
+        let recording = RecordingReviewHost::default()
+            .with_head_clone_url(&pr.url)
+            .with_pr_base_sha(&pr.base_sha)
+            .with_pr_head_sha(&pr.head_sha);
+        let provider = Arc::new(CannedProvider::new(vec![
+            r#"{"summary":"Guard removed","findings":[{"path":"src/lib.rs","line_start":2,"side":"old","severity":"error","message":"Keep the capacity check before storing."}]}"#,
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("findings.db");
+        let store = ar_index::SqliteFindingStore::open(&path).await.unwrap();
+        let host = Arc::new(recording);
+        let dispatcher = InlineDispatcher::new_with_host(
+            Arc::<RecordingReviewHost>::clone(&host),
+            Arc::new(router_with(provider)),
+        )
+        .with_findings(Arc::new(store));
+        dispatcher.dispatch(job_at(&pr.head_sha)).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let line: i64 = sqlx::query_scalar("SELECT line_start FROM review_findings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let reviews = host.review_requests.lock().unwrap();
+        assert_eq!(reviews[0].3.comments[0].old_position, Some(2));
+        assert_eq!(line, 6);
+    }
+
+    #[tokio::test]
     async fn dispatcher_binds_inline_comments_only_for_the_published_bot_review() {
         use tokio::time::timeout;
 

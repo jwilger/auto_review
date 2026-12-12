@@ -4,6 +4,7 @@ use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy, MergeRecommenda
 use crate::diff::{anchor_text, char_boundary_prefix};
 use crate::fingerprint::{finding_id, fp_anchor, fp_text, occurrence_id};
 use crate::outstanding::FAILED_METADATA;
+use crate::scope::posted_range;
 use crate::threads::{stamp_comparison, ThreadStatus};
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
 use ar_prompts::{FindingCategory, FindingSide, ReviewFinding, ReviewOutput, ReviewSeverity};
@@ -197,14 +198,15 @@ fn stamp(
     }
     let marker = format!("\n\n<!-- auto-review:finding v1 id={id} a={anchor} t={text} -->");
     comment.body.push_str(&marker);
+    let (line_start, line_end) = posted_range(posting.diff, finding);
     PostedFinding {
         category: finding.category,
         comment_id: None,
         fp_anchor: anchor,
         fp_text: text,
         id,
-        line_end: finding.line_end,
-        line_start: finding.line_start,
+        line_end,
+        line_start,
         message_excerpt: finding.message.chars().take(280).collect(),
         path: finding.path.clone(),
         severity: finding.severity,

@@ -1,7 +1,10 @@
 //! Evaluate posted findings against the host compare API.
 #![cfg(test)]
 use ar_github::{Client, InstallationReviewHost};
-use ar_index::findings::{Feedback, FeedbackVerb, Finding, FindingKey, FindingPr, ReviewRun};
+use ar_index::findings::{
+    Evaluation, EvaluationSource, Feedback, FeedbackVerb, Finding, FindingKey, FindingPr,
+    ReviewRun, Verdict,
+};
 use ar_index::{FindingStore, InMemoryFindingStore};
 use ar_orchestrator::outcomes::evaluate_pr_outcomes;
 use core::error::Error;
@@ -65,7 +68,7 @@ async fn populate(store: &dyn FindingStore) -> Result<FindingPr, sqlx::Error> {
         .await?;
     run.findings_posted = 1;
     run.errors = 1;
-    for (id, head) in [(2, "first"), (3, "lost"), (4, "last")] {
+    for (id, head) in [(2, "first"), (3, "lost"), (4, "last"), (5, "invalid")] {
         run.review_id = id;
         run.head_sha = head.into();
         run.posted_at = id.cast_signed().saturating_add(10);
@@ -92,6 +95,10 @@ diff --git a/far b/far
 +new
 diff --git a/gone b/gone
 deleted file mode 100644
+diff --git a/gone b/gone
+new file mode 120000
+@@ -0,0 +1 @@
++target
 diff --git a/old b/new
 similarity index 100%
 rename from old
@@ -100,6 +107,10 @@ rename to new
     for (base, response) in [
         ("first", ResponseTemplate::new(200).set_body_string(diff)),
         ("lost", ResponseTemplate::new(404)),
+        (
+            "invalid",
+            ResponseTemplate::new(200).set_body_string("<html>Redirected</html>"),
+        ),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/repos/o/r/compare/{base}...last")))
@@ -120,6 +131,7 @@ rename to new
         "not_addressed",
         "unknown",
         "not_addressed",
+        "unknown",
     ];
     assert_eq!(rows.len(), expected.len());
     for (row, outcome) in rows.iter().zip(expected) {
@@ -134,16 +146,34 @@ rename to new
             assert!(row.outcome_at.is_some_and(|at| at > 11));
         }
     }
+    // Seed a distinct timestamp so even a same-second rewrite fails.
+    store
+        .set_outcome(
+            &FindingKey {
+                finding_id: "far".into(),
+                review_id: 4,
+            },
+            &Evaluation {
+                final_head_sha: "last".into(),
+                outcome: Verdict::NotAddressed,
+                outcome_at: 42,
+                outcome_reason: None,
+                outcome_source: EvaluationSource::Deterministic,
+                pr_state_at_eval: "merged".into(),
+            },
+        )
+        .await?;
+    let seeded = store.findings_for_pr(&pr).await?;
     evaluate_pr_outcomes(&host, &store, &pr, "last", "merged").await?;
     let again = store.findings_for_pr(&pr).await?;
-    assert_eq!(format!("{rows:?}"), format!("{again:?}"));
+    assert_eq!(format!("{seeded:?}"), format!("{again:?}"));
     assert_eq!(
         server
             .received_requests()
             .await
             .ok_or("missing requests")?
             .len(),
-        4
+        6
     );
     Ok(())
 }
