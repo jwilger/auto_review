@@ -98,10 +98,11 @@ fn latest_bot_review(
     let mut latest = reviews
         .into_iter()
         .filter(|candidate| candidate.user.login.eq_ignore_ascii_case(bot_login))
-        // A comment or draft does not withdraw a submitted decision.
+        // A comment, draft or review request does not withdraw a submitted decision.
         .max_by_key(|candidate| {
             let decision = !candidate.state.eq_ignore_ascii_case("COMMENT")
-                && !candidate.state.eq_ignore_ascii_case("PENDING");
+                && !candidate.state.eq_ignore_ascii_case("PENDING")
+                && !candidate.state.eq_ignore_ascii_case("REQUEST_REVIEW");
             (decision, candidate.id)
         });
     if let Some(review) = latest.as_mut().filter(|review| review.dismissed) {
@@ -254,6 +255,7 @@ mod tests {
         for status in [200, 403] {
             let (server, client) = fixture(json!([
               {"id":55,"user":{"login":"Bot"},"state":"COMMENT"},
+              {"id":56,"user":{"login":"Bot"},"state":"REQUEST_REVIEW"},
               {"id":99,"user":{"login":"alice"},"state":"REQUEST_CHANGES"},
               {"id":42,"user":{"login":"Bot"},"state":"REQUEST_CHANGES"},
               {"id":21,"user":{"login":"bot"},"state":"REQUEST_CHANGES"}
