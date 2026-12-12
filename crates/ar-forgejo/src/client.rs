@@ -1210,8 +1210,7 @@ impl ar_forge::ReviewHost for Client {
     ) -> Result<ar_forge::OutcomeDiff, ar_forge::HostError> {
         let diff = self
             .compare_range(owner, repo, &format!("{base}..{head}"))
-            .await
-            .map_err(|error| host_error(&error))?;
+            .await;
         let mut path_evidence = HashMap::new();
         if let (Some(before), Some(after)) = (
             self.blob_page(owner, repo, base).await,
@@ -1221,6 +1220,8 @@ impl ar_forge::ReviewHost for Client {
                 if let Some(current) = after.get(&path) {
                     let evidence = if current == &blob {
                         ar_forge::PathEvidence::Unchanged
+                    } else if (current.1 == "120000") != (blob.1 == "120000") {
+                        ar_forge::PathEvidence::WholeFile
                     } else {
                         ar_forge::PathEvidence::Changed
                     };
@@ -1228,8 +1229,10 @@ impl ar_forge::ReviewHost for Client {
                 }
             }
         }
+        // Tree evidence is independent of rendering. Without an inventory
+        // an unavailable patch cannot prove the absence of other changes.
         Ok(ar_forge::OutcomeDiff {
-            diff,
+            diff: diff.unwrap_or_default(),
             inventory: None,
             path_evidence,
         })

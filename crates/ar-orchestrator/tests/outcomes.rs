@@ -485,6 +485,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
         .mount(&server)
         .await;
     for (sha, changed, mode) in [
+        ("lost", "1", "100644"),
         ("partial", "2", "100755"),
         ("first", "1", "100644"),
         ("last", "2", "100755"),
@@ -498,6 +499,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
                     {"type":"blob","path":"binary","sha":"a".repeat(40),"mode":"100644"},
                     {"type":"blob","path":"far","sha":changed.repeat(40),"mode":"100644"},
                     {"type":"blob","path":"created","sha":changed.repeat(40),"mode":"100644"},
+                    {"type":"blob","path":"new","sha":"c".repeat(40),"mode":if sha == "last" {"120000"} else {"100644"}},
                     {"type":"blob","path":"gone","sha":"c".repeat(40),"mode":mode}
                 ]
             })))
@@ -529,6 +531,7 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
     assert_eq!(changed.outcome, "pending");
     for (name, expected) in [
         ("binary", "not_addressed"),
+        ("new", "pending"),
         ("gone", "unknown"),
         ("created", "pending"),
         ("old", "unknown"),
@@ -538,6 +541,13 @@ async fn forgejo_compares_trees() -> Result<(), Box<dyn Error>> {
             .find(|row| row.finding.path == name)
             .ok_or("unverified file")?;
         assert_eq!(row.outcome, expected, "{name}");
+    }
+    for row in rows.iter().filter(|row| row.head_sha == "lost") {
+        let expected = match row.finding.path.as_str() {
+            "created" | "new" => "pending",
+            _ => "unknown",
+        };
+        assert_eq!(row.outcome, expected, "missing diff {}", row.finding.path);
     }
     Ok(())
 }
