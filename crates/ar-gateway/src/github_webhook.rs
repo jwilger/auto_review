@@ -1277,7 +1277,11 @@ mod tests {
                     app_host(&server.uri()),
                     Arc::<RecordingDispatcher>::clone(&dispatcher),
                 ));
-                let (tx, mut rx) = mpsc::channel(1);
+                let (tx, mut rx) = mpsc::channel(2);
+                assert!(
+                    rx.capacity() > 1,
+                    "duplicate submissions must remain observable"
+                );
                 state.configure_outcomes(setting, tx);
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "action": action, "number": PR_NUMBER, "installation": {"id": INSTALLATION_ID},
