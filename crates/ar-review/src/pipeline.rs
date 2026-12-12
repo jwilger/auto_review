@@ -807,13 +807,21 @@ async fn full_review_diff(args: &ReviewArgs<'_>) -> Result<String, ReviewError> 
 /// Prior PR discussion rendered for the prompt; empty (with a warning)
 /// when the host cannot list it.
 async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u64>) {
-    let Ok(reviews) = args
+    let (reviews, complete) = match args
         .host
-        .list_pull_reviews(args.owner, args.repo, args.pr_number)
+        .list_pull_reviews_for_update(args.owner, args.repo, args.pr_number)
         .await
-    else {
-        tracing::warn!("prior reviews unavailable; skipping stale review dismissal");
-        return (String::new(), None);
+    {
+        Ok(reviews) => (reviews, true),
+        Err(error) => {
+            tracing::warn!(%error, "incomplete review history; skipping stale review dismissal");
+            let reviews = args
+                .host
+                .list_pull_reviews(args.owner, args.repo, args.pr_number)
+                .await
+                .unwrap_or_default();
+            (reviews, false)
+        }
     };
     let comments = match load_prior_pr_discussion(
         args.host,
@@ -831,6 +839,7 @@ async fn prior_discussion(args: &ReviewArgs<'_>, bot: &str) -> (String, Option<u
         }
     };
     let prior = latest_bot_review(reviews, bot)
+        .filter(|_| complete)
         .filter(|review| review.state.eq_ignore_ascii_case("REQUEST_CHANGES"))
         .map(|review| review.id);
     (render_prior_pr_discussion(&comments), prior)

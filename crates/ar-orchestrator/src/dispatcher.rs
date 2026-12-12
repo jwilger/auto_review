@@ -1865,6 +1865,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
         /// unreachable URL so workspace prep fails.
         head_clone_url: Option<String>,
         hold_change_request: Option<(Notify, Notify)>,
+        inventory_seen: Mutex<bool>,
         /// Opt in to native publication, readback and resolution over HTTP.
         native_reviews: Option<Box<dyn ReviewHost>>,
         owned_threads: Vec<ar_forge::OwnedReviewThread>,
@@ -2194,6 +2195,11 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             repo: &str,
             pr_number: u64,
         ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+            use core::mem::replace;
+            // Trigger changes at publication, after the initial inventory.
+            if !replace(&mut *self.inventory_seen.lock().unwrap(), true) {
+                return self.list_pull_reviews(owner, repo, pr_number).await;
+            }
             match self.stale_request {
                 Some(StaleRequest::Incomplete) => {
                     return Err(ar_forge::HostError::new("inventory incomplete"))

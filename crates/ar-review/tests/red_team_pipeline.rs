@@ -222,6 +222,16 @@ impl ar_review::ReviewHost for RecordingHost {
         _repo: &str,
         _pr_number: u64,
     ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
+        // A short first page can hide the bot's review from a best-effort listing.
+        Ok(Vec::new())
+    }
+
+    async fn list_pull_reviews_for_update(
+        &self,
+        _owner: &str,
+        _repo: &str,
+        _pr_number: u64,
+    ) -> Result<Vec<ar_forge::PullReviewSummary>, ar_forge::HostError> {
         if self.stale.is_some() {
             return Ok(vec![ar_forge::PullReviewSummary {
                 body: String::new(),
