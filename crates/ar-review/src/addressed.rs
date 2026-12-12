@@ -84,7 +84,12 @@ fn complete_binary_patch(section: &str) -> Option<()> {
                 _ => return None,
             };
             if encoded.len() != usize::from(bytes.div_ceil(4)).checked_mul(5)?
-                || !encoded.iter().all(u8::is_ascii_graphic)
+                || !encoded
+                    .as_chunks::<5>()
+                    .0
+                    .iter()
+                    .copied()
+                    .all(valid_binary_word)
             {
                 return None;
             }
@@ -146,21 +151,19 @@ fn hunk_count(range: &str) -> Option<u32> {
 fn metadata_change(section: &str) -> bool {
     let mut copied = false;
     let mut index = false;
+    let mut whole_file = false;
     for line in section.lines().skip(1) {
-        if line.starts_with("Binary files ") && line.ends_with(" differ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("new file mode ")
-            || (copied && line.starts_with("copy to "))
-        {
-            return true;
-        }
         if line.starts_with("--- ") || line.starts_with("+++ ") {
             return false;
         }
+        whole_file |= line.starts_with("Binary files ") && line.ends_with(" differ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("new file mode ")
+            || (copied && line.starts_with("copy to "));
         copied |= line.starts_with("copy from ");
         index |= line.starts_with("index ");
     }
-    !index && has_file_delta(section)
+    whole_file || (!index && has_file_delta(section))
 }
 
 /// Index a Git compare diff once by posted path. A copy leaves its source
@@ -223,6 +226,21 @@ pub fn region_touched(
     } else {
         Region::Untouched
     }
+}
+
+/// Each Git base85 group encodes an unsigned four-byte word.
+fn valid_binary_word(group: [u8; 5]) -> bool {
+    const DIGITS: &[u8] =
+        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+    group
+        .iter()
+        .try_fold(0, |value: u32, byte| {
+            let digit = DIGITS.iter().position(|candidate| candidate == byte)?;
+            value
+                .checked_mul(85)?
+                .checked_add(u32::try_from(digit).ok()?)
+        })
+        .is_some()
 }
 
 #[cfg(test)]
