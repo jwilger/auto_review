@@ -494,6 +494,14 @@ pub struct CommitStatus {
               struct literal; every consumer is in this publish = false workspace"
 )]
 pub struct PullRequestSummary {
+    /// Empty when the host omits the user or the account was deleted.
+    #[serde(
+        default,
+        rename = "user",
+        deserialize_with = "author_login",
+        serialize_with = "serialize_author"
+    )]
+    pub author_login: String,
     pub base: PullRequestRefSummary,
     #[serde(default, deserialize_with = "empty_string_when_null")]
     pub body: String,
@@ -601,8 +609,28 @@ pub struct IssueSummary {
     pub title: String,
 }
 
-/// Serde default for [`PullRequestSummary::state`]: hosts that omit the
-/// state only list open pull requests.
+/// Read the nested user, including a null user for deleted accounts.
+fn author_login<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<PrReviewCommentUser>::deserialize(deserializer)?
+        .map_or_else(String::new, |user| user.login))
+}
+
+/// Preserve the host's nested wire format on a round trip.
+fn serialize_author<S>(login: &str, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    PrReviewCommentUser {
+        login: login.to_owned(),
+        is_bot: false,
+    }
+    .serialize(serializer)
+}
+
+/// Hosts that omit state only list open pull requests.
 fn default_pr_state() -> String {
     "open".to_owned()
 }

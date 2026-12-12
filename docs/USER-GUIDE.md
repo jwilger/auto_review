@@ -29,6 +29,43 @@ the bot couldn't complete the review (LLM unhealable, etc.),
 The bot **does not auto-merge or auto-close**. Repository branch protection
 controls whether its review is required for merge.
 
+## Merge recommendation
+
+Each review includes a recommendation alongside the verdict. The recommendation
+is advisory. It leaves the review event and your merge requirements unchanged,
+so an approved PR can still need a human review.
+
+- **Changes requested** means at least one Error finding survived filtering.
+- **Needs human review** gives the first reason to pause. The bot checks
+  critical paths, author identity, severity and size limits, then outstanding
+  metadata or thread concerns.
+- **Ready** means none of those checks raised a concern.
+
+Set `approval` on the base branch. For example, to flag changes to database
+migrations or more than 300 changed lines, use
+
+```yaml
+approval:
+  critical_paths: ["db/migrations/**"]
+  max_changed_lines: 300
+```
+
+The bot always flags root `.auto_review.yaml` and `.auto_review.yml`, files
+under `.github/`, `.forgejo/`, `.gitea/`, `.cursor/` and `.claude/`, and
+`AGENTS.md`, `CLAUDE.md`, `REVIEW.md` or `CODEOWNERS` in any directory.
+It checks names only, including ignored files and both sides of a rename.
+`critical_paths` adds repository-relative globs.
+
+The bot defers to a human when either login is unavailable or it authored
+the PR itself. An empty `allowed_authors` list allows all other logins.
+`exclude_authors` takes precedence. Both lists match logins case-insensitively.
+
+`max_finding_severity` defaults to `warning`. Use `note` to flag warnings.
+Even with `error`, Errors always request changes. Both size limits default to
+zero (unlimited). `max_changed_files` counts the full PR. `max_changed_lines`
+counts additions plus deletions, using only the delta on incremental reviews.
+A change exactly at the limit passes.
+
 ## Reading inline comments
 
 The review body states the verdict and counts the final blocking and

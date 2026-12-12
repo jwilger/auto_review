@@ -1004,6 +1004,8 @@ async fn run_review_input(
 
     let review_result = review_pull_request_with_workspace(
         ReviewArgs {
+            approval: &config.approval,
+            author_login: &snapshot.author_login,
             host: &publication,
             llm,
             owner: &job.owner,
@@ -2036,6 +2038,7 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
                 }
             }
             Ok(ar_forge::PullRequestSummary {
+                author_login: "alice".to_owned(),
                 number: pr_number,
                 title: "title".to_owned(),
                 body: "body".to_owned(),
@@ -3808,6 +3811,9 @@ the repository instead.\",\"errors\":[{\"resource\":\"PullRequest\",\"field\":\"
             &[],
         );
         let (posted, _prompt) = review_with_ignored_config(&pr).await;
+        assert!(posted.body.contains(
+            "Merge recommendation: Needs human review \u{2014} critical path `.auto_review.yaml`"
+        ));
         assert_eq!(posted.event, ar_forge::ReviewEvent::Approved);
         assert!(posted.body.contains("Repository config changed"));
         assert!(posted.body.contains("enablde"), "{}", posted.body);

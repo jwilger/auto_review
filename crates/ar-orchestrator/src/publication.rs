@@ -54,6 +54,10 @@ impl<'snapshot> PublicationHost<'snapshot> {
 
 #[async_trait]
 impl ReviewHost for PublicationHost<'_> {
+    async fn bot_login(&self) -> Result<String, HostError> {
+        self.host.bot_login().await
+    }
+
     async fn create_review(
         &self,
         owner: &str,

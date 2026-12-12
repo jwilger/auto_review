@@ -1819,6 +1819,7 @@ mod tests {
         let pr = client.get_pull_request("o", "r", 7).await.expect("ok");
         assert_eq!(pr.number, 7);
         assert_eq!(pr.title, "fix: thing");
+        assert_eq!(pr.author_login, "alice");
         assert_eq!(pr.body, "details here");
         assert!(!pr.draft);
         assert_eq!(pr.head.sha, "deadbeef");

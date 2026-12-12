@@ -56,6 +56,7 @@ async fn get_pull_request_uses_installation_token_and_maps_summary() -> TestResu
         .and(header("x-github-api-version", "2022-11-28"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "number": 7,
+            "user": {"login": "octocat"},
             "title": "fix: use host neutral PR DTO",
             "body": null,
             "draft": true,
@@ -80,6 +81,7 @@ async fn get_pull_request_uses_installation_token_and_maps_summary() -> TestResu
         .await?;
 
     assert_eq!(pr.number, 7);
+    assert_eq!(pr.author_login, "octocat");
     assert_eq!(pr.title, "fix: use host neutral PR DTO");
     assert_eq!(pr.body, "");
     assert!(pr.draft);
@@ -136,6 +138,7 @@ async fn review_host_get_pull_request_uses_installation_token() -> TestResult {
     let pr = host.get_pull_request("owner", "repo", 7).await?;
 
     assert_eq!(pr.title, "fix: host PR fetch");
+    assert_eq!(pr.author_login, "");
     assert_eq!(pr.head.sha, "head-sha");
     Ok(())
 }

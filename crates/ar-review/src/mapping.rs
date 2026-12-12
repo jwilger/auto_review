@@ -1,5 +1,6 @@
 //! Map validated review output to a repository-host review request.
 
+use crate::approval::{recommend, ApprovalInputs, ApprovalPolicy};
 use crate::diff::char_boundary_prefix;
 use crate::threads::ThreadStatus;
 use ar_forge::{CreateReviewRequest, ReviewComment, ReviewEvent};
@@ -72,7 +73,7 @@ pub fn map_review(
         &[],
         &ThreadStatus::default(),
         Vec::new(),
-        "",
+        ("", ApprovalInputs::default(), &ApprovalPolicy::default()),
     )
 }
 
@@ -88,7 +89,7 @@ pub(super) fn map_review_with_evidence(
     uncertain: &[ReviewFinding],
     threads: &ThreadStatus,
     withheld_paths: Vec<String>,
-    config_advisory: &str,
+    context: (&str, ApprovalInputs<'_>, &ApprovalPolicy),
 ) -> CreateReviewRequest {
     let mut seen_findings = Vec::new();
     let mut file_blockers = Vec::new();
@@ -134,6 +135,21 @@ pub(super) fn map_review_with_evidence(
     let mut summary = format!(
         "**{verdict}** \u{2014} Blocking findings: {blockers}. Non-blocking findings: {advisory}.{metadata}"
     );
+    let (config_advisory, mut inputs, policy) = context;
+    inputs.errors = blockers;
+    inputs.warnings = suggestions
+        .iter()
+        .filter(|finding| finding.severity == ReviewSeverity::Warning)
+        .count();
+    inputs.notes = advisory.saturating_sub(inputs.warnings);
+    if metadata_blocks {
+        inputs.flags.push("PR metadata requires changes");
+    }
+    if threads.blocks() {
+        inputs.flags.push("review threads require attention");
+    }
+    summary.push_str("\n\nMerge recommendation: ");
+    summary.push_str(&recommend(&inputs, policy).to_string());
     summary.push_str(config_advisory);
     threads.append_reasons(&mut summary);
     append_withheld_paths(&mut summary, withheld_paths);
@@ -505,7 +521,7 @@ mod tests {
         assert!(req.comments.is_empty());
         assert_eq!(
             req.body,
-            "**Approved** \u{2014} Blocking findings: 0. Non-blocking findings: 0."
+            "**Approved** \u{2014} Blocking findings: 0. Non-blocking findings: 0.\n\nMerge recommendation: Needs human review \u{2014} author or bot identity unavailable"
         );
         assert_eq!(req.commit_id, "deadbeef");
     }
@@ -523,6 +539,9 @@ mod tests {
             "x",
         );
         assert_eq!(req.event, ReviewEvent::RequestChanges);
+        assert!(req
+            .body
+            .contains("Merge recommendation: Changes requested \u{2014} blocking findings"));
     }
 
     #[test]
@@ -645,7 +664,9 @@ mod tests {
         };
         let req = output_to_review_request(&out, "x");
         assert!(req.body.starts_with("**Approved**"));
-        assert!(req.body.contains(".\n\n## Walkthrough\n\nall the details"));
+        assert!(req
+            .body
+            .contains("unavailable\n\n## Walkthrough\n\nall the details"));
     }
 
     #[test]
